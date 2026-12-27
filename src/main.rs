@@ -801,11 +801,49 @@ impl eframe::App for App {
                     let drag_w = (bar_w - fixed - search_w).max(0.0);
                     title_drag(ui, &ctx, drag_w);
                     ui.add_space(8.0);
-                    let search = egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search apps        Ctrl+K")
-                        .desired_width(search_w);
-                    let resp = ui.add_sized(
-                        egui::vec2(search_w, 32.0), search);
+                    // Squared outlined field: magnifier left,
+                    // Ctrl+K right-aligned, like the reference.
+                    let resp = egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(0x0d, 0x14, 0x20))
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .corner_radius(2.0)
+                        .inner_margin(egui::Margin::symmetric(8, 0))
+                        .show(ui, |ui| {
+                        ui.set_width(search_w - 16.0);
+                        ui.set_height(32.0);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            // Magnifier glyph, drawn.
+                            let (mrect, _) = ui.allocate_exact_size(
+                                egui::vec2(16.0, 16.0),
+                                egui::Sense::hover());
+                            let mc = egui::pos2(
+                                mrect.center().x - 1.5,
+                                mrect.center().y - 1.5);
+                            ui.painter().circle_stroke(mc, 5.0,
+                                egui::Stroke::new(1.6, MUTED));
+                            ui.painter().line_segment([
+                                egui::pos2(mc.x + 3.5, mc.y + 3.5),
+                                egui::pos2(mc.x + 7.5, mc.y + 7.5)],
+                                egui::Stroke::new(1.6, MUTED));
+                            let edit_w = (search_w - 16.0 - 16.0
+                                - 6.0 - 42.0).max(40.0);
+                            let search = egui::TextEdit::singleline(
+                                &mut self.search)
+                                .hint_text("Search apps")
+                                .frame(egui::Frame::NONE)
+                                .desired_width(edit_w);
+                            let resp = ui.add_sized(
+                                egui::vec2(edit_w, 32.0), search);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(
+                                    egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new("Ctrl+K")
+                                    .size(11.0).color(MUTED));
+                            });
+                            resp
+                        }).inner
+                    }).inner;
                     self.reg_hit("search", resp.rect);
                     if resp.gained_focus() {
                         diag::log("search: focus gained");
