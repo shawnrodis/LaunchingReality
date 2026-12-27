@@ -78,6 +78,7 @@ struct App {
     quitting: bool,
     hidden: bool,
     textures: HashMap<String, (std::time::SystemTime, egui::TextureHandle)>,
+    icon_stat_at: Option<std::time::Instant>,
     screenshot_arm: bool,
     screenshot_pending: Option<&'static str>,
     screenshot_main: Option<Arc<egui::ColorImage>>,
@@ -157,7 +158,8 @@ impl App {
             show_settings: false,
             status_note: String::new(),
             quitting: false, hidden: start_hidden,
-            textures: HashMap::new(), screenshot_arm: false,
+            textures: HashMap::new(), icon_stat_at: None,
+            screenshot_arm: false,
             screenshot_pending: None, screenshot_main: None,
             screenshot_wait: 0, settings_rect: None, screenshot_ppp: 1.0,
             shot_rx, shot_tx,
@@ -185,6 +187,17 @@ impl App {
             Some(catalog::icon_path(
                 if repo == "HomesteadCompanion" { "Homestead" } else { repo }))
         };
+        // Throttle filesystem stats: icons change rarely.
+        let fresh = self.icon_stat_at
+            .map(|t| t.elapsed() < std::time::Duration::from_secs(30))
+            .unwrap_or(false);
+        if fresh {
+            if let Some((_, tex)) = self.textures.get(repo) {
+                return Some(tex.clone());
+            }
+        } else {
+            self.icon_stat_at = Some(std::time::Instant::now());
+        }
         let mtime = path.as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
@@ -426,8 +439,13 @@ impl eframe::App for App {
         // Gentle refresh while visible so busy/status land;
         // nothing while hidden (near-zero idle, no GPU work).
         if !self.hidden {
+            // Fast only while work is in flight; idle visible
+            // window repaints rarely (input still wakes it).
+            let busy = checking || apps.iter()
+                .any(|a| !a.busy.is_empty());
             ctx.request_repaint_after(
-                std::time::Duration::from_millis(750));
+                std::time::Duration::from_millis(
+                    if busy { 500 } else { 5000 }));
         }
 
         egui::CentralPanel::default()
