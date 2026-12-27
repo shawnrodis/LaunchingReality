@@ -464,7 +464,7 @@ impl eframe::App for App {
                 |ui| {
                 match self.tab {
                     Tab::History => {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
                             ui.add_space(6.0);
                             if history.is_empty() {
                                 ui.label(egui::RichText::new(
@@ -542,17 +542,26 @@ impl App {
             });
             return;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        // Responsive grid: column count from actual available
+        // width (logical points, so DPI is already accounted),
+        // card width distributes the remainder so rows fill the
+        // window exactly with no right-edge clipping at any size.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             ui.add_space(4.0);
-            let card_w = 338.0;
-            let cols = ((ui.available_width() - 32.0) / (card_w + 12.0))
-                .floor().max(1.0) as usize;
+            let avail = ui.available_width();
+            let cols = (((avail - 32.0 + 12.0) / 392.0).floor() as usize)
+                .clamp(1, 8);
+            let card_w = ((avail - 32.0 - 12.0 * (cols - 1) as f32)
+                / cols as f32).max(280.0);
             for row in visible.chunks(cols) {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(16.0);
-                    for app in row {
+                    for (i, app) in row.iter().enumerate() {
+                        if i > 0 { ui.add_space(12.0); }
                         self.card(ui, ctx, app, prefs, card_w);
-                        ui.add_space(12.0);
                     }
                 });
                 ui.add_space(12.0);
@@ -563,6 +572,11 @@ impl App {
     fn card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
             app: &AppInfo, prefs: &engine::Prefs, width: f32) {
         let tex = self.icon_texture(ctx, &app.repo);
+        // Exact card rect: without this the right-to-left inner
+        // layouts expand to the whole row width and clip.
+        ui.allocate_ui_with_layout(egui::vec2(width, 146.0),
+            egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_max_width(width);
         egui::Frame::new().fill(CARD)
             .stroke(egui::Stroke::new(1.0, BORDER))
             .corner_radius(4.0)
@@ -579,6 +593,9 @@ impl App {
                     ui.allocate_space(egui::vec2(56.0, 56.0));
                 }
                 ui.add_space(10.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2((width - 28.0 - 66.0).max(120.0), 72.0),
+                    egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&app.name)
@@ -647,6 +664,7 @@ impl App {
                         });
                     });
                 });
+                });
             });
             ui.add_space(10.0);
             // Bottom action, full width like the reference.
@@ -711,6 +729,7 @@ impl App {
                     }
                 });
             }
+        });
         });
     }
 

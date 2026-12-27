@@ -136,7 +136,12 @@ fn exe_candidates(app: &AppInfo) -> Vec<String> {
         "LaunchingReality" => "LaunchingReality",
         other => other,
     };
-    vec![format!("{base}.exe")]
+    let mut v = vec![format!("{base}.exe")];
+    if app.repo == "UtilityCloset" {
+        // Flutter runner name; UtilityCloset.exe is deleted by its installer.
+        v.insert(0, "utility_closet_flutter.exe".into());
+    }
+    v
 }
 
 #[cfg(target_os = "windows")]
@@ -151,22 +156,22 @@ fn reg_query(key: &str) -> String {
 }
 
 /// Parse `reg query ...\Uninstall /s` blocks into
-/// (display_name, version, uninstall_string, install_location).
+/// (display_name, version, uninstall_string, install_location, display_icon).
 #[cfg(target_os = "windows")]
-fn uninstall_entries() -> Vec<(String, String, String, String)> {
+fn uninstall_entries() -> Vec<(String, String, String, String, String)> {
     let mut out = Vec::new();
     for hive in [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
                  r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall"] {
         let text = reg_query(hive);
-        let (mut name, mut ver, mut un, mut loc) =
-            (String::new(), String::new(), String::new(), String::new());
+        let (mut name, mut ver, mut un, mut loc, mut icon) =
+            (String::new(), String::new(), String::new(), String::new(), String::new());
         for line in text.lines().chain(std::iter::once("")) {
             let line = line.trim();
             if line.is_empty() || line.starts_with("HKEY") {
                 if !name.is_empty() {
-                    out.push((name.clone(), ver.clone(), un.clone(), loc.clone()));
+                    out.push((name.clone(), ver.clone(), un.clone(), loc.clone(), icon.clone()));
                 }
-                name.clear(); ver.clear(); un.clear(); loc.clear();
+                name.clear(); ver.clear(); un.clear(); loc.clear(); icon.clear();
                 continue;
             }
             // "    DisplayName    REG_SZ    Value"
@@ -178,11 +183,80 @@ fn uninstall_entries() -> Vec<(String, String, String, String)> {
                 "DisplayVersion" => ver = v.into(),
                 "UninstallString" => un = v.into(),
                 "InstallLocation" => loc = v.into(),
+                "DisplayIcon" => icon = v.into(),
                 _ => {}
             }
         }
     }
     out
+}
+
+
+#[cfg(target_os = "windows")]
+fn strip_quotes_path(s: &str) -> String {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') { return rest[..end].to_string(); }
+    }
+    // Unquoted: cut at .exe end (args may follow).
+    let lower = s.to_lowercase();
+    if let Some(pos) = lower.find(".exe") { return s[..pos + 4].to_string(); }
+    s.to_string()
+}
+
+/// Version from the exe's version resource, if it has one.
+#[cfg(target_os = "windows")]
+fn exe_file_version(exe: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let esc = exe.replace('\'', "''");
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+               &format!("(Get-Item -LiteralPath '{esc}').VersionInfo.FileVersion")])
+        .creation_flags(CREATE_NO_WINDOW).output();
+    let v = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    // Normalize 0.1.0.0 -> 0.1.0
+    let mut parts: Vec<&str> = v.split('.').collect();
+    while parts.len() > 3 && parts.last() == Some(&"0") { parts.pop(); }
+    let v = parts.join(".");
+    if v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        && v.contains('.') { v } else { String::new() }
+}
+
+/// Fill installed_version from version.txt next to the exe, the
+/// app's own Software\<Repo> key, or the exe version resource.
+#[cfg(target_os = "windows")]
+fn fill_version(app: &mut AppInfo) {
+    if !app.installed_version.is_empty() || app.exe_path.is_empty() { return; }
+    if let Some(dir) = PathBuf::from(&app.exe_path).parent() {
+        if let Ok(t) = std::fs::read_to_string(dir.join("version.txt")) {
+            if let Some(v) = t.split_whitespace().next() {
+                app.installed_version = v.trim_start_matches('v').to_string();
+                return;
+            }
+        }
+    }
+    for hive in ["HKCU", "HKLM"] {
+        for wow in ["", r"WOW6432Node\\"] {
+            let key = format!(r"{hive}\Software\{wow}{}", app.repo);
+            let text = reg_query(&key);
+            for want in ["DisplayVersion", "Version"] {
+                for line in text.lines() {
+                    let mut parts = line.splitn(2, "REG_SZ");
+                    if parts.next().unwrap_or("").trim() == want {
+                        let v = parts.next().unwrap_or("").trim();
+                        if !v.is_empty() {
+                            app.installed_version =
+                                v.trim_start_matches('v').to_string();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    app.installed_version = exe_file_version(&app.exe_path);
 }
 
 pub fn detect_installed(app: &mut AppInfo) {
@@ -199,18 +273,37 @@ pub fn detect_installed(app: &mut AppInfo) {
     #[cfg(target_os = "windows")]
     {
         // 1) Uninstall registry by display name.
-        for (name, ver, _un, loc) in uninstall_entries() {
+        for (name, ver, un, loc, icon) in uninstall_entries() {
             if name.eq_ignore_ascii_case(&app.name)
                 || name.to_lowercase().starts_with(
                     &app.name.to_lowercase()) {
                 app.installed = true;
                 app.installed_version = ver;
-                if !loc.is_empty() {
-                    for exe in exe_candidates(app) {
-                        let p = PathBuf::from(&loc).join(&exe);
-                        if p.exists() {
-                            app.exe_path = p.display().to_string();
-                            break;
+                // InstallLocation is often absent; DisplayIcon and
+                // UninstallString still point into the install dir.
+                let mut dirs: Vec<PathBuf> = Vec::new();
+                if !loc.is_empty() { dirs.push(PathBuf::from(&loc)); }
+                for hint in [&icon, &un] {
+                    let p = PathBuf::from(strip_quotes_path(
+                        hint.trim_end_matches(",0")));
+                    if p.exists() && p.extension()
+                        .map(|e| e.eq_ignore_ascii_case("exe"))
+                        .unwrap_or(false)
+                        && !p.file_name().map(|n| n.to_string_lossy()
+                            .to_lowercase().starts_with("uninstall"))
+                            .unwrap_or(false) {
+                        app.exe_path = p.display().to_string();
+                    }
+                    if let Some(d) = p.parent() { dirs.push(d.to_path_buf()); }
+                }
+                if app.exe_path.is_empty() {
+                    'outer: for dir in dirs {
+                        for exe in exe_candidates(app) {
+                            let p = dir.join(&exe);
+                            if p.exists() {
+                                app.exe_path = p.display().to_string();
+                                break 'outer;
+                            }
                         }
                     }
                 }
@@ -227,6 +320,9 @@ pub fn detect_installed(app: &mut AppInfo) {
             if let Ok(p) = std::env::var("ProgramFiles") {
                 roots.push(PathBuf::from(p));
             }
+            if let Ok(p) = std::env::var("ProgramFiles(x86)") {
+                roots.push(PathBuf::from(p));
+            }
             for root in roots {
                 for folder in [app.name.clone(), app.repo.clone()] {
                     for exe in exe_candidates(app) {
@@ -234,13 +330,15 @@ pub fn detect_installed(app: &mut AppInfo) {
                         if p.exists() {
                             app.installed = true;
                             app.exe_path = p.display().to_string();
-                            return;
+                            break;
                         }
                     }
                 }
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    fill_version(app);
     #[cfg(target_os = "macos")]
     {
         for root in ["/Applications",
@@ -321,6 +419,9 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
     // Unknown installed version.
     match tracked.get(&app.repo) {
         Some(t) => {
+            if app.installed_version.is_empty() {
+                app.installed_version = t.version.clone();
+            }
             let cur = catalog::version_tuple(&t.version);
             let new = catalog::version_tuple(&app.version);
             app.update_needed = new > cur
@@ -496,14 +597,33 @@ fn install_app(app: &AppInfo, shared: &SharedState) -> Result<bool, String> {
                 .spawn().map_err(|e| e.to_string())?;
             return Ok(true);
         }
-        let status = std::process::Command::new(&file)
-            .arg("/S").creation_flags(CREATE_NO_WINDOW)
-            .status().map_err(|e| e.to_string())?;
-        diag::log(format!("installer {} exit: {status}", app.name));
-        if !status.success() {
-            return Err(format!("installer exited with {status}"));
+        if needs_elevation(app) {
+            set_busy(shared, &app.repo,
+                "Waiting for administrator approval…");
+            run_elevated(&file, "/S", &app.name)?;
+            return Ok(false);
         }
-        Ok(false)
+        match std::process::Command::new(&file)
+            .arg("/S").creation_flags(CREATE_NO_WINDOW).status() {
+            Ok(status) => {
+                diag::log(format!("installer {} exit: {status}", app.name));
+                if !status.success() {
+                    return Err(format!("installer exited with {status}"));
+                }
+                Ok(false)
+            }
+            // 740 = elevation required: retry through UAC.
+            Err(e) if e.raw_os_error() == Some(740) => {
+                diag::log(format!(
+                    "installer {} needs elevation (740), retrying via UAC",
+                    app.name));
+                set_busy(shared, &app.repo,
+                    "Waiting for administrator approval…");
+                run_elevated(&file, "/S", &app.name)?;
+                Ok(false)
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -551,6 +671,66 @@ fn install_app(app: &AppInfo, shared: &SharedState) -> Result<bool, String> {
     { let _ = file; Err("install not supported on this OS".into()) }
 }
 
+
+/// Run an installer/uninstaller elevated via UAC (ShellExecuteEx
+/// "runas") and wait. Admin installers (Mastering Reality,
+/// Utility Closet install into Program Files) fail with os error
+/// 740 when spawned normally from this unelevated tray app.
+#[cfg(target_os = "windows")]
+fn run_elevated(file: &std::path::Path, args: &str, what: &str)
+    -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    diag::log(format!("{what}: requesting administrator approval (UAC)"));
+    let verb = wide("runas");
+    let path = wide(&file.to_string_lossy());
+    let params = wide(args);
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = path.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = 0; // SW_HIDE; installer runs silent (/S)
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        diag::log(format!("{what}: elevated launch failed, error {err}"));
+        return Err(if err == 1223 {
+            "administrator approval was declined".into()
+        } else {
+            format!("could not start elevated installer (error {err})")
+        });
+    }
+    let proc = info.hProcess;
+    if !proc.is_null() {
+        unsafe { WaitForSingleObject(proc, INFINITE); }
+        let mut code: u32 = 0;
+        unsafe { GetExitCodeProcess(proc, &mut code); CloseHandle(proc); }
+        diag::log(format!("{what}: elevated installer exit code {code}"));
+        if code != 0 {
+            return Err(format!("installer exited with code {code}"));
+        }
+    }
+    Ok(())
+}
+
+/// True when the installed copy lives somewhere only an admin
+/// installer can write (Program Files), so go straight to UAC
+/// instead of failing first with os error 740.
+#[cfg(target_os = "windows")]
+fn needs_elevation(app: &AppInfo) -> bool {
+    let exe = app.exe_path.to_lowercase();
+    exe.contains("\\program files")
+        || matches!(app.repo.as_str(), "MasteringReality" | "UtilityCloset")
+}
+
 fn set_busy(shared: &SharedState, repo: &str, busy: &str) {
     if let Ok(mut s) = shared.lock() {
         if let Some(a) = s.apps.iter_mut().find(|a| a.repo == repo) {
@@ -570,15 +750,23 @@ fn uninstall_app(app: &AppInfo) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        for (name, _v, un, _l) in uninstall_entries() {
+        for (name, _v, un, _l, _i) in uninstall_entries() {
             if name.eq_ignore_ascii_case(&app.name) && !un.is_empty() {
                 // UninstallString is usually quoted path; run via cmd /S.
-                let status = std::process::Command::new("cmd")
+                let un_path = PathBuf::from(strip_quotes_path(&un));
+                if needs_elevation(app) {
+                    return run_elevated(&un_path, "/S", &app.name);
+                }
+                match std::process::Command::new("cmd")
                     .args(["/C", &format!("{un} /S")])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status().map_err(|e| e.to_string())?;
-                if status.success() { return Ok(()); }
-                return Err(format!("uninstaller exited with {status}"));
+                    .creation_flags(CREATE_NO_WINDOW).status() {
+                    Ok(status) if status.success() => return Ok(()),
+                    Ok(status) =>
+                        return Err(format!("uninstaller exited with {status}")),
+                    Err(e) if e.raw_os_error() == Some(740) =>
+                        return run_elevated(&un_path, "/S", &app.name),
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         }
         if !app.exe_path.is_empty() {
@@ -809,17 +997,21 @@ fn check_and_update(shared: &SharedState, _only: Option<&str>) {
         .filter(|a| a.is_self()).collect();
     ordered.extend(apps.iter().filter(|a| !a.is_self()));
     let mut updated = 0;
+    let mut failures: Vec<String> = Vec::new();
+    let mut deferred: Vec<String> = Vec::new();
     for app in ordered {
         if !app.installed || !app.update_needed { continue; }
         if !prefs.auto_for(&app.repo) {
             diag::log(format!("update {} v{} available, auto-update off",
                 app.name, app.version));
+            deferred.push(app.name.clone());
             continue;
         }
         if !app.is_self() && process_running(&app.exe_path) {
             set_busy(shared, &app.repo, "Update deferred (in use)");
             diag::log(format!("update {} deferred: app is running",
                 app.name));
+            deferred.push(app.name.clone());
             continue;
         }
         // Stagger downloads so the fleet doesn't burst.
@@ -859,6 +1051,7 @@ fn check_and_update(shared: &SharedState, _only: Option<&str>) {
             }
             Err(e) => {
                 set_busy(shared, &app.repo, "");
+                failures.push(format!("{} ({e})", app.name));
                 record_history(shared, format!(
                     "{} update failed: {e}", app.name));
             }
@@ -866,7 +1059,19 @@ fn check_and_update(shared: &SharedState, _only: Option<&str>) {
     }
     // Re-detect after installs so cards show fresh versions.
     let _ = refresh_apps(shared);
-    set_status(shared, if updated > 0 {
+    // Honest footer: never claim up to date after a failure,
+    // a deferral, or with updates still pending.
+    let pending = shared.lock().map(|s| s.apps.iter()
+        .filter(|a| a.installed && a.update_needed).count())
+        .unwrap_or(0);
+    set_status(shared, if !failures.is_empty() {
+        format!("Checked just now · {} update(s) failed: {}",
+            failures.len(), failures.join(", "))
+    } else if pending > 0 || !deferred.is_empty() {
+        format!("Checked just now · {pending} update(s) pending{}",
+            if deferred.is_empty() { String::new() }
+            else { format!(" (waiting: {})", deferred.join(", ")) })
+    } else if updated > 0 {
         format!("Checked just now · {updated} app(s) updated")
     } else {
         "Checked just now · everything up to date".into()

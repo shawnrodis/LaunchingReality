@@ -9,6 +9,8 @@ their own when I publish them.
 
 **[Download the latest release](https://github.com/shawnrodis/LaunchingReality/releases/latest)**
 
+![Launching Reality](assets/screenshots/launching-reality-main-v1.png)
+
 ## How it works
 
 - Card grid of every app: icon, description, download size,
@@ -23,6 +25,8 @@ their own when I publish them.
   Every few minutes it checks GitHub and silently installs
   updates and same-version patches for everything installed.
   If an app is running, its update waits until it's closed.
+  Apps that install for all users ask for administrator
+  approval when they update.
   Automatic updates can be turned off per app.
 - The launcher updates itself the same way, from the tray,
   no window needed.
