@@ -809,24 +809,25 @@ impl eframe::App for App {
                         title_font.clone(), egui::Color32::WHITE)
                         .size().x);
                     let (logo_rect, logo) = ui.allocate_exact_size(
-                        egui::vec2(text_w + 34.0, 32.0),
+                        egui::vec2(text_w + 28.0, 32.0),
                         egui::Sense::click_and_drag());
                     {
                         let painter = ui.painter();
                         let cy = logo_rect.center().y;
-                        // Two chevrons, like the icon: cyan
-                        // leading, white trailing.
-                        for (dx, col) in [(0.0, CYAN),
-                            (9.0, egui::Color32::WHITE)] {
-                            let x = logo_rect.min.x + dx;
+                        // Two chevrons stacked pointing up,
+                        // matching the app icon orientation:
+                        // cyan upper, white lower.
+                        for (dy, col) in [(-5.0, CYAN),
+                            (4.0, egui::Color32::WHITE)] {
+                            let x = logo_rect.min.x;
                             painter.add(egui::Shape::line(vec![
-                                egui::pos2(x + 2.0, cy - 8.0),
-                                egui::pos2(x + 11.0, cy),
-                                egui::pos2(x + 2.0, cy + 8.0),
+                                egui::pos2(x + 2.0, cy + dy + 5.0),
+                                egui::pos2(x + 11.0, cy + dy - 4.0),
+                                egui::pos2(x + 20.0, cy + dy + 5.0),
                             ], egui::Stroke::new(3.2, col)));
                         }
                         painter.text(
-                            egui::pos2(logo_rect.min.x + 34.0, cy),
+                            egui::pos2(logo_rect.min.x + 28.0, cy),
                             egui::Align2::LEFT_CENTER,
                             "LAUNCHING REALITY", title_font,
                             egui::Color32::WHITE);
