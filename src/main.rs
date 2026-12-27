@@ -783,11 +783,36 @@ impl eframe::App for App {
                     #[cfg(not(target_os = "macos"))]
                     let lights_w = 0.0;
                     if lights_w > 0.0 { ui.add_space(lights_w); }
-                    let logo = ui.add(egui::Label::new(
-                        egui::RichText::new("LAUNCHING REALITY")
-                            .font(title_font_id(&ctx))
-                            .color(egui::Color32::WHITE))
-                        .sense(egui::Sense::click_and_drag()));
+                    // Wordmark with the app icon's launch
+                    // chevrons integrated before the text.
+                    let title_font = title_font_id(&ctx);
+                    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(
+                        "LAUNCHING REALITY".into(),
+                        title_font.clone(), egui::Color32::WHITE)
+                        .size().x);
+                    let (logo_rect, logo) = ui.allocate_exact_size(
+                        egui::vec2(text_w + 34.0, 32.0),
+                        egui::Sense::click_and_drag());
+                    {
+                        let painter = ui.painter();
+                        let cy = logo_rect.center().y;
+                        // Two chevrons, like the icon: cyan
+                        // leading, white trailing.
+                        for (dx, col) in [(0.0, CYAN),
+                            (9.0, egui::Color32::WHITE)] {
+                            let x = logo_rect.min.x + dx;
+                            painter.add(egui::Shape::line(vec![
+                                egui::pos2(x + 2.0, cy - 8.0),
+                                egui::pos2(x + 11.0, cy),
+                                egui::pos2(x + 2.0, cy + 8.0),
+                            ], egui::Stroke::new(3.2, col)));
+                        }
+                        painter.text(
+                            egui::pos2(logo_rect.min.x + 34.0, cy),
+                            egui::Align2::LEFT_CENTER,
+                            "LAUNCHING REALITY", title_font,
+                            egui::Color32::WHITE);
+                    }
                     self.reg_hit("logo", logo.rect);
                     if logo.drag_started() {
                         diag::log("action: logo drag -> StartDrag");
