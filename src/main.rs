@@ -95,6 +95,12 @@ struct App {
     last_viewport: Option<(bool, bool, bool, bool)>,
     last_frame_at: Option<std::time::Instant>,
     last_search_len: usize,
+    // Geometry audit: search text rects/baselines, magnifier
+    // bounds, menu row heights, deferred-row rects.
+    geo_search: Option<(egui::Rect, egui::Rect, f32, f32, egui::Rect)>,
+    geo_menu_rows: Vec<f32>,
+    geo_deferred: Option<(egui::Rect, egui::Rect)>,
+    geo_settings_was_open: bool,
     icon_stat_at: Option<std::time::Instant>,
     screenshot_arm: bool,
     screenshot_pending: Option<&'static str>,
@@ -271,30 +277,34 @@ fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
     let stroke = egui::Stroke::new(1.6, col);
     match kind {
         "refresh" => {
-            // Clean circular arrow, centered like grid/list:
-            // 270-degree arc opening at top-right, arrowhead
-            // tangent at the arc end.
-            // Tip at the right (3 o'clock), gap lower-right:
-            // a top gap + barbs read as a power symbol.
-            let r = 6.5;
-            let start = 0.9;
-            let sweep = std::f32::consts::TAU - 0.9;
-            let pts: Vec<egui::Pos2> = (0..=32).map(|i| {
-                let a = start + (i as f32 / 32.0) * sweep;
+            // Classic circular arrow: 300-degree arc with the
+            // opening at upper-right and a filled triangular
+            // head there, pointing clockwise (down-right).
+            // A near-closed ring with thin barbs read as a
+            // power symbol; the wide gap + solid head doesn't.
+            let r = 6.8;
+            let end = -0.85; // upper-right, ~-49 degrees
+            let sweep = 5.24; // 300 degrees, clockwise
+            let start = end - sweep;
+            let pts: Vec<egui::Pos2> = (0..=48).map(|i| {
+                let a = start + (i as f32 / 48.0) * sweep;
                 egui::pos2(c.x + r * a.cos(), c.y + r * a.sin())
             }).collect();
-            painter.add(egui::Shape::line(pts, stroke));
-            // Arrowhead at arc end (angle TAU = right side),
-            // pointing down/clockwise, two short barbs.
-            let end = start + sweep;
+            painter.add(egui::Shape::line(pts,
+                egui::Stroke::new(1.8, col)));
             let tip = egui::pos2(c.x + r * end.cos(),
                                  c.y + r * end.sin());
             let tangent = egui::vec2(-end.sin(), end.cos());
             let radial = egui::vec2(end.cos(), end.sin());
-            painter.line_segment([tip,
-                tip - tangent * 4.5 + radial * 3.5], stroke);
-            painter.line_segment([tip,
-                tip - tangent * 4.5 - radial * 3.5], stroke);
+            // Solid head: tip pushed past the arc end along
+            // the tangent, base straddling the arc.
+            let head_tip = tip + tangent * 1.9;
+            let base = tip - tangent * 1.7;
+            painter.add(egui::Shape::convex_polygon(vec![
+                head_tip,
+                base + radial * 2.7,
+                base - radial * 2.7,
+            ], col, egui::Stroke::NONE));
         }
         "grid" => {
             for dx in [-8.0, 1.0] { for dy in [-8.0, 1.0] {
@@ -380,6 +390,8 @@ impl App {
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
             last_window: None, last_refresh_click: None, resize_drag: None,
             last_viewport: None, last_frame_at: None, last_search_len: 0,
+            geo_search: None, geo_menu_rows: Vec::new(),
+            geo_deferred: None, geo_settings_was_open: false,
             screenshot_arm: false,
             screenshot_pending: None, screenshot_main: None,
             screenshot_wait: 0, settings_rect: None, screenshot_ppp: 1.0,
@@ -761,7 +773,7 @@ impl eframe::App for App {
             // at smaller sizes. Search shrinks first; caption
             // buttons never move or clip.
             egui::Frame::new().fill(egui::Color32::BLACK)
-                .inner_margin(egui::Margin::symmetric(16, 10))
+                .inner_margin(egui::Margin::symmetric(16, 8))
                 .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.horizontal(|ui| {
@@ -804,15 +816,16 @@ impl eframe::App for App {
                     // Squared outlined field: magnifier left,
                     // Ctrl+K right-aligned, like the reference.
                     let resp = egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(0x0d, 0x14, 0x20))
-                        .stroke(egui::Stroke::new(1.0, BORDER))
-                        .corner_radius(2.0)
-                        .inner_margin(egui::Margin::symmetric(8, 0))
+                        .fill(egui::Color32::from_rgb(0x0a, 0x0f, 0x16))
+                        .stroke(egui::Stroke::new(1.0,
+                            egui::Color32::from_rgb(0x36, 0x44, 0x5a)))
+                        .corner_radius(0.0)
+                        .inner_margin(egui::Margin::symmetric(12, 0))
                         .show(ui, |ui| {
-                        ui.set_width(search_w - 16.0);
-                        ui.set_height(32.0);
+                        ui.set_width(search_w - 24.0);
+                        ui.set_height(36.0);
                         ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             // Magnifier glyph, drawn.
                             let (mrect, _) = ui.allocate_exact_size(
                                 egui::vec2(16.0, 16.0),
@@ -820,27 +833,51 @@ impl eframe::App for App {
                             let mc = egui::pos2(
                                 mrect.center().x - 1.5,
                                 mrect.center().y - 1.5);
-                            ui.painter().circle_stroke(mc, 5.0,
-                                egui::Stroke::new(1.6, MUTED));
+                            ui.painter().circle_stroke(mc, 4.2,
+                                egui::Stroke::new(1.3,
+                                    egui::Color32::from_rgb(0x9a, 0xa7, 0xb8)));
                             ui.painter().line_segment([
-                                egui::pos2(mc.x + 3.5, mc.y + 3.5),
-                                egui::pos2(mc.x + 7.5, mc.y + 7.5)],
-                                egui::Stroke::new(1.6, MUTED));
-                            let edit_w = (search_w - 16.0 - 16.0
-                                - 6.0 - 42.0).max(40.0);
+                                egui::pos2(mc.x + 3.0, mc.y + 3.0),
+                                egui::pos2(mc.x + 6.5, mc.y + 6.5)],
+                                egui::Stroke::new(1.3,
+                                    egui::Color32::from_rgb(0x9a, 0xa7, 0xb8)));
+                            let edit_w = (search_w - 24.0 - 16.0
+                                - 8.0 - 44.0).max(40.0);
                             let search = egui::TextEdit::singleline(
                                 &mut self.search)
-                                .hint_text("Search apps")
+                                .hint_text(egui::RichText::new(
+                                    "Search apps").size(13.0)
+                                    .color(egui::Color32::from_rgb(
+                                        0xa7, 0xb3, 0xc2)))
+                                .font(egui::FontId::proportional(13.0))
+                                .vertical_align(egui::Align::Center)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(edit_w);
                             let resp = ui.add_sized(
-                                egui::vec2(edit_w, 32.0), search);
-                            ui.with_layout(
+                                egui::vec2(edit_w, 36.0), search);
+                            let ctrl = ui.with_layout(
                                 egui::Layout::right_to_left(
                                     egui::Align::Center), |ui| {
                                 ui.label(egui::RichText::new("Ctrl+K")
-                                    .size(11.0).color(MUTED));
-                            });
+                                    .size(13.0).color(
+                                        egui::Color32::from_rgb(
+                                            0x8a, 0x99, 0xad)))
+                            }).inner;
+                            // Geometry audit capture.
+                            let ph_w = ui.fonts_mut(|f| f
+                                .layout_no_wrap("Search apps".into(),
+                                    egui::FontId::proportional(13.0),
+                                    MUTED).size());
+                            let ph = egui::Rect::from_min_size(
+                                egui::pos2(resp.rect.min.x + 4.0,
+                                    resp.rect.center().y
+                                        - ph_w.y / 2.0), ph_w);
+                            let base = |r: egui::Rect|
+                                r.center().y + 13.0 * 0.35;
+                            self.geo_search = Some((ph, ctrl.rect,
+                                base(ph), base(ctrl.rect),
+                                egui::Rect::from_center_size(mc,
+                                    egui::vec2(15.0, 15.0))));
                             resp
                         }).inner
                     }).inner;
@@ -1139,6 +1176,7 @@ impl eframe::App for App {
                 diag::log(format!(
                     "window {:.0}x{:.0} scale {:.2} maximized={} buttons: {}",
                     cur.0.x, cur.0.y, cur.1, cur.2, rects.join("; ")));
+                self.geo_audit("resize");
             }
             self.prev_hit_rects = self.hit_rects.clone();
         }
@@ -1149,6 +1187,10 @@ impl eframe::App for App {
                 self.detail = None;
             }
         }
+        if self.show_settings && !self.geo_settings_was_open {
+            self.geo_audit("settings-open");
+        }
+        self.geo_settings_was_open = self.show_settings;
         if self.show_settings {
             self.settings_window(&ctx, &status);
         }
@@ -1225,11 +1267,44 @@ impl App {
                  "Install anyway")
             };
             let mut open = true;
-            egui::Window::new(title).open(&mut open).resizable(false)
+            egui::Window::new(egui::RichText::new(title)
+                    .size(15.0).strong()
+                    .color(egui::Color32::WHITE))
+                .open(&mut open).resizable(false).collapsible(false)
+                .min_width(380.0)
+                .frame(egui::Frame::window(
+                    &ctx.global_style())
+                    .fill(egui::Color32::from_rgb(0x0d, 0x14, 0x20))
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::same(18)))
                 .show(ctx, |ui| {
-                    ui.label(body);
-                    ui.horizontal(|ui| {
-                        if ui.button(go).clicked() {
+                    ui.set_min_width(344.0);
+                    ui.label(egui::RichText::new(body).size(13.5)
+                        .color(egui::Color32::from_rgb(
+                            0xc4, 0xcf, 0xdd)));
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(
+                        egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        hover_glow(ui,
+                            egui::Color32::from_rgb(0x12, 0x1a, 0x2a));
+                        if ui.add(egui::Button::new(
+                                egui::RichText::new("Cancel")
+                                    .size(13.0))
+                            .corner_radius(2.0)
+                            .min_size(egui::vec2(88.0, 32.0)))
+                            .clicked() {
+                            self.confirm = None;
+                        }
+                        hover_glow(ui,
+                            egui::Color32::from_rgb(0x16, 0x2c, 0x47));
+                        if ui.add(egui::Button::new(
+                                egui::RichText::new(go).size(13.0)
+                                    .color(egui::Color32::WHITE))
+                            .corner_radius(2.0)
+                            .min_size(egui::vec2(160.0, 32.0)))
+                            .clicked() {
                             if action == "force" {
                                 diag::log(format!(
                                     "action: force update {repo} confirmed"));
@@ -1245,12 +1320,88 @@ impl App {
                             }
                             self.confirm = None;
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.confirm = None;
-                        }
                     });
                 });
             if !open { self.confirm = None; }
+        }
+    }
+
+    /// Geometry audit: log rects/baselines/bounds and warn on
+    /// >1px misalignment. Called on resize + settings open.
+    fn geo_audit(&self, why: &str) {
+        let fmt = |r: egui::Rect| format!(
+            "({:.1},{:.1})-({:.1},{:.1})", r.min.x, r.min.y,
+            r.max.x, r.max.y);
+        let mut warns: Vec<String> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
+        if let Some((ph, ctrl, ph_base, ctrl_base, mag)) =
+            self.geo_search {
+            parts.push(format!(
+                "search placeholder {} baseline={:.1} ctrlk {} \
+                 baseline={:.1} magnifier {}",
+                fmt(ph), ph_base, fmt(ctrl), ctrl_base, fmt(mag)));
+            let d = (ph_base - ctrl_base).abs();
+            if d > 1.0 { warns.push(format!(
+                "search baseline delta {d:.1}px")); }
+            let d = (mag.center().y - ph.center().y).abs();
+            if d > 1.0 { warns.push(format!(
+                "magnifier center delta {d:.1}px")); }
+        }
+        let get = |label: &str| self.hit_rects.iter()
+            .find(|(l, _)| l == label).map(|(_, r)| *r);
+        if let (Some(search), Some(gear)) =
+            (get("search"), get("settings-gear")) {
+            parts.push(format!("search field {} gear {}",
+                fmt(search), fmt(gear)));
+            let d = (search.center().y - gear.center().y).abs();
+            if d > 1.0 { warns.push(format!(
+                "search/gear center delta {d:.1}px")); }
+        }
+        if let Some(refresh) = get("refresh") {
+            // Glyph bounds: r=6.8 arc + head, centered.
+            let glyph = egui::Rect::from_center_size(
+                refresh.center(), egui::vec2(17.6, 15.2));
+            parts.push(format!("refresh button {} glyph {}",
+                fmt(refresh), fmt(glyph)));
+        }
+        let filters: Vec<egui::Rect> = self.hit_rects.iter()
+            .filter(|(l, _)| l.starts_with("filter-"))
+            .map(|(_, r)| *r).collect();
+        if filters.len() > 1 {
+            let top = filters[0].min.y;
+            for r in &filters {
+                if (r.min.y - top).abs() > 1.0 {
+                    warns.push(format!(
+                        "filter top delta {:.1}px",
+                        (r.min.y - top).abs()));
+                }
+            }
+            parts.push(format!("filters {} tops={:.1}",
+                filters.len(), top));
+        }
+        if !self.geo_menu_rows.is_empty() {
+            parts.push(format!("menu rows heights={:?}",
+                self.geo_menu_rows.iter()
+                    .map(|h| format!("{h:.1}"))
+                    .collect::<Vec<_>>()));
+            let h0 = self.geo_menu_rows[0];
+            for h in &self.geo_menu_rows {
+                if (h - h0).abs() > 1.0 { warns.push(format!(
+                    "menu row height delta {:.1}px",
+                    (h - h0).abs())); }
+            }
+        }
+        if let Some((label, btn)) = self.geo_deferred {
+            parts.push(format!("deferred label {} force {}",
+                fmt(label), fmt(btn)));
+            let d = (label.center().y - btn.center().y).abs();
+            if d > 1.0 { warns.push(format!(
+                "deferred/force center delta {d:.1}px")); }
+        }
+        diag::log(format!("geo audit ({why}): {}",
+            parts.join("; ")));
+        for w in warns {
+            diag::log(format!("geo audit WARN ({why}): {w}"));
         }
     }
     fn apps_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
@@ -1374,15 +1525,22 @@ impl App {
                                     egui::Color32::TRANSPARENT;
                                 let pinned = prefs.pinned.contains(&app.repo);
                                 let hidden = prefs.hidden.contains(&app.repo);
-                                if app.installed && ui.button("Open").clicked() {
+                                if app.installed {
+                                    let row = ui.button("Open");
+                                    self.geo_menu_rows =
+                                        vec![row.rect.height()];
+                                    if row.clicked() {
                                     if app.is_self() {
                                         self.detail = Some(app.repo.clone());
                                     } else {
                                         self.open_counted(app, prefs);
                                     }
                                     ui.close();
+                                    }
                                 }
-                                if ui.button("Release notes").clicked() {
+                                let row_rel = ui.button("Release notes");
+                                self.geo_menu_rows.push(row_rel.rect.height());
+                                if row_rel.clicked() {
                                     self.detail = Some(app.repo.clone());
                                     ui.close();
                                 }
@@ -1565,24 +1723,37 @@ impl App {
             if !app.busy.is_empty() {
                 ui.horizontal(|ui| {
                     if app.busy.starts_with("Update deferred") {
-                        ui.label(egui::RichText::new(&app.busy)
-                            .size(13.0).color(CYAN));
-                        hover_glow(ui,
-                            egui::Color32::from_rgb(0x1d, 0x4e, 0x89));
-                        let btn = egui::Button::new(
-                            egui::RichText::new("Force update").size(13.0))
-                            .corner_radius(2.0);
-                        let resp = ui.add(btn);
-                        self.reg_hit(
-                            &format!("card:{}:Force update", app.repo),
-                            resp.rect);
-                        if resp.clicked() {
-                            diag::log(format!(
-                                "action: card {} Force update",
-                                app.repo));
-                            self.confirm = Some((app.repo.clone(),
-                                "force".into(), String::new()));
-                        }
+                        let deferred_label = ui.label(
+                            egui::RichText::new(&app.busy)
+                                .size(12.5).color(MUTED));
+                        // Subtle outlined button, right-aligned
+                        // with the card edge — not a solid block.
+                        ui.with_layout(egui::Layout::right_to_left(
+                            egui::Align::Center), |ui| {
+                            hover_glow(ui,
+                                egui::Color32::from_rgb(0x12, 0x1a, 0x2a));
+                            let btn = egui::Button::new(
+                                egui::RichText::new("Force update")
+                                    .size(12.5)
+                                    .color(egui::Color32::from_rgb(
+                                        0xd6, 0xde, 0xe8)))
+                                .corner_radius(2.0)
+                                .min_size(egui::vec2(104.0, 28.0));
+                            let resp = ui.add(btn);
+                            self.geo_deferred = Some(
+                                (deferred_label.rect, resp.rect));
+                            self.reg_hit(
+                                &format!("card:{}:Force update",
+                                    app.repo),
+                                resp.rect);
+                            if resp.clicked() {
+                                diag::log(format!(
+                                    "action: card {} Force update",
+                                    app.repo));
+                                self.confirm = Some((app.repo.clone(),
+                                    "force".into(), String::new()));
+                            }
+                        });
                     } else {
                         ui.spinner();
                         ui.add_space(8.0);
