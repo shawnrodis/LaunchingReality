@@ -11,6 +11,13 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v1.png)
 
+**Patched 2026-12-27 (v0.1.0):** catalog checks are atom-feed-first
+(the releases API is only hit when a feed changed), tray-hidden and
+server checks run every 30 minutes, rate-limit backoff persists
+across restarts, 304 responses reuse the cached catalog instead of
+gutting it, and an unknown install fingerprint baselines instead of
+reinstalling the same version.
+
 ## How it works
 
 - Card grid of every app: icon, description, download size,

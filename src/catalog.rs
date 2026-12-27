@@ -319,8 +319,10 @@ pub fn rate_remaining() -> Option<i64> {
 /// How long the engine should wait before the next pass, given
 /// the last seen quota. Low quota stretches the interval instead
 /// of spending the fleet's remaining calls on 304s.
-pub fn suggested_interval_secs(server_mode: bool) -> u64 {
-    if server_mode { return 30 * 60; }
+pub fn suggested_interval_secs(server_mode: bool, window_hidden: bool) -> u64 {
+    // Tray-hidden/server: nobody is looking, 30 min is plenty
+    // and keeps the unauthenticated quota for real changes.
+    if server_mode || window_hidden { return 30 * 60; }
     let backoff = backoff_secs();
     if backoff > 0 { return (backoff as u64 + 30).max(5 * 60); }
     match rate_remaining() {
@@ -754,7 +756,8 @@ mod tests {
     }
     #[test]
     fn server_mode_interval_is_long() {
-        assert_eq!(suggested_interval_secs(true), 30 * 60);
+        assert_eq!(suggested_interval_secs(true, false), 30 * 60);
+        assert_eq!(suggested_interval_secs(false, true), 30 * 60);
     }
     #[test]
     fn names_prettify() {

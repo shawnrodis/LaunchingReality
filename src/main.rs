@@ -262,6 +262,7 @@ impl App {
             status: "Checking for updates…".into(),
             history: engine::load_history(),
             prefs,
+            window_hidden: start_hidden,
             ..Default::default()
         }));
         let cmd = engine::spawn_engine(shared.clone());
@@ -513,6 +514,7 @@ impl eframe::App for App {
             match a {
                 TrayAction::Show => {
                     self.hidden = false;
+                    if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -537,9 +539,13 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
+            if let Ok(mut s) = self.shared.lock() { s.window_hidden = true; }
             diag::log("window hidden to tray (engine keeps updating)");
         }
-        if ctx.input(|i| i.focused) { self.hidden = false; }
+        if ctx.input(|i| i.focused) {
+            self.hidden = false;
+            if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
+        }
         // Ctrl+K search, like the reference layout.
         if ctx.input(|i| i.modifiers.command
             && i.key_pressed(egui::Key::K)) {

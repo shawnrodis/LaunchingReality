@@ -57,6 +57,7 @@ pub struct Shared {
     pub checking: bool,
     pub history: Vec<String>,
     pub prefs: Prefs,
+    pub window_hidden: bool,
 }
 
 pub enum Cmd {
@@ -576,8 +577,9 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
         if new > cur { app.update_needed = true; return; }
         if new < cur { return; }
         match tracked.get(&app.repo) {
-            Some(t) => app.update_needed = t.fingerprint != fp,
-            None => { tracked.insert(app.repo.clone(),
+            Some(t) if t.version == app.version =>
+                app.update_needed = t.fingerprint != fp,
+            _ => { tracked.insert(app.repo.clone(),
                 Tracked { version: app.version.clone(), fingerprint: fp }); }
         }
         return;
@@ -607,28 +609,13 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
                 || (new == cur && t.fingerprint != fp);
         }
         None => {
-            // Exe older than the asset => predates this release.
-            let exe_mtime = std::fs::metadata(&app.exe_path)
-                .and_then(|m| m.modified()).ok();
-            let asset_time = parse_rfc3339(&asset.updated_at);
-            let stale = match (exe_mtime, asset_time) {
-                (Some(m), Some(a)) => m
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| (d.as_secs() as i64) < a - 120)
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if stale {
-                app.update_needed = true;
-            } else {
-                // Exe is at least as new as the release asset and
-                // the app records no version anywhere (Leveling /
-                // Mastering Reality installers write none): the
-                // installed copy is this version.
-                app.installed_version = app.version.clone();
-                tracked.insert(app.repo.clone(), Tracked {
-                    version: app.version.clone(), fingerprint: fp });
-            }
+            // Unknown fingerprint is not an update: baseline the
+            // installed copy instead of reinstalling it (the
+            // same-version reinstall loop). A later asset swap
+            // changes the fingerprint and then counts.
+            app.installed_version = app.version.clone();
+            tracked.insert(app.repo.clone(), Tracked {
+                version: app.version.clone(), fingerprint: fp });
         }
     }
 }
@@ -1176,13 +1163,14 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
     let mut pending: std::collections::VecDeque<Cmd> =
         std::collections::VecDeque::new();
     loop {
-        let (server_mode, _) = shared.lock()
-            .map(|s| (s.prefs.server_mode, ())).unwrap_or((false, ()));
+        let (server_mode, window_hidden) = shared.lock()
+            .map(|s| (s.prefs.server_mode, s.window_hidden))
+            .unwrap_or((false, true));
         // Atom-first passes are cheap, but low GitHub quota
         // stretches the interval (15/30 min, or until reset)
         // instead of spending remaining calls on 304s.
         let interval = if first { 0 }
-            else { catalog::suggested_interval_secs(server_mode) };
+            else { catalog::suggested_interval_secs(server_mode, window_hidden) };
         first = false;
         // Jitter ±30s so the fleet doesn't stampede GitHub.
         let jitter = (std::time::SystemTime::now()
@@ -1517,6 +1505,45 @@ mod tests {
             let app = AppInfo { repo: repo.into(), ..Default::default() };
             assert_eq!(exe_candidates(&app)[0], exe);
         }
+    }
+
+    #[test]
+    fn unknown_fingerprint_baselines_not_updates() {
+        // Same version, no recorded fingerprint: never reinstall
+        // (the PaperTrail/self loop). A later fingerprint change
+        // against the baseline is a real same-version patch.
+        let asset = Asset { name: "PaperTrail-v0.2.0.dmg".into(),
+            url: "u".into(), size: 1, updated_at: "t".into(),
+            digest: "sha256:a".into() };
+        let mut app = AppInfo { repo: "PaperTrail".into(),
+            version: "0.2.0".into(), installed: true,
+            installed_version: "0.2.0".into(),
+            macos: Some(asset.clone()), windows: Some(asset),
+            ..Default::default() };
+        let mut tracked = HashMap::new();
+        assess(&mut app, &mut tracked);
+        assert!(!app.update_needed);
+        assert!(tracked.contains_key("PaperTrail"));
+        // Asset swapped under the same version: now it counts.
+        app.macos.as_mut().unwrap().digest = "sha256:b".into();
+        app.windows.as_mut().unwrap().digest = "sha256:b".into();
+        assess(&mut app, &mut tracked);
+        assert!(app.update_needed);
+    }
+    #[test]
+    fn unknown_installed_version_baselines() {
+        let asset = Asset { name: "LevelingReality.dmg".into(),
+            url: "u".into(), size: 1, updated_at: "t".into(),
+            digest: String::new() };
+        let mut app = AppInfo { repo: "LevelingReality".into(),
+            version: "0.1.0".into(), installed: true,
+            exe_path: "/nonexistent".into(),
+            macos: Some(asset.clone()), windows: Some(asset),
+            ..Default::default() };
+        let mut tracked = HashMap::new();
+        assess(&mut app, &mut tracked);
+        assert!(!app.update_needed);
+        assert_eq!(app.installed_version, "0.1.0");
     }
     #[test]
     fn stamp_roundtrip() {
