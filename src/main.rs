@@ -422,6 +422,26 @@ impl eframe::App for App {
                 .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                // Background drag surface for the whole bar:
+                // widgets drawn after it take precedence, so any
+                // empty area drags and double-click toggles
+                // maximize/restore, both OS.
+                let bar_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), 32.0));
+                let bar = ui.interact(bar_rect,
+                    ui.id().with("titlebar"),
+                    egui::Sense::click_and_drag());
+                if bar.drag_started() {
+                    ctx.send_viewport_cmd(
+                        egui::ViewportCommand::StartDrag);
+                }
+                if bar.double_clicked() {
+                    let max = ctx.input(|i| i.viewport()
+                        .maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(
+                        egui::ViewportCommand::Maximized(!max));
+                }
                 ui.horizontal(|ui| {
                     #[cfg(target_os = "macos")]
                     ui.add_space(64.0); // traffic lights
