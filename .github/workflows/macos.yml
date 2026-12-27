@@ -14,7 +14,7 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Tests
-        run: cargo test --lib
+        run: cargo test --lib --bin launching_reality
       - name: Build universal
         run: |
           cargo build --release --bin launching_reality --target aarch64-apple-darwin

@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Tests
-        run: cargo test --lib
+        run: cargo test --lib --bin launching_reality
       - name: Build
         run: cargo build --release --bin launching_reality
       - name: Verify icon resource embedded

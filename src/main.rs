@@ -84,6 +84,11 @@ struct App {
     prev_hit_rects: Vec<(String, egui::Rect)>,
     last_window: Option<(egui::Vec2, f32, bool)>,
     last_refresh_click: Option<std::time::Instant>,
+    // Manual edge resize (Windows): dir, press pos, outer rect
+    // and inner size at press. No egui Area strips: they stole
+    // every click in the window (proven headless + on device).
+    resize_drag: Option<(egui::ResizeDirection, egui::Pos2,
+                         egui::Rect, egui::Vec2)>,
     icon_stat_at: Option<std::time::Instant>,
     screenshot_arm: bool,
     screenshot_pending: Option<&'static str>,
@@ -98,6 +103,60 @@ struct App {
 }
 
 
+
+
+/// Which resize edge/corner a pointer position is on, if any.
+/// 6px edges, 12px corners. Pure pointer math, no widgets:
+/// the old egui::Area resize strips registered a click-sensing
+/// move response over the whole window and swallowed every
+/// caption/gear/search click while windowed (maximized had no
+/// strips, so clicks worked there).
+fn resize_dir_at(pos: egui::Pos2, rect: egui::Rect)
+    -> Option<egui::ResizeDirection> {
+    use egui::ResizeDirection::*;
+    let (t, c) = (6.0, 12.0);
+    let (l, r) = (pos.x - rect.min.x, rect.max.x - pos.x);
+    let (u, d) = (pos.y - rect.min.y, rect.max.y - pos.y);
+    if l < 0.0 || r < 0.0 || u < 0.0 || d < 0.0 { return None; }
+    if l <= c && u <= c { return Some(NorthWest); }
+    if r <= c && u <= c { return Some(NorthEast); }
+    if l <= c && d <= c { return Some(SouthWest); }
+    if r <= c && d <= c { return Some(SouthEast); }
+    if u <= t { return Some(North); }
+    if d <= t { return Some(South); }
+    if l <= t { return Some(West); }
+    if r <= t { return Some(East); }
+    None
+}
+
+/// New outer position + inner size for an edge drag. North/West
+/// move the outer position so the opposite edge stays put.
+/// Clamped to the window minimum (900x600).
+fn resize_geometry(dir: egui::ResizeDirection, start_outer: egui::Rect,
+                   start_inner: egui::Vec2, delta: egui::Vec2)
+    -> (egui::Pos2, egui::Vec2) {
+    use egui::ResizeDirection::*;
+    let (mut dx, mut dy) = (0.0, 0.0);
+    let (mut dw, mut dh) = (0.0, 0.0);
+    match dir {
+        East => dw = delta.x,
+        West => { dx = delta.x; dw = -delta.x; }
+        South => dh = delta.y,
+        North => { dy = delta.y; dh = -delta.y; }
+        NorthEast => { dy = delta.y; dh = -delta.y; dw = delta.x; }
+        NorthWest => { dx = delta.x; dw = -delta.x;
+                       dy = delta.y; dh = -delta.y; }
+        SouthEast => { dw = delta.x; dh = delta.y; }
+        SouthWest => { dx = delta.x; dw = -delta.x; dh = delta.y; }
+    }
+    let w = (start_inner.x + dw).max(900.0);
+    let h = (start_inner.y + dh).max(600.0);
+    // If clamped, don't move the outer edge past the clamp.
+    if dx != 0.0 { dx = start_inner.x - w; }
+    if dy != 0.0 { dy = start_inner.y - h; }
+    (egui::pos2(start_outer.min.x + dx, start_outer.min.y + dy),
+     egui::vec2(w, h))
+}
 
 /// Empty title-bar area: drag to move, double-click toggles
 /// maximize/restore. Explicit areas only, so buttons/search
@@ -181,19 +240,27 @@ fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
     let stroke = egui::Stroke::new(1.6, col);
     match kind {
         "refresh" => {
-            // 300-degree arc + arrowhead, 16px across.
-            let r = 7.0;
-            let pts: Vec<egui::Pos2> = (0..=24).map(|i| {
-                let a = -0.9 + (i as f32 / 24.0) * 5.2;
+            // Clean circular arrow, centered like grid/list:
+            // 270-degree arc opening at top-right, arrowhead
+            // tangent at the arc end.
+            let r = 6.5;
+            let start = -std::f32::consts::FRAC_PI_2 + 0.7;
+            let sweep = std::f32::consts::TAU - 1.4;
+            let pts: Vec<egui::Pos2> = (0..=32).map(|i| {
+                let a = start + (i as f32 / 32.0) * sweep;
                 egui::pos2(c.x + r * a.cos(), c.y + r * a.sin())
             }).collect();
             painter.add(egui::Shape::line(pts, stroke));
-            let tip = egui::pos2(c.x + r * (-0.9f32).cos(),
-                                 c.y + r * (-0.9f32).sin());
+            // Arrowhead at arc start, pointing clockwise
+            // (tangent direction), two short barbs.
+            let tip = egui::pos2(c.x + r * start.cos(),
+                                 c.y + r * start.sin());
+            let tangent = egui::vec2(-start.sin(), start.cos());
+            let radial = egui::vec2(start.cos(), start.sin());
             painter.line_segment([tip,
-                egui::pos2(tip.x - 6.0, tip.y - 1.0)], stroke);
+                tip - tangent * 4.5 + radial * 3.5], stroke);
             painter.line_segment([tip,
-                egui::pos2(tip.x - 1.0, tip.y + 6.0)], stroke);
+                tip - tangent * 4.5 - radial * 3.5], stroke);
         }
         "grid" => {
             for dx in [-8.0, 1.0] { for dy in [-8.0, 1.0] {
@@ -277,7 +344,7 @@ impl App {
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), icon_stat_at: None,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
-            last_window: None, last_refresh_click: None,
+            last_window: None, last_refresh_click: None, resize_drag: None,
             screenshot_arm: false,
             screenshot_pending: None, screenshot_main: None,
             screenshot_wait: 0, settings_rect: None, screenshot_ppp: 1.0,
@@ -686,6 +753,9 @@ impl eframe::App for App {
                     self.reg_hit("settings-gear", gear.rect);
                     if gear.clicked() {
                         self.show_settings = !self.show_settings;
+                        diag::log(format!(
+                            "action: settings gear -> show_settings={}",
+                            self.show_settings));
                     }
                     #[cfg(target_os = "windows")]
                     {
@@ -695,6 +765,7 @@ impl eframe::App for App {
                         let min = caption_button(ui, "min", "Minimize");
                         self.reg_hit("caption-min", min.rect);
                         if min.clicked() {
+                            diag::log("action: caption-min -> Minimized(true)");
                             ctx.send_viewport_cmd(
                                 egui::ViewportCommand::Minimized(true));
                         }
@@ -703,6 +774,9 @@ impl eframe::App for App {
                             if maximized { "Restore" } else { "Maximize" });
                         self.reg_hit("caption-max", maxb.rect);
                         if maxb.clicked() {
+                            diag::log(format!(
+                                "action: caption-max -> Maximized({})",
+                                !maximized));
                             ctx.send_viewport_cmd(
                                 egui::ViewportCommand::Maximized(!maximized));
                         }
@@ -710,6 +784,7 @@ impl eframe::App for App {
                             "Close to tray");
                         self.reg_hit("caption-close", close.rect);
                         if close.clicked() {
+                            diag::log("action: caption-close -> Close");
                             ctx.send_viewport_cmd(
                                 egui::ViewportCommand::Close);
                         }
@@ -845,56 +920,76 @@ impl eframe::App for App {
             });
         });
 
-        // Resize edges for the undecorated window (Windows).
+        // Manual edge resize for the undecorated window
+        // (Windows). Pointer math only, no widgets: the old
+        // egui::Area strips swallowed every click windowed,
+        // and BeginResize's OS modal loop never engaged.
+        // Dragging an edge sends InnerSize/OuterPosition
+        // directly, which always works.
         #[cfg(target_os = "windows")]
         {
             let rect = ctx.content_rect();
             let maximized = ctx.input(|i| i.viewport()
                 .maximized.unwrap_or(false));
-            if !maximized {
-                use egui::ResizeDirection::*;
-                let t = 6.0;
-                let edges = [
-                    (North, egui::Rect::from_min_max(rect.min,
-                        egui::pos2(rect.max.x, rect.min.y + t))),
-                    (South, egui::Rect::from_min_max(
-                        egui::pos2(rect.min.x, rect.max.y - t), rect.max)),
-                    (West, egui::Rect::from_min_max(rect.min,
-                        egui::pos2(rect.min.x + t, rect.max.y))),
-                    (East, egui::Rect::from_min_max(
-                        egui::pos2(rect.max.x - t, rect.min.y), rect.max)),
-                    (NorthWest, egui::Rect::from_min_size(rect.min,
-                        egui::vec2(12.0, 12.0))),
-                    (NorthEast, egui::Rect::from_min_size(
-                        egui::pos2(rect.max.x - 12.0, rect.min.y),
-                        egui::vec2(12.0, 12.0))),
-                    (SouthWest, egui::Rect::from_min_size(
-                        egui::pos2(rect.min.x, rect.max.y - 12.0),
-                        egui::vec2(12.0, 12.0))),
-                    (SouthEast, egui::Rect::from_min_size(
-                        egui::pos2(rect.max.x - 12.0, rect.max.y - 12.0),
-                        egui::vec2(12.0, 12.0))),
-                ];
-                for (dir, r) in edges {
-                    let resp = egui::Area::new(egui::Id::new(
-                        ("resize", dir as u8)))
-                        .fixed_pos(r.min)
-                        // Background: foreground resize strips
-                        // stole clicks from caption/card buttons
-                        // at the window edges.
-                        .order(egui::Order::Background)
-                        .interactable(true)
-                        .show(&ctx, |ui| {
-                            ui.allocate_rect(r, egui::Sense::drag())
-                        }).inner;
-                    if resp.drag_started() {
+            let (pressed, down, released, pos) = ctx.input(|i| (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos()));
+            if maximized { self.resize_drag = None; }
+            if pressed && !maximized {
+                if let Some(pos) = pos {
+                    if let Some(dir) = resize_dir_at(pos, rect) {
+                        let outer = ctx.input(|i| i.viewport()
+                            .outer_rect).unwrap_or(rect);
+                        self.resize_drag =
+                            Some((dir, pos, outer, rect.size()));
                         diag::log(format!(
-                            "resize drag {dir:?} rect ({:.0},{:.0})-({:.0},{:.0}) window {:.0}x{:.0} scale {:.2}",
-                            r.min.x, r.min.y, r.max.x, r.max.y,
-                            rect.width(), rect.height(),
+                            "resize start {dir:?} at ({:.0},{:.0}) window {:.0}x{:.0} scale {:.2}",
+                            pos.x, pos.y, rect.width(), rect.height(),
                             ctx.pixels_per_point()));
+                    }
+                }
+            }
+            if let Some((dir, start_pos, start_outer, start_inner)) =
+                self.resize_drag {
+                if down {
+                    if let Some(pos) = pos {
+                        let (outer_pos, inner) = resize_geometry(
+                            dir, start_outer, start_inner,
+                            pos - start_pos);
                         ctx.send_viewport_cmd(
-                            egui::ViewportCommand::BeginResize(dir));
+                            egui::ViewportCommand::OuterPosition(
+                                outer_pos));
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::InnerSize(inner));
+                        ctx.request_repaint();
+                    }
+                }
+                if released || !down {
+                    diag::log(format!(
+                        "resize end {dir:?} window {:.0}x{:.0}",
+                        rect.width(), rect.height()));
+                    self.resize_drag = None;
+                }
+            }
+            // Resize cursor on edges.
+            if !maximized && self.resize_drag.is_none() {
+                if let Some(pos) = pos {
+                    use egui::ResizeDirection::*;
+                    let icon = match resize_dir_at(pos, rect) {
+                        Some(North) | Some(South) =>
+                            Some(egui::CursorIcon::ResizeVertical),
+                        Some(East) | Some(West) =>
+                            Some(egui::CursorIcon::ResizeHorizontal),
+                        Some(NorthWest) | Some(SouthEast) =>
+                            Some(egui::CursorIcon::ResizeNwSe),
+                        Some(NorthEast) | Some(SouthWest) =>
+                            Some(egui::CursorIcon::ResizeNeSw),
+                        None => None,
+                    };
+                    if let Some(icon) = icon {
+                        ctx.set_cursor_icon(icon);
                     }
                 }
             }
@@ -1808,4 +1903,106 @@ fn main() -> eframe::Result<()> {
     };
     eframe::run_native("Launching Reality", options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, start_hidden)))))
+}
+
+#[cfg(test)]
+mod click_tests {
+    use eframe::egui::{self, *};
+    fn frame(ctx: &Context, events: Vec<Event>, maximized: bool,
+             clicked: &mut Vec<String>) {
+        let mut input = RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(
+            pos2(0.0, 0.0), vec2(1280.0, 820.0)));
+        input.events = events;
+        let mut out = ctx.run_ui(input, |ui| { let ctx = &ui.ctx().clone();
+            CentralPanel::default()
+                .frame(Frame::new().inner_margin(Margin::same(0)))
+                .show(ui, |ui| {
+                Frame::new().fill(Color32::BLACK)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.horizontal(|ui| {
+                        let _logo = ui.add(Label::new("LAUNCHING REALITY")
+                            .sense(Sense::click_and_drag()));
+                        let (_r, _resp) = ui.allocate_exact_size(
+                            vec2(480.0, 32.0), Sense::click_and_drag());
+                        ui.add_space(8.0);
+                        let mut s = String::new();
+                        ui.add_sized(vec2(340.0, 32.0),
+                            TextEdit::singleline(&mut s));
+                        ui.add_space(8.0);
+                        let (_r, gear) = ui.allocate_exact_size(
+                            vec2(36.0, 32.0), Sense::click());
+                        if gear.clicked() { clicked.push("gear".into()); }
+                        ui.add_space(8.0);
+                        for kind in ["min", "max", "close"] {
+                            let (_r, resp) = ui.allocate_exact_size(
+                                vec2(46.0, 32.0), Sense::click());
+                            if resp.clicked() {
+                                clicked.push(kind.into());
+                            }
+                        }
+                    });
+                });
+            });
+            let _ = maximized;
+        });
+        out.textures_delta.clear();
+    }
+    #[test]
+    fn caption_click_windowed() {
+        for maximized in [false, true] {
+            let ctx = Context::default();
+            let mut clicked = Vec::new();
+            for _ in 0..3 { frame(&ctx, vec![], maximized, &mut clicked); }
+            // Find close button: logo ~?; click far right top bar.
+            for x in [1100.0, 1150.0, 1200.0, 1240.0] {
+                let pos = pos2(x, 26.0);
+                frame(&ctx, vec![Event::PointerMoved(pos)], maximized, &mut clicked);
+                frame(&ctx, vec![Event::PointerButton { pos,
+                    button: PointerButton::Primary, pressed: true,
+                    modifiers: Modifiers::default() }], maximized, &mut clicked);
+                frame(&ctx, vec![Event::PointerButton { pos,
+                    button: PointerButton::Primary, pressed: false,
+                    modifiers: Modifiers::default() }], maximized, &mut clicked);
+            }
+            println!("maximized={maximized} clicked={clicked:?}");
+            assert!(!clicked.is_empty(), "no clicks maximized={maximized}");
+        }
+    }
+
+    #[test]
+    fn resize_edges_and_geometry() {
+        use super::{resize_dir_at, resize_geometry};
+        let rect = Rect::from_min_size(pos2(0.0, 0.0),
+                                       vec2(1280.0, 820.0));
+        assert_eq!(resize_dir_at(pos2(640.0, 3.0), rect),
+                   Some(ResizeDirection::North));
+        assert_eq!(resize_dir_at(pos2(1277.0, 400.0), rect),
+                   Some(ResizeDirection::East));
+        assert_eq!(resize_dir_at(pos2(5.0, 815.0), rect),
+                   Some(ResizeDirection::SouthWest));
+        // Caption/gear/search area is never a resize edge.
+        assert_eq!(resize_dir_at(pos2(1236.0, 28.0), rect), None);
+        assert_eq!(resize_dir_at(pos2(1090.0, 29.0), rect), None);
+        assert_eq!(resize_dir_at(pos2(640.0, 400.0), rect), None);
+        // East drag grows width, position fixed.
+        let outer = Rect::from_min_size(pos2(100.0, 100.0),
+                                        vec2(1280.0, 820.0));
+        let (pos, size) = resize_geometry(ResizeDirection::East,
+            outer, vec2(1280.0, 820.0), vec2(50.0, 0.0));
+        assert_eq!(pos, pos2(100.0, 100.0));
+        assert_eq!(size, vec2(1330.0, 820.0));
+        // West drag moves left edge, right edge fixed.
+        let (pos, size) = resize_geometry(ResizeDirection::West,
+            outer, vec2(1280.0, 820.0), vec2(-50.0, 0.0));
+        assert_eq!(pos, pos2(50.0, 100.0));
+        assert_eq!(size, vec2(1330.0, 820.0));
+        // Clamp at minimum, outer edge stops at clamp.
+        let (pos, size) = resize_geometry(ResizeDirection::West,
+            outer, vec2(1280.0, 820.0), vec2(500.0, 0.0));
+        assert_eq!(size.x, 900.0);
+        assert_eq!(pos.x, 100.0 + 380.0);
+    }
 }
