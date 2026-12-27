@@ -77,6 +77,10 @@ struct App {
     launch_opts: Option<(String, String)>, // repo, args being edited
     confirm: Option<(String, String, String)>, // repo, action, version
     show_settings: bool,
+    show_notifications: bool,
+    cleared_notifications: Vec<String>,
+    dismissed_notifications: Vec<String>,
+    notif_unread_tab: bool,
     status_note: String,
     quitting: bool,
     hidden: bool,
@@ -91,6 +95,44 @@ struct App {
     shot_tx: Sender<Arc<egui::ColorImage>>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     _tray: Option<tray_icon::TrayIcon>,
+}
+
+
+/// Bell announcements: recent releases/patches across apps
+/// (release-notes excerpt) + recent failures. History tab
+/// remains the full log. Returns (key, title, excerpt).
+fn notifications(apps: &[AppInfo], history: &[String])
+    -> Vec<(String, String, String)> {
+    let mut rel: Vec<&AppInfo> = apps.iter()
+        .filter(|a| !a.version.is_empty()).collect();
+    rel.sort_by(|a, b| b.release_date.cmp(&a.release_date));
+    let mut out = Vec::new();
+    for a in rel {
+        let excerpt: String = a.notes.lines()
+            .map(|l| l.trim().trim_start_matches('#').trim())
+            .filter(|l| !l.is_empty())
+            .take(3).collect::<Vec<_>>().join(" ");
+        let excerpt = if excerpt.chars().count() > 220 {
+            excerpt.chars().take(220).collect::<String>() + "…"
+        } else { excerpt };
+        out.push((
+            format!("release:{}:{}", a.repo, a.version),
+            format!("{} v{}", a.name, a.version),
+            excerpt));
+    }
+    for line in history.iter().take(50) {
+        if line.to_lowercase().contains("failed") {
+            out.push((format!("failed:{line}"),
+                "Update failed".to_string(), line.clone()));
+        }
+    }
+    out
+}
+
+fn save_lines(file: &str, lines: &[String]) {
+    let _ = std::fs::create_dir_all(diag::app_dir());
+    let _ = std::fs::write(diag::app_dir().join(file),
+        lines.join("\n"));
 }
 
 impl App {
@@ -137,7 +179,17 @@ impl App {
         Self {
             shared, cmd, tab: Tab::Apps, filter: Filter::All,
             search: String::new(), search_focus: false, detail: None, launch_opts: None, confirm: None,
-            show_settings: false, status_note: String::new(),
+            show_settings: false, show_notifications: false,
+            cleared_notifications: std::fs::read_to_string(
+                diag::app_dir().join("notifications-cleared.txt"))
+                .map(|t| t.lines().map(|l| l.to_string()).collect())
+                .unwrap_or_default(),
+            dismissed_notifications: std::fs::read_to_string(
+                diag::app_dir().join("notifications-dismissed.txt"))
+                .map(|t| t.lines().map(|l| l.to_string()).collect())
+                .unwrap_or_default(),
+            notif_unread_tab: true,
+            status_note: String::new(),
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), screenshot_arm: false,
             screenshot_pending: None, screenshot_main: None,
@@ -492,15 +544,37 @@ impl eframe::App for App {
                         self.search_focus = false;
                     }
                     if checking { ui.spinner(); }
+                    // Bell = notifications (updates available /
+                    // failed), badge = uncleared count. History
+                    // tab stays the full log.
+                    let notif_count = notifications(&apps, &history)
+                        .iter()
+                        .filter(|(k, _, _)| !self.cleared_notifications
+                            .contains(k)
+                            && !self.dismissed_notifications.contains(k))
+                        .count();
                     let bell = egui::Button::new(
                         egui::RichText::new("🔔").size(14.0))
                         .fill(egui::Color32::BLACK)
                         .stroke(egui::Stroke::new(1.0, BORDER))
                         .corner_radius(2.0)
                         .min_size(egui::vec2(36.0, 32.0));
-                    if ui.add(bell).on_hover_text("Update history")
-                        .clicked() {
-                        self.tab = Tab::History;
+                    let bell_resp = ui.add(bell)
+                        .on_hover_text("Announcements");
+                    if notif_count > 0 {
+                        let c = bell_resp.rect.right_top()
+                            + egui::vec2(-2.0, 2.0);
+                        ui.painter().circle_filled(c, 8.0,
+                            egui::Color32::from_rgb(0xd8, 0x3a, 0x3a));
+                        ui.painter().text(c,
+                            egui::Align2::CENTER_CENTER,
+                            notif_count.to_string(),
+                            egui::FontId::proportional(10.0),
+                            egui::Color32::WHITE);
+                    }
+                    if bell_resp.clicked() {
+                        self.show_notifications =
+                            !self.show_notifications;
                     }
                     let gear = egui::Button::new(
                         egui::RichText::new("⚙").size(16.0))
@@ -542,6 +616,109 @@ impl eframe::App for App {
                     }
                 });
             });
+            if self.show_notifications {
+                let all_notifs = notifications(&apps, &history);
+                let visible: Vec<(String, String, String)> =
+                    all_notifs.iter()
+                    .filter(|(k, _, _)| !self.dismissed_notifications
+                        .contains(k))
+                    .filter(|(k, _, _)| !self.notif_unread_tab
+                        || !self.cleared_notifications.contains(k))
+                    .cloned().collect();
+                let mut mark_read: Vec<String> = Vec::new();
+                let mut dismiss: Option<String> = None;
+                let mut close_panel = false;
+                egui::Window::new("Announcements")
+                    .anchor(egui::Align2::RIGHT_TOP,
+                        egui::vec2(-16.0, 64.0))
+                    .resizable(false)
+                    .collapsible(false)
+                    .default_width(420.0)
+                    .max_height(520.0)
+                    .show(&ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(
+                                self.notif_unread_tab, "Unread")
+                                .clicked() {
+                                self.notif_unread_tab = true;
+                            }
+                            if ui.selectable_label(
+                                !self.notif_unread_tab, "All")
+                                .clicked() {
+                                self.notif_unread_tab = false;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(
+                                egui::Align::Center), |ui| {
+                                if ui.button("Mark all read")
+                                    .clicked() {
+                                    mark_read = all_notifs.iter()
+                                        .map(|(k, _, _)| k.clone())
+                                        .collect();
+                                }
+                            });
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(420.0).show(ui, |ui| {
+                            if visible.is_empty() {
+                                ui.label(egui::RichText::new(
+                                    if self.notif_unread_tab {
+                                        "No unread announcements"
+                                    } else { "No announcements" })
+                                    .color(MUTED));
+                            }
+                            for (key, title, excerpt) in &visible {
+                                let unread = !self
+                                    .cleared_notifications
+                                    .contains(key);
+                                ui.horizontal(|ui| {
+                                    if unread {
+                                        ui.label(egui::RichText::new("●")
+                                            .color(egui::Color32::from_rgb(
+                                                0x4d, 0xa3, 0xff))
+                                            .size(9.0));
+                                    }
+                                    ui.label(egui::RichText::new(title)
+                                        .strong());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(
+                                            egui::Align::Center),
+                                        |ui| {
+                                        if ui.small_button("Dismiss")
+                                            .clicked() {
+                                            dismiss = Some(key.clone());
+                                        }
+                                    });
+                                });
+                                if !excerpt.is_empty() {
+                                    ui.label(egui::RichText::new(excerpt)
+                                        .color(MUTED).size(12.0));
+                                }
+                                ui.separator();
+                            }
+                        });
+                        if ui.button("Close").clicked() {
+                            close_panel = true;
+                        }
+                    });
+                if !mark_read.is_empty() {
+                    for k in mark_read {
+                        if !self.cleared_notifications.contains(&k) {
+                            self.cleared_notifications.push(k);
+                        }
+                    }
+                    save_lines("notifications-cleared.txt",
+                        &self.cleared_notifications);
+                }
+                if let Some(k) = dismiss {
+                    if !self.dismissed_notifications.contains(&k) {
+                        self.dismissed_notifications.push(k);
+                    }
+                    save_lines("notifications-dismissed.txt",
+                        &self.dismissed_notifications);
+                }
+                if close_panel { self.show_notifications = false; }
+            }
             ui.separator();
             // ---- filter row ----
             egui::Frame::new().fill(BG)
