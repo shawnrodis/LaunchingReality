@@ -591,6 +591,16 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
         if new > cur { app.update_needed = true; return; }
         if new < cur { return; }
         match tracked.get(&app.repo) {
+            Some(t) if t.version == app.version
+                && t.fingerprint != fp
+                && exe_newer_than_asset(&app.exe_path,
+                                        &asset.updated_at) => {
+                diag::log(format!(
+                    "assess {}: exe newer than asset — external \
+                     install, re-baselining fingerprint", app.name));
+                tracked.insert(app.repo.clone(), Tracked {
+                    version: app.version.clone(), fingerprint: fp });
+            }
             Some(t) if t.version == app.version =>
                 app.update_needed = t.fingerprint != fp,
             _ => { tracked.insert(app.repo.clone(),
@@ -640,6 +650,22 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+
+/// Installed exe written after the release asset was uploaded:
+/// the current build was installed outside the launcher (the
+/// app's own updater, a manual install), so a differing
+/// tracked fingerprint is a stale baseline, not a patch owed.
+fn exe_newer_than_asset(exe_path: &str, asset_updated_at: &str)
+    -> bool {
+    let Some(asset_ts) = parse_rfc3339(asset_updated_at) else {
+        return false };
+    let Ok(meta) = std::fs::metadata(exe_path) else { return false };
+    let Ok(mtime) = meta.modified() else { return false };
+    let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+        else { return false };
+    dur.as_secs() as i64 >= asset_ts
 }
 
 // ---- download + verify + install ----
