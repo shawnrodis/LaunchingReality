@@ -1077,7 +1077,7 @@ impl eframe::App for App {
             });
 
             // ---- body ----
-            let body_h = (ui.available_height() - 34.0).max(80.0);
+            let body_h = (ui.available_height() - 44.0).max(80.0);
             ui.allocate_ui(egui::vec2(ui.available_width(), body_h),
                 |ui| {
                 self.apps_grid(ui, &ctx, &apps, &prefs);
@@ -1086,7 +1086,8 @@ impl eframe::App for App {
             // ---- footer ----
             ui.separator();
             egui::Frame::new().fill(BG)
-                .inner_margin(egui::Margin::symmetric(16, 6))
+                .inner_margin(egui::Margin {
+                    left: 16, right: 16, top: 8, bottom: 12 })
                 .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let text = if !self.status_note.is_empty() {
