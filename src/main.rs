@@ -213,8 +213,15 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
     let icon_bytes: &[u8] = include_bytes!("../assets/icon-menubar.png");
     #[cfg(not(target_os = "macos"))]
     let icon_bytes: &[u8] = include_bytes!("../assets/icon.png");
+    // Menu-bar template at 22pt (@2x = 44px): an oversized
+    // status item can land in the notch/center instead of with
+    // the other right-side items.
+    #[cfg(target_os = "macos")]
+    let px = 44;
+    #[cfg(not(target_os = "macos"))]
+    let px = 64;
     let img = image::load_from_memory(icon_bytes).ok()?
-        .thumbnail(64, 64).to_rgba8();
+        .thumbnail(px, px).to_rgba8();
     let (w, h) = (img.width(), img.height());
     let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()?;
     let mut builder = tray_icon::TrayIconBuilder::new()
@@ -222,9 +229,18 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
         .with_tooltip("Launching Reality")
         .with_icon(icon);
     #[cfg(target_os = "macos")]
-    { builder = builder.with_icon_as_template(true); }
-    let tray = builder.build().ok()?;
-    diag::log("tray icon created");
+    {
+        builder = builder.with_icon_as_template(true)
+            .with_menu_on_left_click(true);
+    }
+    let tray = match builder.build() {
+        Ok(t) => t,
+        Err(e) => {
+            diag::log(format!("tray icon FAILED: {e}"));
+            return None;
+        }
+    };
+    diag::log("tray icon created (menu bar right side, template)");
     // Dedicated receiver threads: events must land even while
     // the window is hidden and no frame runs.
     std::thread::spawn(move || {
