@@ -65,6 +65,7 @@ pub enum Cmd {
     Install(String),       // repo; manual, ignores auto toggle
     InstallVersion(String, String), // repo, version (Choose version)
     Uninstall(String),
+    ForceUpdate(String), // close running app, install, reopen
     ReinstallSelf,
     Quit,
 }
@@ -1222,6 +1223,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 manual_install(&shared, &repo, Some(&v));
             }
             Ok(Cmd::Uninstall(repo)) => { manual_uninstall(&shared, &repo); }
+            Ok(Cmd::ForceUpdate(repo)) => { force_update(&shared, &repo); }
             Ok(Cmd::ReinstallSelf) => {
                 let app = shared.lock().ok()
                     .and_then(|s| s.apps.iter().find(|a| a.is_self()).cloned());
@@ -1457,6 +1459,71 @@ fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
         Err(e) => {
             set_busy(shared, repo, "");
             set_status(shared, format!("{} install failed: {e}", app.name));
+        }
+    }
+}
+
+/// Terminate every process matching the app exe name (not us).
+/// Returns how many were signalled.
+fn close_processes(exe_path: &str) -> usize {
+    let name = PathBuf::from(exe_path).file_name()
+        .map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.is_empty() { return 0; }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let my_pid = std::process::id();
+    let mut n = 0;
+    for p in sys.processes().values() {
+        if p.pid().as_u32() != my_pid
+            && p.name().to_string_lossy().to_lowercase() == name
+            && p.kill() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Force update a deferred (running) app: close it, install,
+/// then reopen it. Confirmed in the UI first.
+fn force_update(shared: &SharedState, repo: &str) {
+    let app = shared.lock().ok()
+        .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
+    let Some(app) = app else { return };
+    if app.is_self() { manual_install(shared, repo, None); return; }
+    let was_running = process_running(&app.exe_path);
+    if was_running {
+        set_busy(shared, repo, "Closing…");
+        let n = close_processes(&app.exe_path);
+        diag::log(format!(
+            "force update {}: closed {n} process(es)", app.name));
+        for _ in 0..50 {
+            if !process_running(&app.exe_path) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if process_running(&app.exe_path) {
+            set_busy(shared, repo, "Update deferred (in use)");
+            set_status(shared, format!(
+                "{} would not close — update still deferred",
+                app.name));
+            return;
+        }
+    }
+    manual_install(shared, repo, None);
+    if was_running {
+        // Reopen with the fresh exe path after install.
+        let fresh = shared.lock().ok().and_then(|s| {
+            s.apps.iter().find(|a| a.repo == repo).cloned() });
+        if let Some(fresh) = fresh {
+            if fresh.installed && !fresh.exe_path.is_empty() {
+                diag::log(format!(
+                    "force update {}: reopening after install",
+                    fresh.name));
+                open_app(&fresh);
+                if !fresh.update_needed {
+                    set_status(shared, format!(
+                        "{} updated and reopened", fresh.name));
+                }
+            }
         }
     }
 }

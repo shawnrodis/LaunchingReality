@@ -250,20 +250,23 @@ fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
             // Clean circular arrow, centered like grid/list:
             // 270-degree arc opening at top-right, arrowhead
             // tangent at the arc end.
+            // Tip at the right (3 o'clock), gap lower-right:
+            // a top gap + barbs read as a power symbol.
             let r = 6.5;
-            let start = -std::f32::consts::FRAC_PI_2 + 0.7;
-            let sweep = std::f32::consts::TAU - 1.4;
+            let start = 0.9;
+            let sweep = std::f32::consts::TAU - 0.9;
             let pts: Vec<egui::Pos2> = (0..=32).map(|i| {
                 let a = start + (i as f32 / 32.0) * sweep;
                 egui::pos2(c.x + r * a.cos(), c.y + r * a.sin())
             }).collect();
             painter.add(egui::Shape::line(pts, stroke));
-            // Arrowhead at arc start, pointing clockwise
-            // (tangent direction), two short barbs.
-            let tip = egui::pos2(c.x + r * start.cos(),
-                                 c.y + r * start.sin());
-            let tangent = egui::vec2(-start.sin(), start.cos());
-            let radial = egui::vec2(start.cos(), start.sin());
+            // Arrowhead at arc end (angle TAU = right side),
+            // pointing down/clockwise, two short barbs.
+            let end = start + sweep;
+            let tip = egui::pos2(c.x + r * end.cos(),
+                                 c.y + r * end.sin());
+            let tangent = egui::vec2(-end.sin(), end.cos());
+            let radial = egui::vec2(end.cos(), end.sin());
             painter.line_segment([tip,
                 tip - tangent * 4.5 + radial * 3.5], stroke);
             painter.line_segment([tip,
@@ -1140,7 +1143,11 @@ impl App {
         if let Some((repo, action, version)) = self.confirm.clone() {
             let app = apps.iter().find(|a| a.repo == repo);
             let name = app.map(|a| a.name.clone()).unwrap_or_default();
-            let (title, body, go) = if action == "uninstall" {
+            let (title, body, go) = if action == "force" {
+                (format!("Force update {name}?"),
+                 format!("{name} is running. It will be closed,                           updated, and reopened. Unsaved work in                           {name} may be lost."),
+                 "Close, update, reopen")
+            } else if action == "uninstall" {
                 (format!("Uninstall {name}?"),
                  format!("{name} will be removed from this computer."),
                  "Uninstall")
@@ -1155,7 +1162,12 @@ impl App {
                     ui.label(body);
                     ui.horizontal(|ui| {
                         if ui.button(go).clicked() {
-                            if action == "uninstall" {
+                            if action == "force" {
+                                diag::log(format!(
+                                    "action: force update {repo} confirmed"));
+                                let _ = self.cmd.send(
+                                    Cmd::ForceUpdate(repo.clone()));
+                            } else if action == "uninstall" {
                                 let _ = self.cmd.send(
                                     Cmd::Uninstall(repo.clone()));
                             } else {
@@ -1467,10 +1479,31 @@ impl App {
             // width exactly — no inset.
             if !app.busy.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(&app.busy)
-                        .size(13.0).color(CYAN));
+                    if app.busy.starts_with("Update deferred") {
+                        ui.label(egui::RichText::new(&app.busy)
+                            .size(13.0).color(CYAN));
+                        let btn = egui::Button::new(
+                            egui::RichText::new("Force update").size(13.0))
+                            .fill(egui::Color32::from_rgb(0x1d, 0x4e, 0x89))
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .corner_radius(2.0);
+                        let resp = ui.add(btn);
+                        self.reg_hit(
+                            &format!("card:{}:Force update", app.repo),
+                            resp.rect);
+                        if resp.clicked() {
+                            diag::log(format!(
+                                "action: card {} Force update",
+                                app.repo));
+                            self.confirm = Some((app.repo.clone(),
+                                "force".into(), String::new()));
+                        }
+                    } else {
+                        ui.spinner();
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(&app.busy)
+                            .size(13.0).color(CYAN));
+                    }
                 });
             } else {
                 let (label, fill, show_size) =
