@@ -857,7 +857,7 @@ impl eframe::App for App {
                                 egui::Sense::hover());
                             let mc = egui::pos2(
                                 mrect.center().x - 1.5,
-                                mrect.center().y - 1.5);
+                                mrect.center().y);
                             ui.painter().circle_stroke(mc, 4.2,
                                 egui::Stroke::new(1.3,
                                     egui::Color32::from_rgb(0x9a, 0xa7, 0xb8)));
@@ -1871,7 +1871,7 @@ impl App {
             // (installs only), button fills the rest of the card
             // width exactly — no inset.
             if !app.busy.is_empty() {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     if app.busy.starts_with("Update deferred") {
                         let deferred_label = ui.label(
                             egui::RichText::new(&app.busy)

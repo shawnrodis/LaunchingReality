@@ -1498,6 +1498,84 @@ fn matching_pids(exe_path: &str) -> Vec<u32> {
         .map(|p| p.pid().as_u32()).collect()
 }
 
+
+/// Kill one pid, returning the OS error on failure (sysinfo's
+/// kill() is a bare bool — a resistant pid gave no reason).
+/// Windows: OpenProcess+TerminateProcess so GetLastError says
+/// why (5 = access denied, e.g. an elevated copy).
+#[cfg(target_os = "windows")]
+fn kill_pid(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return Err(format!("OpenProcess error {}", GetLastError()));
+        }
+        let ok = TerminateProcess(h, 1);
+        let err = if ok == 0 { GetLastError() } else { 0 };
+        CloseHandle(h);
+        if ok == 0 {
+            Err(format!("TerminateProcess error {err}"))
+        } else { Ok(()) }
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn kill_pid(pid: u32) -> Result<(), String> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    match sys.process(sysinfo::Pid::from_u32(pid)) {
+        Some(p) if p.kill() => Ok(()),
+        Some(_) => Err("kill returned false".into()),
+        None => Ok(()), // already gone
+    }
+}
+
+/// Fallback: taskkill /F /T, output logged. If that is denied
+/// too (elevated target), one elevated taskkill via UAC.
+#[cfg(target_os = "windows")]
+fn taskkill_fallback(pid: u32, app_name: &str,
+                     elevated_tried: &mut std::collections::HashSet<u32>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW).output();
+    match out {
+        Ok(o) => {
+            let text = format!("{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr));
+            let text = text.trim().replace('\n', " | ");
+            diag::log(format!(
+                "force update {app_name}: taskkill pid={pid}                  status={} output={text}", o.status));
+            let denied = text.to_lowercase().contains("access is denied")
+                || text.to_lowercase().contains("access denied");
+            if denied && elevated_tried.insert(pid) {
+                let tk = std::path::PathBuf::from(
+                    std::env::var("SystemRoot")
+                        .unwrap_or_else(|_| "C:\\Windows".into()))
+                    .join("System32").join("taskkill.exe");
+                diag::log(format!(
+                    "force update {app_name}: pid={pid} access                      denied — elevated taskkill via UAC"));
+                match run_elevated(&tk,
+                    &format!("/F /T /PID {pid}"), app_name) {
+                    Ok(()) => diag::log(format!(
+                        "force update {app_name}: elevated                          taskkill pid={pid} ok")),
+                    Err(e) => diag::log(format!(
+                        "force update {app_name}: elevated                          taskkill pid={pid} failed: {e}")),
+                }
+            }
+        }
+        Err(e) => diag::log(format!(
+            "force update {app_name}: taskkill pid={pid}              spawn failed: {e}")),
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn taskkill_fallback(_pid: u32, _app_name: &str,
+                     _t: &mut std::collections::HashSet<u32>) {}
+
 /// Kill the app's whole process tree: roots matching the exe
 /// (name or full path), plus every descendant (tray/watchdog
 /// children respawn the parent otherwise). Children first,
@@ -1509,6 +1587,7 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
         .unwrap_or_default();
     if name.is_empty() { return true; }
     let my_pid = std::process::id();
+    let mut elevated_tried = std::collections::HashSet::new();
     for round in 0..20 {
         let mut sys = sysinfo::System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -1547,12 +1626,20 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
         // Children first so watchdogs die before parents.
         targets.reverse();
         for pid in &targets {
-            if let Some(p) = sys.process(sysinfo::Pid::from_u32(*pid)) {
-                let ok = p.kill();
-                diag::log(format!(
+            let pname = sys.process(sysinfo::Pid::from_u32(*pid))
+                .map(|p| p.name().to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match kill_pid(*pid) {
+                Ok(()) => diag::log(format!(
                     "force update {app_name}: kill pid={pid} \
-                     name={} ok={ok}",
-                    p.name().to_string_lossy()));
+                     name={pname} ok=true")),
+                Err(e) => {
+                    diag::log(format!(
+                        "force update {app_name}: kill pid={pid} \
+                         name={pname} ok=false error={e}"));
+                    taskkill_fallback(*pid, app_name,
+                                      &mut elevated_tried);
+                }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(400));
