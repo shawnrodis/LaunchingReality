@@ -153,10 +153,16 @@ fn exe_candidates(app: &AppInfo) -> Vec<String> {
         other => other,
     };
     let mut v = vec![format!("{base}.exe")];
-    if app.repo == "UtilityCloset" {
-        // Flutter runner name; UtilityCloset.exe is deleted by its installer.
-        v.insert(0, "utility_closet_flutter.exe".into());
-    }
+    // Flutter runners keep their project exe name; the plain
+    // <Repo>.exe the old detection looked for never exists for
+    // these, so they read as not installed.
+    let flutter = match app.repo.as_str() {
+        "UtilityCloset" => Some("utility_closet_flutter.exe"),
+        "FileNamerAI" => Some("filenamer_ai_flutter.exe"),
+        "PaperTrail" => Some("papertrail_flutter.exe"),
+        _ => None,
+    };
+    if let Some(f) = flutter { v.insert(0, f.into()); }
     v
 }
 
@@ -171,13 +177,30 @@ fn reg_query(key: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Split one `reg query` value line into (name, value),
+/// handling REG_SZ and REG_EXPAND_SZ.
+#[cfg(target_os = "windows")]
+fn reg_value(line: &str) -> (String, String) {
+    for ty in ["REG_EXPAND_SZ", "REG_SZ"] {
+        if let Some(pos) = line.find(ty) {
+            return (line[..pos].trim().to_string(),
+                    line[pos + ty.len()..].trim().to_string());
+        }
+    }
+    (line.trim().to_string(), String::new())
+}
+
 /// Parse `reg query ...\Uninstall /s` blocks into
 /// (display_name, version, uninstall_string, install_location, display_icon).
 #[cfg(target_os = "windows")]
 fn uninstall_entries() -> Vec<(String, String, String, String, String)> {
     let mut out = Vec::new();
+    // WOW6432Node included: 32-bit NSIS installers (Utility
+    // Closet) register there and were invisible before.
     for hive in [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-                 r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall"] {
+                 r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                 r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                 r"HKCU\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"] {
         let text = reg_query(hive);
         let (mut name, mut ver, mut un, mut loc, mut icon) =
             (String::new(), String::new(), String::new(), String::new(), String::new());
@@ -190,11 +213,8 @@ fn uninstall_entries() -> Vec<(String, String, String, String, String)> {
                 name.clear(); ver.clear(); un.clear(); loc.clear(); icon.clear();
                 continue;
             }
-            // "    DisplayName    REG_SZ    Value"
-            let mut parts = line.splitn(2, "REG_SZ");
-            let (k, v) = (parts.next().unwrap_or("").trim(),
-                          parts.next().unwrap_or("").trim());
-            match k {
+            let (k, v) = reg_value(line);
+            match k.as_str() {
                 "DisplayName" => name = v.into(),
                 "DisplayVersion" => ver = v.into(),
                 "UninstallString" => un = v.into(),
@@ -228,7 +248,7 @@ fn exe_file_version(exe: &str) -> String {
     let esc = exe.replace('\'', "''");
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command",
-               &format!("(Get-Item -LiteralPath '{esc}').VersionInfo.FileVersion")])
+               &format!("$v=(Get-Item -LiteralPath '{esc}').VersionInfo; if ($v.FileVersion) {{ $v.FileVersion }} else {{ $v.ProductVersion }}")])
         .creation_flags(CREATE_NO_WINDOW).output();
     let v = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
@@ -254,14 +274,13 @@ fn fill_version(app: &mut AppInfo) {
         }
     }
     for hive in ["HKCU", "HKLM"] {
-        for wow in ["", r"WOW6432Node\\"] {
+        for wow in ["", r"WOW6432Node\"] {
             let key = format!(r"{hive}\Software\{wow}{}", app.repo);
             let text = reg_query(&key);
             for want in ["DisplayVersion", "Version"] {
                 for line in text.lines() {
-                    let mut parts = line.splitn(2, "REG_SZ");
-                    if parts.next().unwrap_or("").trim() == want {
-                        let v = parts.next().unwrap_or("").trim();
+                    let (k, v) = reg_value(line);
+                    if k == want {
                         if !v.is_empty() {
                             app.installed_version =
                                 v.trim_start_matches('v').to_string();
@@ -275,7 +294,106 @@ fn fill_version(app: &mut AppInfo) {
     app.installed_version = exe_file_version(&app.exe_path);
 }
 
+/// Detect every app in one pass: the uninstall registry is
+/// read once, not once per app.
+pub fn detect_all(apps: &mut [AppInfo]) {
+    #[cfg(target_os = "windows")]
+    let entries = uninstall_entries();
+    for app in apps.iter_mut() {
+        #[cfg(target_os = "windows")]
+        detect_installed_with(app, &entries);
+        #[cfg(not(target_os = "windows"))]
+        detect_installed(app);
+    }
+}
+
+type UninstallEntries = Vec<(String, String, String, String, String)>;
+
 pub fn detect_installed(app: &mut AppInfo) {
+    #[cfg(target_os = "windows")]
+    detect_installed_with(app, &uninstall_entries());
+    #[cfg(not(target_os = "windows"))]
+    detect_installed_inner(app);
+}
+
+#[cfg(target_os = "windows")]
+fn detect_installed_with(app: &mut AppInfo, entries: &UninstallEntries) {
+    detect_installed_inner_entries(app, entries);
+}
+
+/// The app's own Software\<Repo> InstallDir (Leveling/Mastering
+/// Reality write no uninstall entry at all — this key, plus
+/// their known folders, is the only trace), or a Start Menu /
+/// Desktop shortcut target for custom install locations.
+#[cfg(target_os = "windows")]
+fn registry_install_dir(app: &AppInfo) -> Option<PathBuf> {
+    for hive in ["HKCU", "HKLM"] {
+        for wow in ["", r"WOW6432Node\"] {
+            let key = format!(r"{hive}\Software\{wow}{}", app.repo);
+            for line in reg_query(&key).lines() {
+                let (k, v) = reg_value(line);
+                if k == "InstallDir" && !v.is_empty() {
+                    return Some(PathBuf::from(v));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn shortcut_target(app: &AppInfo) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut links = Vec::new();
+    if let Some(d) = dirs::desktop_dir() {
+        links.push(d.join(format!("{}.lnk", app.name)));
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let programs = PathBuf::from(appdata)
+            .join(r"Microsoft\Windows\Start Menu\Programs");
+        links.push(programs.join(&app.name)
+            .join(format!("{}.lnk", app.name)));
+        links.push(programs.join(format!("{}.lnk", app.name)));
+    }
+    for link in links {
+        if !link.exists() { continue; }
+        let esc = link.to_string_lossy().replace('\'', "''");
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                   &format!("(New-Object -ComObject WScript.Shell).CreateShortcut('{esc}').TargetPath")])
+            .creation_flags(CREATE_NO_WINDOW).output().ok()?;
+        let target = String::from_utf8_lossy(&out.stdout)
+            .trim().to_string();
+        let p = PathBuf::from(&target);
+        if p.exists() { return Some(p); }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_installed_inner(app: &mut AppInfo) {
+    detect_installed_body(app);
+}
+#[cfg(target_os = "windows")]
+fn detect_installed_inner_entries(app: &mut AppInfo,
+                                  entries: &UninstallEntries) {
+    detect_installed_body_entries(app, entries);
+}
+
+#[cfg(target_os = "windows")]
+fn detect_installed_body_entries(app: &mut AppInfo,
+                                 entries: &UninstallEntries) {
+    detect_installed_body_common(app, Some(entries));
+}
+#[cfg(not(target_os = "windows"))]
+fn detect_installed_body(app: &mut AppInfo) {
+    detect_installed_body_common(app, None);
+}
+fn detect_installed_body_common(app: &mut AppInfo,
+                                entries: Option<&UninstallEntries>) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = entries;
     app.installed = false;
     app.installed_version.clear();
     app.exe_path.clear();
@@ -288,18 +406,34 @@ pub fn detect_installed(app: &mut AppInfo) {
     }
     #[cfg(target_os = "windows")]
     {
+        let mut source = "none";
+        // Phone/web-only apps have no Windows install to find;
+        // installed=false is correct for them (Toolbox etc.).
+        if app.platform_asset().is_none()
+            && (app.android.is_some() || !app.web_url.is_empty()) {
+            diag::log(format!(
+                "detect {}: phone/web only, no Windows install",
+                app.name));
+            return;
+        }
         // 1) Uninstall registry by display name.
-        for (name, ver, un, loc, icon) in uninstall_entries() {
+        let owned;
+        let entries: &UninstallEntries = match entries {
+            Some(e) => e,
+            None => { owned = uninstall_entries(); &owned }
+        };
+        for (name, ver, un, loc, icon) in entries {
             if name.eq_ignore_ascii_case(&app.name)
                 || name.to_lowercase().starts_with(
                     &app.name.to_lowercase()) {
                 app.installed = true;
-                app.installed_version = ver;
+                source = "uninstall-registry";
+                app.installed_version = ver.clone();
                 // InstallLocation is often absent; DisplayIcon and
                 // UninstallString still point into the install dir.
                 let mut dirs: Vec<PathBuf> = Vec::new();
-                if !loc.is_empty() { dirs.push(PathBuf::from(&loc)); }
-                for hint in [&icon, &un] {
+                if !loc.is_empty() { dirs.push(PathBuf::from(loc)); }
+                for hint in [icon, un] {
                     let p = PathBuf::from(strip_quotes_path(
                         hint.trim_end_matches(",0")));
                     if p.exists() && p.extension()
@@ -326,7 +460,22 @@ pub fn detect_installed(app: &mut AppInfo) {
                 break;
             }
         }
-        // 2) Known per-user install folders.
+        // 2) The app's own Software\<Repo> InstallDir key
+        // (Leveling/Mastering Reality have no uninstall entry).
+        if app.exe_path.is_empty() {
+            if let Some(dir) = registry_install_dir(app) {
+                for exe in exe_candidates(app) {
+                    let p = dir.join(&exe);
+                    if p.exists() {
+                        app.installed = true;
+                        source = "registry-install-dir";
+                        app.exe_path = p.display().to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        // 3) Known install folders.
         if app.exe_path.is_empty() {
             let mut roots = Vec::new();
             if let Ok(p) = std::env::var("LOCALAPPDATA") {
@@ -339,19 +488,33 @@ pub fn detect_installed(app: &mut AppInfo) {
             if let Ok(p) = std::env::var("ProgramFiles(x86)") {
                 roots.push(PathBuf::from(p));
             }
-            for root in roots {
+            'folders: for root in roots {
                 for folder in [app.name.clone(), app.repo.clone()] {
                     for exe in exe_candidates(app) {
                         let p = root.join(&folder).join(&exe);
                         if p.exists() {
                             app.installed = true;
+                            source = "known-folder";
                             app.exe_path = p.display().to_string();
-                            break;
+                            break 'folders;
                         }
                     }
                 }
             }
         }
+        // 4) Start Menu / Desktop shortcut target (custom
+        // install location the steps above can't guess).
+        if app.exe_path.is_empty() {
+            if let Some(p) = shortcut_target(app) {
+                app.installed = true;
+                source = "shortcut";
+                app.exe_path = p.display().to_string();
+            }
+        }
+        diag::log(format!(
+            "detect {}: source={source} installed={} exe={} candidates={:?}",
+            app.name, app.installed, app.exe_path,
+            exe_candidates(app)));
     }
     #[cfg(target_os = "windows")]
     fill_version(app);
@@ -998,7 +1161,8 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
     {
         let mut apps = catalog::cached_catalog();
         let mut tracked = load_tracked();
-        for a in &mut apps { detect_installed(a); assess(a, &mut tracked); }
+        detect_all(&mut apps);
+        for a in &mut apps { assess(a, &mut tracked); }
         save_tracked(&tracked);
         if let Ok(mut s) = shared.lock() {
             if !apps.is_empty() {
@@ -1009,19 +1173,30 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
     }
     let mut first = true;
     let mut last_pass: Option<std::time::Instant> = None;
+    let mut pending: std::collections::VecDeque<Cmd> =
+        std::collections::VecDeque::new();
     loop {
         let (server_mode, _) = shared.lock()
             .map(|s| (s.prefs.server_mode, ())).unwrap_or((false, ()));
+        // Atom-first passes are cheap, but low GitHub quota
+        // stretches the interval (15/30 min, or until reset)
+        // instead of spending remaining calls on 304s.
         let interval = if first { 0 }
-            else if server_mode { 30 * 60 } else { 5 * 60 };
+            else { catalog::suggested_interval_secs(server_mode) };
         first = false;
-        // Jitter ±60s so the fleet doesn't stampede GitHub.
+        // Jitter ±30s so the fleet doesn't stampede GitHub.
         let jitter = (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() % 120).unwrap_or(0)) as i64 - 60;
-        let wait = (interval as i64 + jitter).max(0) as u64;
+            .map(|d| d.as_nanos() % 60).unwrap_or(0)) as i64 - 30;
+        let wait = if pending.is_empty() {
+            (interval as i64 + jitter).max(0) as u64
+        } else { 0 };
         let wait_started = std::time::SystemTime::now();
-        let recv = rx.recv_timeout(std::time::Duration::from_secs(wait));
+        let recv = match pending.pop_front() {
+            Some(cmd) => Ok(cmd),
+            None => rx.recv_timeout(
+                std::time::Duration::from_secs(wait)),
+        };
         if let Ok(elapsed) = wait_started.elapsed() {
             // Wall clock jumped far past the wait: sleep/hibernate.
             if wait > 0 && elapsed.as_secs() > wait + 180 {
@@ -1033,6 +1208,17 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
         match recv {
             Ok(Cmd::Quit) => return,
             Ok(Cmd::CheckNow) => {
+                // Coalesce a burst: drain queued commands, drop
+                // duplicate CheckNows, keep everything else.
+                let mut dupes = 0;
+                while let Ok(cmd) = rx.try_recv() {
+                    if matches!(cmd, Cmd::CheckNow) { dupes += 1; }
+                    else { pending.push_back(cmd); }
+                }
+                if dupes > 0 {
+                    diag::log(format!(
+                        "check: coalesced {dupes} duplicate CheckNow"));
+                }
                 // Dedupe: tray + window + Settings can all ask
                 // within seconds; one pass per minute is plenty.
                 if last_pass.map(|t| t.elapsed().as_secs() < 60)
@@ -1078,11 +1264,15 @@ fn set_status(shared: &SharedState, status: String) {
     if let Ok(mut s) = shared.lock() { s.status = status; }
 }
 
-fn refresh_apps(shared: &SharedState, force: bool) -> Result<Vec<AppInfo>, String> {
+fn refresh_apps(shared: &SharedState, force: bool)
+    -> Result<(Vec<AppInfo>, bool, bool, String), String> {
     if let Ok(mut s) = shared.lock() { s.checking = true; }
     let result = catalog::fetch_catalog(force);
     if let Ok(mut s) = shared.lock() { s.checking = false; }
-    let mut apps = result?;
+    let fetched = result?;
+    let (stale, network, note) =
+        (fetched.stale, fetched.network, fetched.note.clone());
+    let mut apps = fetched.apps;
     let server_mode = shared.lock().map(|s| s.prefs.server_mode)
         .unwrap_or(false);
     if !server_mode {
@@ -1090,8 +1280,8 @@ fn refresh_apps(shared: &SharedState, force: bool) -> Result<Vec<AppInfo>, Strin
         catalog::refresh_icons(&repos);
     }
     let mut tracked = load_tracked();
+    detect_all(&mut apps);
     for a in &mut apps {
-        detect_installed(a);
         assess(a, &mut tracked);
         diag::log(format!(
             "detect {}: installed={} installed_version={} latest={} update_needed={} exe={}",
@@ -1102,9 +1292,13 @@ fn refresh_apps(shared: &SharedState, force: bool) -> Result<Vec<AppInfo>, Strin
     save_tracked(&tracked);
     if let Ok(mut s) = shared.lock() {
         s.apps = apps.clone();
-        s.last_check = chrono_stamp();
+        // Only a real network pass moves "Last check"; a cached
+        // or backoff pass must not dress stale data as fresh.
+        if network && !stale {
+            s.last_check = chrono_stamp();
+        }
     }
-    Ok(apps)
+    Ok((apps, stale, network, note))
 }
 
 /// Re-run detection on the catalog already in hand — no network.
@@ -1116,11 +1310,11 @@ fn redetect_local(shared: &SharedState) {
         Err(_) => return,
     };
     let mut tracked = load_tracked();
-    for a in &mut apps {
-        let busy = a.busy.clone();
-        detect_installed(a);
+    let busy: Vec<String> = apps.iter().map(|a| a.busy.clone()).collect();
+    detect_all(&mut apps);
+    for (a, b) in apps.iter_mut().zip(busy) {
         assess(a, &mut tracked);
-        a.busy = busy;
+        a.busy = b;
     }
     save_tracked(&tracked);
     if let Ok(mut s) = shared.lock() { s.apps = apps; }
@@ -1128,7 +1322,7 @@ fn redetect_local(shared: &SharedState) {
 
 fn check_and_update(shared: &SharedState, force: bool) {
     diag::log("check: batched catalog pass");
-    let apps = match refresh_apps(shared, force) {
+    let (apps, stale, network, note) = match refresh_apps(shared, force) {
         Ok(a) => a,
         Err(e) => {
             set_status(shared, format!("Check failed: {e}"));
@@ -1209,17 +1403,31 @@ fn check_and_update(shared: &SharedState, force: bool) {
     let pending = shared.lock().map(|s| s.apps.iter()
         .filter(|a| a.installed && a.update_needed).count())
         .unwrap_or(0);
+    // Honest footer: cached/backoff data never reads as a
+    // fresh "everything up to date".
+    let head = if stale {
+        if note.is_empty() { "Showing cached catalog".to_string() }
+        else { note.clone() }
+    } else if network {
+        "Checked just now".to_string()
+    } else if note.is_empty() {
+        "Catalog current".to_string()
+    } else {
+        format!("Catalog {note}")
+    };
     set_status(shared, if !failures.is_empty() {
-        format!("Checked just now · {} update(s) failed: {}",
+        format!("{head} · {} update(s) failed: {}",
             failures.len(), failures.join(", "))
     } else if pending > 0 || !deferred.is_empty() {
-        format!("Checked just now · {pending} update(s) pending{}",
+        format!("{head} · {pending} update(s) pending{}",
             if deferred.is_empty() { String::new() }
             else { format!(" (waiting: {})", deferred.join(", ")) })
     } else if updated > 0 {
-        format!("Checked just now · {updated} app(s) updated")
+        format!("{head} · {updated} app(s) updated")
+    } else if stale {
+        format!("{head} · update status may be out of date")
     } else {
-        "Checked just now · everything up to date".into()
+        format!("{head} · everything up to date")
     });
 }
 
@@ -1296,6 +1504,19 @@ mod tests {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_rfc3339("2026-12-26T16:22:00Z"),
             Some(1798302120));
+    }
+    #[test]
+    fn flutter_exe_candidates() {
+        // FileNamer/PaperTrail read as installed with no exe
+        // because detection only looked for <Repo>.exe.
+        for (repo, exe) in [
+            ("FileNamerAI", "filenamer_ai_flutter.exe"),
+            ("PaperTrail", "papertrail_flutter.exe"),
+            ("UtilityCloset", "utility_closet_flutter.exe"),
+        ] {
+            let app = AppInfo { repo: repo.into(), ..Default::default() };
+            assert_eq!(exe_candidates(&app)[0], exe);
+        }
     }
     #[test]
     fn stamp_roundtrip() {

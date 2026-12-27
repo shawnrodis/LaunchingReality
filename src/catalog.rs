@@ -1,7 +1,9 @@
 //! GitHub catalog: Shawn's app repos (topic `shawnrodis-app`),
 //! latest release per app, platform classification, fingerprints.
-//! Every request is ETag-conditional; 304s cost no rate limit and
-//! the cached catalog opens instantly, offline included.
+//! Unauthenticated 304s DO count against GitHub's 60/hr API
+//! limit, so a pass is atom-feed-first: the releases API is only
+//! hit for repos whose feed changed, and the repo list at most
+//! hourly. The cached catalog opens instantly, offline included.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -282,24 +284,61 @@ fn save_etags(m: &HashMap<String, String>) {
 // Rate-limit backoff: unauthenticated 304s still count against
 // GitHub's 60/hr, so when remaining runs low (or 403/429 hits)
 // stop calling the API until reset and serve cache instead.
+// Backoff and the last-pass stamp persist on disk: a self-update
+// restart must not lose them and immediately re-burn the quota
+// (that restart double-pass is what drove the rate to 0/60).
 static BACKOFF_UNTIL: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
+static RATE_REMAINING: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(-1);
+static PASS_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64).unwrap_or(0)
 }
-fn backoff_active() -> bool {
-    now_secs() < BACKOFF_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
+fn stamp_path(name: &str) -> PathBuf { cache_dir().join(name) }
+fn read_stamp(name: &str) -> i64 {
+    std::fs::read_to_string(stamp_path(name)).ok()
+        .and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+fn write_stamp(name: &str, v: i64) {
+    write_atomic(&stamp_path(name), &v.to_string());
+}
+pub fn backoff_secs() -> i64 {
+    let until = BACKOFF_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
+        .max(read_stamp("backoff-until.txt"));
+    (until - now_secs()).max(0)
+}
+fn backoff_active() -> bool { backoff_secs() > 0 }
+pub fn rate_remaining() -> Option<i64> {
+    let r = RATE_REMAINING.load(std::sync::atomic::Ordering::Relaxed);
+    if r >= 0 { Some(r) } else { None }
+}
+/// How long the engine should wait before the next pass, given
+/// the last seen quota. Low quota stretches the interval instead
+/// of spending the fleet's remaining calls on 304s.
+pub fn suggested_interval_secs(server_mode: bool) -> u64 {
+    if server_mode { return 30 * 60; }
+    let backoff = backoff_secs();
+    if backoff > 0 { return (backoff as u64 + 30).max(5 * 60); }
+    match rate_remaining() {
+        Some(r) if r <= 10 => 30 * 60,
+        Some(r) if r <= 25 => 15 * 60,
+        _ => 5 * 60,
+    }
 }
 fn note_rate(resp: &ureq::Response) {
     let remaining: i64 = resp.header("x-ratelimit-remaining")
         .and_then(|v| v.parse().ok()).unwrap_or(99);
     let reset: i64 = resp.header("x-ratelimit-reset")
         .and_then(|v| v.parse().ok()).unwrap_or(0);
-    if (remaining <= 5 || resp.status() == 403 || resp.status() == 429)
+    RATE_REMAINING.store(remaining, std::sync::atomic::Ordering::Relaxed);
+    if (remaining <= 10 || resp.status() == 403 || resp.status() == 429)
         && reset > now_secs() {
         BACKOFF_UNTIL.store(reset, std::sync::atomic::Ordering::Relaxed);
+        write_stamp("backoff-until.txt", reset);
         crate::diag::log(format!(
             "catalog: rate limit low ({remaining} left), backing off {}s, serving cache",
             reset - now_secs()));
@@ -426,7 +465,7 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
 
 /// Has this repo's releases feed changed since last check? The
 /// atom feed lives outside the API rate limit, so a 5-minute
-/// pass costs one API call (repo list) plus atom 304s; the
+/// pass normally costs zero API calls; the
 /// releases API is only hit for repos that actually changed
 /// (new release or same-version patch), on manual check, or
 /// when no cached releases exist yet.
@@ -467,25 +506,101 @@ fn diag_rate(resp: &ureq::Response, url: &str) {
         resp.status()));
 }
 
-/// One batched pass: repo list (conditional), then releases
-/// only for repos whose feed changed. `force` (manual check)
-/// refetches every repo's releases. A repo whose releases
-/// can't be fetched keeps its cached releases, so cards never
-/// lose their version/installer and Companion never vanishes.
-pub fn fetch_catalog(force: bool) -> Result<Vec<AppInfo>, String> {
+/// Result of one catalog pass, with freshness for the footer.
+/// `stale` means the grid is cache, not a fresh check — the
+/// footer must say so instead of claiming everything is current.
+pub struct CatalogFetch {
+    pub apps: Vec<AppInfo>,
+    pub stale: bool,
+    pub network: bool, // a network pass actually ran
+    pub note: String,  // why stale / how old, "" when fresh
+}
+
+fn cached_fetch(note: String) -> CatalogFetch {
+    CatalogFetch { apps: cached_catalog(), stale: true,
+                   network: false, note }
+}
+
+/// One single pass, atom-feed-first:
+/// - backoff or a pass in the last 3 minutes (persisted, so a
+///   self-update restart counts) serves cache, zero calls;
+/// - repo list (1 API call) at most hourly, or on manual check
+///   if older than 15 minutes — new-app discovery doesn't need
+///   a 5-minute cadence;
+/// - releases API only for repos whose atom feed changed, with
+///   no cached releases, or on the 6-hour safety refresh.
+/// A manual check no longer refetches every repo's releases:
+/// that was 12 API calls a click, 304s included in the quota.
+pub fn fetch_catalog(force: bool) -> Result<CatalogFetch, String> {
+    use std::sync::atomic::Ordering;
+    if PASS_RUNNING.swap(true, Ordering::SeqCst) {
+        crate::diag::log("catalog: pass already running, serving cache");
+        return Ok(cached_fetch("check already running".into()));
+    }
+    let result = fetch_catalog_inner(force);
+    PASS_RUNNING.store(false, Ordering::SeqCst);
+    result
+}
+
+fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
+    let backoff = backoff_secs();
+    if backoff > 0 {
+        crate::diag::log(format!(
+            "catalog: GitHub rate-limit backoff {backoff}s, serving cache"));
+        return Ok(cached_fetch(format!(
+            "GitHub rate limit — showing cached catalog, retry in {}m",
+            (backoff + 59) / 60)));
+    }
+    let now = now_secs();
+    let last_pass = read_stamp("last-pass.txt");
+    if !force && last_pass > 0 && now - last_pass < 180 {
+        crate::diag::log(format!(
+            "catalog: pass ran {}s ago, serving cache (no double pass)",
+            now - last_pass));
+        return Ok(CatalogFetch {
+            apps: cached_catalog(), stale: false, network: false,
+            note: format!("checked {}m ago", ((now - last_pass) / 60).max(1)),
+        });
+    }
+    // Stamp at pass start so a crash/restart mid-pass can't
+    // immediately re-run it.
+    write_stamp("last-pass.txt", now);
     let mut etags = load_etags();
     let repos_url = format!(
         "https://api.github.com/users/{OWNER}/repos?per_page=100&type=owner");
-    let (repos, fresh) = get_json_cached(&repos_url, &mut etags)?;
-    crate::diag::log(format!("catalog: repo list {}",
-        if fresh { "fetched" } else { "unchanged (304/cache)" }));
+    let cached_repos = read_cached_json(&repos_url);
+    let last_repos = read_stamp("last-repos.txt");
+    let repos_due = cached_repos.is_none()
+        || now - last_repos > 3600
+        || (force && now - last_repos > 900);
+    let repos = if repos_due {
+        match get_json_cached(&repos_url, &mut etags) {
+            Ok((v, fresh)) => {
+                crate::diag::log(format!("catalog: repo list {}",
+                    if fresh { "fetched" } else { "unchanged (304/cache)" }));
+                write_stamp("last-repos.txt", now);
+                v
+            }
+            Err(e) => match cached_repos {
+                Some(v) => {
+                    crate::diag::log(format!(
+                        "catalog: repo list failed ({e}), keeping cache"));
+                    v
+                }
+                None => return Err(e),
+            },
+        }
+    } else {
+        crate::diag::log("catalog: repo list from cache (hourly refresh)");
+        cached_repos.unwrap_or_default()
+    };
     // Safety net: full releases refresh every 6 hours even if
-    // feeds look unchanged.
-    let stamp_path = cache_dir().join("last-full-check.txt");
-    let last_full: i64 = std::fs::read_to_string(&stamp_path).ok()
-        .and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    let full = force || now_secs() - last_full > 6 * 3600;
+    // feeds look unchanged (asset-only patch the feed missed).
+    let last_full = read_stamp("last-full-check.txt");
+    let full = now - last_full > 6 * 3600;
     let mut releases = HashMap::new();
+    let mut api_calls = 0u32;
+    let mut any_failed = false;
     for repo in repos.as_array().cloned().unwrap_or_default() {
         let topics: Vec<&str> = repo["topics"].as_array().map(|t|
             t.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
@@ -496,23 +611,29 @@ pub fn fetch_catalog(force: bool) -> Result<Vec<AppInfo>, String> {
         let cached = read_cached_json(&url);
         let need = full || cached.is_none()
             || releases_changed(&name, &mut etags);
-        if need {
+        if need && !backoff_active() {
+            api_calls += 1;
             match get_json_cached(&url, &mut etags) {
                 Ok((v, _)) => { releases.insert(name, v); }
                 Err(e) => {
+                    any_failed = true;
                     crate::diag::log(format!(
                         "catalog: releases for {name} failed: {e}"));
                     if let Some(v) = cached { releases.insert(name, v); }
                 }
             }
         } else if let Some(v) = cached {
+            if need { any_failed = true; }
             releases.insert(name, v);
         }
     }
-    if full && !backoff_active() {
-        write_atomic(&stamp_path, &now_secs().to_string());
+    if full && !backoff_active() && !any_failed {
+        write_stamp("last-full-check.txt", now);
     }
     save_etags(&etags);
+    crate::diag::log(format!(
+        "catalog: pass done, {api_calls} releases API call(s), rate {:?}",
+        rate_remaining()));
     let apps = build_catalog(&repos, &releases);
     // Never hand back a gutted catalog when the cache has a
     // good one (e.g. every releases call rate-limited).
@@ -522,10 +643,17 @@ pub fn fetch_catalog(force: bool) -> Result<Vec<AppInfo>, String> {
         if cached.iter().any(|a| !a.version.is_empty()) {
             crate::diag::log(
                 "catalog: fresh pass empty, keeping cached catalog");
-            return Ok(cached);
+            return Ok(cached_fetch(
+                "check came back empty — showing cached catalog".into()));
         }
     }
-    Ok(apps)
+    let stale = any_failed || backoff_active();
+    Ok(CatalogFetch {
+        apps, stale, network: true,
+        note: if stale {
+            "some checks failed — showing last known catalog".into()
+        } else { String::new() },
+    })
 }
 
 /// Catalog from cache only (instant open, no network).
@@ -588,8 +716,30 @@ pub fn refresh_icon(repo: &str, etags: &mut HashMap<String, String>) {
     }
 }
 pub fn refresh_icons(repos: &[String]) {
+    // Icons change rarely: only fetch missing ones, or recheck
+    // at most daily — not 11 raw requests on every 5-min pass.
     let mut etags = load_etags();
-    for r in repos { refresh_icon(r, &mut etags); }
+    for r in repos {
+        let path = icon_path(r);
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified()).ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs());
+        if age.map(|a| a < 24 * 3600).unwrap_or(false) { continue; }
+        refresh_icon(r, &mut etags);
+        // Touch so a 304 (or a repo with no icon) isn't retried
+        // every pass; the daily recheck still applies.
+        if path.exists() {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let _ = std::fs::write(&path, bytes);
+            }
+        } else {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, b"");
+        }
+    }
     save_etags(&etags);
 }
 
@@ -601,6 +751,10 @@ mod tests {
         assert!(version_tuple("1.3.0") > version_tuple("v1.2.9"));
         assert_eq!(version_tuple("0.1.0"), (0, 1, 0));
         assert_eq!(version_tuple(""), (0, 0, 0));
+    }
+    #[test]
+    fn server_mode_interval_is_long() {
+        assert_eq!(suggested_interval_secs(true), 30 * 60);
     }
     #[test]
     fn names_prettify() {
