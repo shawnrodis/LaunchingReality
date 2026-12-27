@@ -87,8 +87,9 @@ struct App {
     // Manual edge resize (Windows): dir, press pos, outer rect
     // and inner size at press. No egui Area strips: they stole
     // every click in the window (proven headless + on device).
-    resize_drag: Option<(egui::ResizeDirection, egui::Pos2,
-                         egui::Rect, egui::Vec2)>,
+    resize_drag: Option<(egui::ResizeDirection,
+                         std::time::Instant, u32, u32, f32,
+                         std::time::Instant, egui::Vec2)>,
     // Instrumentation: last viewport state + frame time, so
     // focus/visibility/maximize/wake transitions log once.
     last_viewport: Option<(bool, bool, bool, bool)>,
@@ -981,12 +982,13 @@ impl eframe::App for App {
             });
         });
 
-        // Manual edge resize for the undecorated window
-        // (Windows). Pointer math only, no widgets: the old
-        // egui::Area strips swallowed every click windowed,
-        // and BeginResize's OS modal loop never engaged.
-        // Dragging an edge sends InnerSize/OuterPosition
-        // directly, which always works.
+        // Edge resize via the OS modal sizing loop
+        // (BeginResize -> WM_SYSCOMMAND SC_SIZE): DWM drives
+        // live resize and we repaint on size changes, like a
+        // native window. The old per-frame pointer math sent
+        // OuterPosition+InnerSize every frame, fighting DWM:
+        // lag and ghosting on drag (Shawn's video). No egui
+        // Area strips either: they stole every click.
         #[cfg(target_os = "windows")]
         {
             let rect = ctx.content_rect();
@@ -998,39 +1000,45 @@ impl eframe::App for App {
                 i.pointer.primary_released(),
                 i.pointer.interact_pos()));
             if maximized { self.resize_drag = None; }
-            if pressed && !maximized {
+            if pressed && !maximized && self.resize_drag.is_none() {
                 if let Some(pos) = pos {
                     if let Some(dir) = resize_dir_at(pos, rect) {
-                        let outer = ctx.input(|i| i.viewport()
-                            .outer_rect).unwrap_or(rect);
-                        self.resize_drag =
-                            Some((dir, pos, outer, rect.size()));
+                        let now = std::time::Instant::now();
+                        self.resize_drag = Some((dir, now, 0, 0, 0.0,
+                            now, rect.size()));
                         diag::log(format!(
-                            "resize start {dir:?} at ({:.0},{:.0}) window {:.0}x{:.0} scale {:.2}",
+                            "resize start {dir:?} (OS modal loop) at ({:.0},{:.0}) window {:.0}x{:.0} scale {:.2}",
                             pos.x, pos.y, rect.width(), rect.height(),
                             ctx.pixels_per_point()));
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::BeginResize(dir));
                     }
                 }
             }
-            if let Some((dir, start_pos, start_outer, start_inner)) =
-                self.resize_drag {
-                if down {
-                    if let Some(pos) = pos {
-                        let (outer_pos, inner) = resize_geometry(
-                            dir, start_outer, start_inner,
-                            pos - start_pos);
-                        ctx.send_viewport_cmd(
-                            egui::ViewportCommand::OuterPosition(
-                                outer_pos));
-                        ctx.send_viewport_cmd(
-                            egui::ViewportCommand::InnerSize(inner));
-                        ctx.request_repaint();
-                    }
+            if let Some((dir, started, frames, changes, max_ms,
+                         last_frame, last_size)) =
+                &mut self.resize_drag {
+                let now = std::time::Instant::now();
+                let dt_ms = now.duration_since(*last_frame)
+                    .as_secs_f32() * 1000.0;
+                *last_frame = now;
+                *frames += 1;
+                if dt_ms > *max_ms && *frames > 1 {
+                    *max_ms = dt_ms;
                 }
+                if rect.size() != *last_size {
+                    *changes += 1;
+                    *last_size = rect.size();
+                }
+                ctx.request_repaint();
                 if released || !down {
+                    let secs = started.elapsed().as_secs_f32()
+                        .max(0.001);
                     diag::log(format!(
-                        "resize end {dir:?} window {:.0}x{:.0}",
-                        rect.width(), rect.height()));
+                        "resize end {dir:?} window {:.0}x{:.0}                          {:.2}s frames={} ({:.0}/s) size_changes={}                          ({:.0}/s) max_frame={:.1}ms",
+                        rect.width(), rect.height(), secs,
+                        frames, *frames as f32 / secs,
+                        changes, *changes as f32 / secs, max_ms));
                     self.resize_drag = None;
                 }
             }
