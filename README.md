@@ -1,0 +1,60 @@
+<img src="assets/icon-readme.png" width="96" alt="Launching Reality icon">
+
+# Launching Reality
+
+One place for all my apps. It pulls them from GitHub, shows
+what's installed and what version, and keeps everything up to
+date in the background — including itself. New apps show up on
+their own when I publish them.
+
+**[Download the latest release](https://github.com/shawnrodis/LaunchingReality/releases/latest)**
+
+## How it works
+
+- Card grid of every app: icon, description, download size,
+  installed version next to the latest. Open what's installed,
+  Install what isn't. Search with Ctrl+K, filter by Installed,
+  Updates, or Phone & web.
+- Click a card's menu for details and release notes.
+- Android and web apps (Toolbox, PhotoCraft Express,
+  Lumpiacraft, the Homestead companion) get a QR code and link
+  instead of an Install button.
+- It lives in the tray and starts with Windows, minimized.
+  Every few minutes it checks GitHub and silently installs
+  updates and same-version patches for everything installed.
+  If an app is running, its update waits until it's closed.
+  Automatic updates can be turned off per app.
+- The launcher updates itself the same way, from the tray,
+  no window needed.
+- History tab shows what updated and when. Settings has
+  Check for updates, Reinstall / patch, screenshot capture
+  (saves to Downloads), and a diagnostics log toggle with
+  Copy log. Server mode slows checks down for quiet machines.
+- Downloads are verified (size and SHA-256 digest) before
+  anything installs, and interrupted downloads resume.
+
+## Install
+
+Windows: run the Setup exe. It's unsigned, so SmartScreen may
+warn the first time: More info, then Run anyway.
+
+Mac: open the DMG and drag Launching Reality into
+Applications. Unsigned, so the first launch needs right-click,
+Open (or
+`xattr -dr com.apple.quarantine "/Applications/Launching Reality.app"`).
+
+Closing the window hides it to the tray — that's the point,
+it keeps your apps current back there. Quit is on the tray
+icon's right-click menu.
+
+## Donations
+
+Free and open source, and staying that way. Donations are optional,
+any amount, none expected.
+
+- **Venmo:** [@Shawn-Rodis](https://venmo.com/u/Shawn-Rodis)
+- **Cash App:** [$ShawnRodis](https://cash.app/$ShawnRodis)
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).

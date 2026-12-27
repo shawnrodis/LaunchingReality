@@ -1,0 +1,948 @@
+//! Background engine: catalog checks, installed detection, and
+//! keeping every installed app (and this launcher itself) up to
+//! date from the tray, window open or not. Runs on its own
+//! thread; a hidden egui window may never run a frame, so
+//! nothing here depends on the UI loop (Homestead lesson).
+
+use crate::catalog::{self, AppInfo, Asset};
+use crate::diag;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Prefs {
+    pub start_with_windows: bool,
+    pub boot_minimized: bool,
+    pub server_mode: bool,
+    pub auto_update: HashMap<String, bool>, // per repo, default true
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { start_with_windows: true, boot_minimized: true,
+               server_mode: false, auto_update: HashMap::new() }
+    }
+}
+impl Prefs {
+    pub fn auto_for(&self, repo: &str) -> bool {
+        *self.auto_update.get(repo).unwrap_or(&true)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Tracked { version: String, fingerprint: String }
+
+#[derive(Default)]
+pub struct Shared {
+    pub apps: Vec<AppInfo>,
+    pub status: String,
+    pub last_check: String,
+    pub checking: bool,
+    pub history: Vec<String>,
+    pub prefs: Prefs,
+}
+
+pub enum Cmd {
+    CheckNow,
+    Install(String),       // repo; manual, ignores auto toggle
+    Uninstall(String),
+    ReinstallSelf,
+    Quit,
+}
+
+pub type SharedState = Arc<Mutex<Shared>>;
+
+fn prefs_path() -> PathBuf { diag::app_dir().join("prefs.json") }
+fn tracked_path() -> PathBuf { diag::app_dir().join("installed.json") }
+fn history_path() -> PathBuf { diag::app_dir().join("update-history.txt") }
+
+pub fn load_prefs() -> Prefs {
+    std::fs::read_to_string(prefs_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+pub fn save_prefs(p: &Prefs) {
+    let _ = std::fs::create_dir_all(diag::app_dir());
+    if let Ok(s) = serde_json::to_string_pretty(p) {
+        let _ = std::fs::write(prefs_path(), s);
+    }
+}
+fn load_tracked() -> HashMap<String, Tracked> {
+    std::fs::read_to_string(tracked_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+fn save_tracked(m: &HashMap<String, Tracked>) {
+    let _ = std::fs::create_dir_all(diag::app_dir());
+    if let Ok(s) = serde_json::to_string_pretty(m) {
+        let _ = std::fs::write(tracked_path(), s);
+    }
+}
+pub fn load_history() -> Vec<String> {
+    std::fs::read_to_string(history_path()).map(|s|
+        s.lines().rev().take(200).map(|l| l.to_string()).collect())
+        .unwrap_or_default()
+}
+fn record_history(shared: &SharedState, line: String) {
+    let stamp = chrono_stamp();
+    let full = format!("{stamp}  {line}");
+    diag::log(format!("history: {line}"));
+    let _ = std::fs::create_dir_all(diag::app_dir());
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true)
+        .append(true).open(history_path()) {
+        let _ = writeln!(f, "{full}");
+    }
+    if let Ok(mut s) = shared.lock() {
+        s.history.insert(0, full);
+        s.history.truncate(200);
+    }
+}
+pub fn chrono_stamp() -> String {
+    // Local-ish stamp without a date crate: UTC from epoch secs.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let (days, tod) = (secs / 86400, secs % 86400);
+    let (y, m, d) = civil_from_days(days as i64);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        tod / 3600, (tod % 3600) / 60)
+}
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365*yoe + yoe/4 - yoe/100);
+    let mp = (5*doy + 2)/153;
+    let d = (doy - (153*mp+2)/5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ---- installed detection ----
+
+/// Known exe names per repo (Windows) / app bundle names (Mac).
+fn exe_candidates(app: &AppInfo) -> Vec<String> {
+    let base = match app.repo.as_str() {
+        "Homestead" => "Homestead",
+        "PaperTrail" => "PaperTrail",
+        "Picket" => "Picket",
+        "LevelingReality" => "LevelingReality",
+        "MasteringReality" => "MasteringReality",
+        "UtilityCloset" => "UtilityCloset",
+        "FileNamerAI" => "FileNamerAI",
+        "LaunchingReality" => "LaunchingReality",
+        other => other,
+    };
+    vec![format!("{base}.exe")]
+}
+
+#[cfg(target_os = "windows")]
+fn reg_query(key: &str) -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("reg")
+        .args(["query", key, "/s"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// Parse `reg query ...\Uninstall /s` blocks into
+/// (display_name, version, uninstall_string, install_location).
+#[cfg(target_os = "windows")]
+fn uninstall_entries() -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    for hive in [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                 r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall"] {
+        let text = reg_query(hive);
+        let (mut name, mut ver, mut un, mut loc) =
+            (String::new(), String::new(), String::new(), String::new());
+        for line in text.lines().chain(std::iter::once("")) {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("HKEY") {
+                if !name.is_empty() {
+                    out.push((name.clone(), ver.clone(), un.clone(), loc.clone()));
+                }
+                name.clear(); ver.clear(); un.clear(); loc.clear();
+                continue;
+            }
+            // "    DisplayName    REG_SZ    Value"
+            let mut parts = line.splitn(2, "REG_SZ");
+            let (k, v) = (parts.next().unwrap_or("").trim(),
+                          parts.next().unwrap_or("").trim());
+            match k {
+                "DisplayName" => name = v.into(),
+                "DisplayVersion" => ver = v.into(),
+                "UninstallString" => un = v.into(),
+                "InstallLocation" => loc = v.into(),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn detect_installed(app: &mut AppInfo) {
+    app.installed = false;
+    app.installed_version.clear();
+    app.exe_path.clear();
+    if app.is_self() {
+        app.installed = true;
+        app.installed_version = catalog::VERSION.into();
+        app.exe_path = std::env::current_exe()
+            .map(|p| p.display().to_string()).unwrap_or_default();
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // 1) Uninstall registry by display name.
+        for (name, ver, _un, loc) in uninstall_entries() {
+            if name.eq_ignore_ascii_case(&app.name)
+                || name.to_lowercase().starts_with(
+                    &app.name.to_lowercase()) {
+                app.installed = true;
+                app.installed_version = ver;
+                if !loc.is_empty() {
+                    for exe in exe_candidates(app) {
+                        let p = PathBuf::from(&loc).join(&exe);
+                        if p.exists() {
+                            app.exe_path = p.display().to_string();
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        // 2) Known per-user install folders.
+        if app.exe_path.is_empty() {
+            let mut roots = Vec::new();
+            if let Ok(p) = std::env::var("LOCALAPPDATA") {
+                roots.push(PathBuf::from(&p).join("Programs"));
+                roots.push(PathBuf::from(&p));
+            }
+            if let Ok(p) = std::env::var("ProgramFiles") {
+                roots.push(PathBuf::from(p));
+            }
+            for root in roots {
+                for folder in [app.name.clone(), app.repo.clone()] {
+                    for exe in exe_candidates(app) {
+                        let p = root.join(&folder).join(&exe);
+                        if p.exists() {
+                            app.installed = true;
+                            app.exe_path = p.display().to_string();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for root in ["/Applications",
+                     &format!("{}/Applications",
+                         std::env::var("HOME").unwrap_or_default())] {
+            let bundle = PathBuf::from(root)
+                .join(format!("{}.app", app.name));
+            if bundle.exists() {
+                app.installed = true;
+                app.exe_path = bundle.display().to_string();
+                if let Ok(plist) = std::fs::read_to_string(
+                    bundle.join("Contents/Info.plist")) {
+                    if let Some(pos) = plist.find("CFBundleShortVersionString") {
+                        let tail = &plist[pos..];
+                        if let Some(s) = tail.split("<string>").nth(1) {
+                            app.installed_version =
+                                s.split("</string>").next().unwrap_or("").into();
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { let _ = exe_candidates(app); }
+}
+
+fn process_running(exe_path: &str) -> bool {
+    if exe_path.is_empty() { return false; }
+    let name = PathBuf::from(exe_path).file_name()
+        .map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name.is_empty() { return false; }
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let my_pid = std::process::id();
+    sys.processes().values().any(|p| {
+        p.pid().as_u32() != my_pid
+            && p.name().to_string_lossy().to_lowercase() == name
+    })
+}
+
+/// Decide update_needed + baseline fingerprints. Same-version
+/// patches are caught by fingerprint; a first sighting baselines
+/// instead of reinstalling the copy already on disk. When the
+/// installed version is unknown, an exe older than the release
+/// asset means the copy predates it.
+fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
+    app.update_needed = false;
+    let Some(asset) = app.platform_asset().cloned() else { return };
+    if !app.installed || app.version.is_empty() { return; }
+    let fp = asset.fingerprint();
+    if app.is_self() {
+        let cur = catalog::version_tuple(catalog::VERSION);
+        let new = catalog::version_tuple(&app.version);
+        if new > cur { app.update_needed = true; return; }
+        if new < cur { return; }
+        match tracked.get(&app.repo) {
+            Some(t) => app.update_needed = t.fingerprint != fp,
+            None => { tracked.insert(app.repo.clone(),
+                Tracked { version: app.version.clone(), fingerprint: fp }); }
+        }
+        return;
+    }
+    if !app.installed_version.is_empty() {
+        let cur = catalog::version_tuple(&app.installed_version);
+        let new = catalog::version_tuple(&app.version);
+        if new > cur { app.update_needed = true; return; }
+        if new < cur { return; }
+        match tracked.get(&app.repo) {
+            Some(t) if t.version == app.version =>
+                app.update_needed = t.fingerprint != fp,
+            _ => { tracked.insert(app.repo.clone(),
+                Tracked { version: app.version.clone(), fingerprint: fp }); }
+        }
+        return;
+    }
+    // Unknown installed version.
+    match tracked.get(&app.repo) {
+        Some(t) => {
+            let cur = catalog::version_tuple(&t.version);
+            let new = catalog::version_tuple(&app.version);
+            app.update_needed = new > cur
+                || (new == cur && t.fingerprint != fp);
+        }
+        None => {
+            // Exe older than the asset => predates this release.
+            let exe_mtime = std::fs::metadata(&app.exe_path)
+                .and_then(|m| m.modified()).ok();
+            let asset_time = parse_rfc3339(&asset.updated_at);
+            let stale = match (exe_mtime, asset_time) {
+                (Some(m), Some(a)) => m
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_secs() as i64) < a - 120)
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if stale {
+                app.update_needed = true;
+            } else {
+                tracked.insert(app.repo.clone(), Tracked {
+                    version: app.version.clone(), fingerprint: fp });
+            }
+        }
+    }
+}
+
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    // "2026-12-26T16:22:00Z"
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-');
+    let (y, m, day): (i64, u32, u32) = (d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?, d.next()?.parse().ok()?);
+    let mut t = time.trim_end_matches('Z').split(':');
+    let (hh, mm, ss): (i64, i64, i64) = (t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+        t.next().unwrap_or("0").parse().unwrap_or(0));
+    // days from civil (Howard Hinnant's algorithm)
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+// ---- download + verify + install ----
+
+fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("launching-reality-downloads");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(&asset.name);
+    let part = dir.join(format!("{}.part", asset.name));
+    // Already have the exact file? Verify and reuse.
+    if file.exists() && verify_file(&file, asset).is_ok() {
+        return Ok(file);
+    }
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            let wait = [2u64, 5, 15][attempt - 1];
+            diag::log(format!("download {} retry in {wait}s ({last_err})",
+                asset.name));
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+        match download_once(asset, &part) {
+            Ok(()) => {
+                match verify_file(&part, asset) {
+                    Ok(()) => {
+                        std::fs::rename(&part, &file)
+                            .map_err(|e| e.to_string())?;
+                        return Ok(file);
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        let _ = std::fs::remove_file(&part);
+                    }
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!("Download failed: {last_err}"))
+}
+
+fn download_once(asset: &Asset, part: &PathBuf) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let existing = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut req = ureq::get(&asset.url).set("User-Agent", "LaunchingReality");
+    if existing > 0 && existing < asset.size {
+        req = req.set("Range", &format!("bytes={existing}-"));
+        diag::log(format!("download {} resuming at {existing}", asset.name));
+    }
+    let resp = req.call().map_err(|e| e.to_string())?;
+    let resumed = resp.status() == 206;
+    let mut out = std::fs::OpenOptions::new().create(true)
+        .write(true).append(resumed).truncate(!resumed)
+        .open(part).map_err(|e| e.to_string())?;
+    let mut reader = resp.into_reader();
+    let mut buf = [0u8; 65536];
+    let mut got: u64 = if resumed { existing } else { 0 };
+    let mut next_log = 25u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        got += n as u64;
+        if asset.size > 0 {
+            let pct = got * 100 / asset.size;
+            if pct >= next_log && pct < 100 {
+                diag::log(format!("download {} {pct}% ({got}/{})",
+                    asset.name, asset.size));
+                next_log += 25;
+            }
+        }
+    }
+    diag::log(format!("download {} complete ({got} bytes)",
+        asset.name));
+    Ok(())
+}
+
+fn verify_file(path: &PathBuf, asset: &Asset) -> Result<(), String> {
+    use sha2::Digest;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != asset.size || bytes.is_empty() {
+        return Err(format!("size mismatch ({} vs {})",
+            bytes.len(), asset.size));
+    }
+    #[cfg(target_os = "windows")]
+    if asset.name.ends_with(".exe")
+        && !(bytes.len() > 2 && &bytes[0..2] == b"MZ") {
+        return Err("not an installer (no MZ header)".into());
+    }
+    if let Some(want) = asset.digest.strip_prefix("sha256:") {
+        let got = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if !got.eq_ignore_ascii_case(want) {
+            return Err("digest mismatch".into());
+        }
+    }
+    Ok(())
+}
+
+/// Install one app. Returns Ok(true) when this process must exit
+/// (self-update: silent install + relaunch script is running).
+fn install_app(app: &AppInfo, shared: &SharedState) -> Result<bool, String> {
+    let asset = app.platform_asset().cloned()
+        .ok_or("no installer for this platform")?;
+    set_busy(shared, &app.repo, "Downloading…");
+    let file = download_verified(&asset)?;
+    diag::log(format!("install {} v{} from {} ({} bytes, verified)",
+        app.name, app.version, asset.name, asset.size));
+    set_busy(shared, &app.repo, "Installing…");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if app.is_self() {
+            // Delayed silent install after exit, then relaunch
+            // minimized to the tray — works with no window open.
+            let exe = std::env::current_exe().unwrap_or_default();
+            let dir = file.parent().unwrap_or(&file).to_path_buf();
+            let script = dir.join("self-install.cmd");
+            let body = format!(
+                "@echo off\r\ntimeout /t 2 /nobreak >nul\r\n\"{}\" /S\r\nstart \"\" \"{}\" --minimized\r\n",
+                file.display(), exe.display());
+            std::fs::write(&script, body).map_err(|e| e.to_string())?;
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", "/min",
+                       &script.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn().map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        let status = std::process::Command::new(&file)
+            .arg("/S").creation_flags(CREATE_NO_WINDOW)
+            .status().map_err(|e| e.to_string())?;
+        diag::log(format!("installer {} exit: {status}", app.name));
+        if !status.success() {
+            return Err(format!("installer exited with {status}"));
+        }
+        Ok(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Mount DMG, copy the .app into /Applications, detach.
+        let mount = std::env::temp_dir()
+            .join(format!("lr-mount-{}", app.repo));
+        let _ = std::fs::create_dir_all(&mount);
+        let st = std::process::Command::new("hdiutil")
+            .args(["attach", &file.to_string_lossy(), "-nobrowse",
+                   "-quiet", "-mountpoint", &mount.to_string_lossy()])
+            .status().map_err(|e| e.to_string())?;
+        if !st.success() { return Err("could not mount DMG".into()); }
+        let mut result = Err("no .app in DMG".to_string());
+        if let Ok(entries) = std::fs::read_dir(&mount) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "app").unwrap_or(false) {
+                    let dest = PathBuf::from("/Applications")
+                        .join(p.file_name().unwrap_or_default());
+                    let _ = std::fs::remove_dir_all(&dest);
+                    result = std::process::Command::new("cp")
+                        .args(["-R", &p.to_string_lossy(),
+                               &dest.to_string_lossy()])
+                        .status().map_err(|e| e.to_string())
+                        .and_then(|s| if s.success() { Ok(()) }
+                            else { Err("copy failed".into()) });
+                    break;
+                }
+            }
+        }
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", &mount.to_string_lossy(), "-quiet"])
+            .status();
+        result?;
+        if app.is_self() {
+            // Relaunch the new copy minimized, exit this one.
+            let exe = std::env::current_exe().unwrap_or_default();
+            let _ = std::process::Command::new(&exe)
+                .arg("--minimized").spawn();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { let _ = file; Err("install not supported on this OS".into()) }
+}
+
+fn set_busy(shared: &SharedState, repo: &str, busy: &str) {
+    if let Ok(mut s) = shared.lock() {
+        if let Some(a) = s.apps.iter_mut().find(|a| a.repo == repo) {
+            a.busy = busy.to_string();
+        }
+        if !busy.is_empty() {
+            s.status = format!("{} {busy}",
+                s.apps.iter().find(|a| a.repo == repo)
+                    .map(|a| a.name.clone()).unwrap_or_default());
+        }
+    }
+}
+
+fn uninstall_app(app: &AppInfo) -> Result<(), String> {
+    diag::log(format!("uninstall {}", app.name));
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for (name, _v, un, _l) in uninstall_entries() {
+            if name.eq_ignore_ascii_case(&app.name) && !un.is_empty() {
+                // UninstallString is usually quoted path; run via cmd /S.
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", &format!("{un} /S")])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status().map_err(|e| e.to_string())?;
+                if status.success() { return Ok(()); }
+                return Err(format!("uninstaller exited with {status}"));
+            }
+        }
+        if !app.exe_path.is_empty() {
+            if let Some(dir) = PathBuf::from(&app.exe_path).parent() {
+                let un = dir.join("Uninstall.exe");
+                if un.exists() {
+                    let status = std::process::Command::new(&un)
+                        .arg("/S").creation_flags(CREATE_NO_WINDOW)
+                        .status().map_err(|e| e.to_string())?;
+                    if status.success() { return Ok(()); }
+                }
+            }
+        }
+        Err("no uninstaller found".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if app.exe_path.is_empty() { return Err("not installed".into()); }
+        std::fs::remove_dir_all(&app.exe_path)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { Err("uninstall not supported on this OS".into()) }
+}
+
+pub fn open_app(app: &AppInfo) {
+    diag::log(format!("open {}", app.name));
+    #[cfg(target_os = "windows")]
+    {
+        if !app.exe_path.is_empty() {
+            let _ = std::process::Command::new(&app.exe_path).spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !app.exe_path.is_empty() {
+            let _ = std::process::Command::new("open")
+                .arg(&app.exe_path).spawn();
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { let _ = app; }
+}
+pub fn open_url(url: &str) {
+    diag::log(format!("open url {url}"));
+    #[cfg(target_os = "windows")]
+    { let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url]).spawn(); }
+    #[cfg(target_os = "macos")]
+    { let _ = std::process::Command::new("open").arg(url).spawn(); }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { let _ = url; }
+}
+
+// ---- autostart (default on, boot minimized) ----
+
+pub fn reconcile_autostart(prefs: &Prefs) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        if prefs.start_with_windows {
+            let cmd = if prefs.boot_minimized {
+                format!("\"{}\" --minimized", exe.display())
+            } else { format!("\"{}\"", exe.display()) };
+            let _ = std::process::Command::new("reg")
+                .args(["add", key, "/v", "LaunchingReality",
+                       "/t", "REG_SZ", "/d", &cmd, "/f"])
+                .creation_flags(CREATE_NO_WINDOW).output();
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args(["delete", key, "/v", "LaunchingReality", "/f"])
+                .creation_flags(CREATE_NO_WINDOW).output();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let plist = PathBuf::from(&home)
+            .join("Library/LaunchAgents/com.shawnrodis.launching-reality.plist");
+        if prefs.start_with_windows {
+            let args = if prefs.boot_minimized {
+                "<string>--minimized</string>"
+            } else { "" };
+            let body = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.shawnrodis.launching-reality</string>
+<key>ProgramArguments</key><array><string>{}</string>{args}</array>
+<key>RunAtLoad</key><true/>
+</dict></plist>"#, exe.display());
+            if let Some(parent) = plist.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&plist, body);
+        } else {
+            let _ = std::fs::remove_file(&plist);
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { let _ = (prefs, exe); }
+}
+
+// ---- the background loop ----
+
+pub fn spawn_engine(shared: SharedState) -> Sender<Cmd> {
+    let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
+    std::thread::Builder::new().name("engine".into()).spawn(move || {
+        engine_loop(shared, rx);
+    }).ok();
+    tx
+}
+
+fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
+    // Instant open from cache, then a real check.
+    {
+        let mut apps = catalog::cached_catalog();
+        let mut tracked = load_tracked();
+        for a in &mut apps { detect_installed(a); assess(a, &mut tracked); }
+        save_tracked(&tracked);
+        if let Ok(mut s) = shared.lock() {
+            if !apps.is_empty() {
+                s.status = "Showing cached catalog, checking…".into();
+                s.apps = apps;
+            }
+        }
+    }
+    let mut first = true;
+    loop {
+        let (server_mode, _) = shared.lock()
+            .map(|s| (s.prefs.server_mode, ())).unwrap_or((false, ()));
+        let interval = if first { 0 }
+            else if server_mode { 30 * 60 } else { 5 * 60 };
+        first = false;
+        // Jitter ±60s so the fleet doesn't stampede GitHub.
+        let jitter = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() % 120).unwrap_or(0)) as i64 - 60;
+        let wait = (interval as i64 + jitter).max(0) as u64;
+        let wait_started = std::time::SystemTime::now();
+        let recv = rx.recv_timeout(std::time::Duration::from_secs(wait));
+        if let Ok(elapsed) = wait_started.elapsed() {
+            // Wall clock jumped far past the wait: sleep/hibernate.
+            if wait > 0 && elapsed.as_secs() > wait + 180 {
+                diag::log(format!(
+                    "wake/resume: wall clock gap {}s vs wait {wait}s, checking now",
+                    elapsed.as_secs()));
+            }
+        }
+        match recv {
+            Ok(Cmd::Quit) => return,
+            Ok(Cmd::CheckNow) => { check_and_update(&shared, None); }
+            Ok(Cmd::Install(repo)) => { manual_install(&shared, &repo); }
+            Ok(Cmd::Uninstall(repo)) => { manual_uninstall(&shared, &repo); }
+            Ok(Cmd::ReinstallSelf) => {
+                let app = shared.lock().ok()
+                    .and_then(|s| s.apps.iter().find(|a| a.is_self()).cloned());
+                if let Some(app) = app {
+                    match install_app(&app, &shared) {
+                        Ok(true) => {
+                            record_history(&shared,
+                                "Launching Reality reinstalled / patched".into());
+                            std::process::exit(0);
+                        }
+                        Ok(false) => {}
+                        Err(e) => set_status(&shared,
+                            format!("Reinstall failed: {e}")),
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                check_and_update(&shared, None);
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn set_status(shared: &SharedState, status: String) {
+    diag::log(&status);
+    if let Ok(mut s) = shared.lock() { s.status = status; }
+}
+
+fn refresh_apps(shared: &SharedState) -> Result<Vec<AppInfo>, String> {
+    if let Ok(mut s) = shared.lock() { s.checking = true; }
+    let result = catalog::fetch_catalog();
+    if let Ok(mut s) = shared.lock() { s.checking = false; }
+    let mut apps = result?;
+    let server_mode = shared.lock().map(|s| s.prefs.server_mode)
+        .unwrap_or(false);
+    if !server_mode {
+        let repos: Vec<String> = apps.iter().map(|a| a.repo.clone()).collect();
+        catalog::refresh_icons(&repos);
+    }
+    let mut tracked = load_tracked();
+    for a in &mut apps {
+        detect_installed(a);
+        assess(a, &mut tracked);
+        diag::log(format!(
+            "detect {}: installed={} installed_version={} latest={} update_needed={} exe={}",
+            a.name, a.installed,
+            if a.installed_version.is_empty() { "?" } else { &a.installed_version },
+            a.version, a.update_needed, a.exe_path));
+    }
+    save_tracked(&tracked);
+    if let Ok(mut s) = shared.lock() {
+        s.apps = apps.clone();
+        s.last_check = chrono_stamp();
+    }
+    Ok(apps)
+}
+
+fn check_and_update(shared: &SharedState, _only: Option<&str>) {
+    diag::log("check: batched catalog pass");
+    let apps = match refresh_apps(shared) {
+        Ok(a) => a,
+        Err(e) => {
+            set_status(shared, format!("Check failed: {e}"));
+            return;
+        }
+    };
+    let prefs = shared.lock().map(|s| s.prefs.clone()).unwrap_or_default();
+    // Self first: a healthy launcher keeps the rest current, and
+    // it updates from the tray with no window open.
+    let mut ordered: Vec<&AppInfo> = apps.iter()
+        .filter(|a| a.is_self()).collect();
+    ordered.extend(apps.iter().filter(|a| !a.is_self()));
+    let mut updated = 0;
+    for app in ordered {
+        if !app.installed || !app.update_needed { continue; }
+        if !prefs.auto_for(&app.repo) {
+            diag::log(format!("update {} v{} available, auto-update off",
+                app.name, app.version));
+            continue;
+        }
+        if !app.is_self() && process_running(&app.exe_path) {
+            set_busy(shared, &app.repo, "Update deferred (in use)");
+            diag::log(format!("update {} deferred: app is running",
+                app.name));
+            continue;
+        }
+        // Stagger downloads so the fleet doesn't burst.
+        if updated > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        let from = if app.installed_version.is_empty() {
+            "?".to_string()
+        } else { app.installed_version.clone() };
+        match install_app(app, shared) {
+            Ok(true) => {
+                record_history(shared, format!(
+                    "{} updated {from} -> {} (self, from tray)",
+                    app.name, app.version));
+                let mut tracked = load_tracked();
+                if let Some(asset) = app.platform_asset() {
+                    tracked.insert(app.repo.clone(), Tracked {
+                        version: app.version.clone(),
+                        fingerprint: asset.fingerprint() });
+                    save_tracked(&tracked);
+                }
+                diag::log("self-update installed, restarting minimized");
+                std::process::exit(0);
+            }
+            Ok(false) => {
+                updated += 1;
+                let mut tracked = load_tracked();
+                if let Some(asset) = app.platform_asset() {
+                    tracked.insert(app.repo.clone(), Tracked {
+                        version: app.version.clone(),
+                        fingerprint: asset.fingerprint() });
+                    save_tracked(&tracked);
+                }
+                record_history(shared, format!(
+                    "{} updated {from} -> {}", app.name, app.version));
+                set_busy(shared, &app.repo, "");
+            }
+            Err(e) => {
+                set_busy(shared, &app.repo, "");
+                record_history(shared, format!(
+                    "{} update failed: {e}", app.name));
+            }
+        }
+    }
+    // Re-detect after installs so cards show fresh versions.
+    let _ = refresh_apps(shared);
+    set_status(shared, if updated > 0 {
+        format!("Checked just now · {updated} app(s) updated")
+    } else {
+        "Checked just now · everything up to date".into()
+    });
+}
+
+fn manual_install(shared: &SharedState, repo: &str) {
+    let app = shared.lock().ok()
+        .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
+    let Some(app) = app else { return };
+    if !app.is_self() && app.installed && process_running(&app.exe_path) {
+        set_status(shared, format!(
+            "{} is running — close it to install the update", app.name));
+        return;
+    }
+    match install_app(&app, shared) {
+        Ok(true) => {
+            record_history(shared, format!(
+                "{} installed v{} (self)", app.name, app.version));
+            std::process::exit(0);
+        }
+        Ok(false) => {
+            let mut tracked = load_tracked();
+            if let Some(asset) = app.platform_asset() {
+                tracked.insert(app.repo.clone(), Tracked {
+                    version: app.version.clone(),
+                    fingerprint: asset.fingerprint() });
+                save_tracked(&tracked);
+            }
+            record_history(shared, format!(
+                "{} installed v{}", app.name, app.version));
+            set_busy(shared, repo, "");
+            let _ = refresh_apps(shared);
+            set_status(shared, format!("{} installed", app.name));
+        }
+        Err(e) => {
+            set_busy(shared, repo, "");
+            set_status(shared, format!("{} install failed: {e}", app.name));
+        }
+    }
+}
+
+fn manual_uninstall(shared: &SharedState, repo: &str) {
+    let app = shared.lock().ok()
+        .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
+    let Some(app) = app else { return };
+    if process_running(&app.exe_path) {
+        set_status(shared, format!(
+            "{} is running — close it to uninstall", app.name));
+        return;
+    }
+    match uninstall_app(&app) {
+        Ok(()) => {
+            let mut tracked = load_tracked();
+            tracked.remove(repo);
+            save_tracked(&tracked);
+            record_history(shared, format!("{} uninstalled", app.name));
+            let _ = refresh_apps(shared);
+            set_status(shared, format!("{} uninstalled", app.name));
+        }
+        Err(e) => set_status(shared,
+            format!("{} uninstall failed: {e}", app.name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rfc3339_parses() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339("2026-12-26T16:22:00Z"),
+            Some(1798302120));
+    }
+    #[test]
+    fn stamp_roundtrip() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+}

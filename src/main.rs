@@ -1,0 +1,1086 @@
+//! Launching Reality: launcher + updater for Shawn's apps.
+//! Tray-resident, boots minimized, keeps everything (including
+//! itself) updated in the background. Layout: dark card grid,
+//! search, filters, Open/Install per card.
+
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
+use eframe::egui;
+use launching_reality::catalog::{self, AppInfo};
+use launching_reality::engine::{self, Cmd, Shared, SharedState};
+use launching_reality::diag;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x99, 0xad);
+const CYAN: egui::Color32 = egui::Color32::from_rgb(0x2d, 0xc8, 0xdc);
+const BG: egui::Color32 = egui::Color32::from_rgb(0x05, 0x07, 0x0b);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0x0a, 0x0e, 0x16);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x3d);
+
+// ---- tray actions (thread -> UI queue; hidden windows may
+// never run a frame, so the tray thread also shows the window
+// directly through the OS) ----
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TrayAction { Show, Check, ToggleServer, Quit }
+static TRAY_QUEUE: Mutex<Vec<TrayAction>> = Mutex::new(Vec::new());
+static WAKE_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+static MAIN_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+fn dispatch_tray(a: TrayAction) {
+    diag::log(format!("tray action: {a:?}"));
+    if let Ok(mut q) = TRAY_QUEUE.lock() { q.push(a); }
+    #[cfg(target_os = "windows")]
+    win32_show_main();
+    if let Ok(slot) = WAKE_CTX.lock() {
+        if let Some(ctx) = &*slot { ctx.request_repaint(); }
+    }
+}
+#[cfg(target_os = "windows")]
+fn win32_show_main() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindowAsync,
+        SW_RESTORE, SW_SHOW,
+    };
+    let mut hwnd = MAIN_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd == 0 {
+        let title: Vec<u16> = "Launching Reality".encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) as isize };
+    }
+    if hwnd != 0 {
+        unsafe {
+            ShowWindowAsync(hwnd as _, SW_SHOW);
+            ShowWindowAsync(hwnd as _, SW_RESTORE);
+            SetForegroundWindow(hwnd as _);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab { Apps, History }
+#[derive(Clone, Copy, PartialEq)]
+enum Filter { All, Installed, Updates, PhoneWeb }
+
+struct App {
+    shared: SharedState,
+    cmd: Sender<Cmd>,
+    tab: Tab,
+    filter: Filter,
+    search: String,
+    search_focus: bool,
+    detail: Option<String>, // repo
+    show_settings: bool,
+    status_note: String,
+    quitting: bool,
+    hidden: bool,
+    textures: HashMap<String, (std::time::SystemTime, egui::TextureHandle)>,
+    screenshot_arm: bool,
+    screenshot_pending: Option<&'static str>,
+    screenshot_main: Option<Arc<egui::ColorImage>>,
+    screenshot_wait: u32,
+    settings_rect: Option<egui::Rect>,
+    screenshot_ppp: f32,
+    shot_rx: std::sync::mpsc::Receiver<Arc<egui::ColorImage>>,
+    shot_tx: Sender<Arc<egui::ColorImage>>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    _tray: Option<tray_icon::TrayIcon>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+        diag::init();
+        diag::log(format!(
+            "Launching Reality {} started (os={} arch={} boot={} pid={})",
+            catalog::VERSION, std::env::consts::OS, std::env::consts::ARCH,
+            if start_hidden { "minimized-to-tray" } else { "window" },
+            std::process::id()));
+        let mut style = (*cc.egui_ctx.global_style()).clone();
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = egui::Color32::from_rgb(0x12, 0x1a, 0x2a);
+        style.visuals.extreme_bg_color = egui::Color32::from_rgb(0x0c, 0x12, 0x1e);
+        style.visuals.widgets.inactive.bg_fill =
+            egui::Color32::from_rgb(0x12, 0x1a, 0x2a);
+        style.visuals.widgets.hovered.bg_fill =
+            egui::Color32::from_rgb(0x1a, 0x26, 0x3d);
+        style.visuals.selection.bg_fill =
+            egui::Color32::from_rgb(0x1d, 0x4e, 0x89);
+        register_title_font(&cc.egui_ctx);
+        cc.egui_ctx.set_global_style(style);
+        if let Ok(mut slot) = WAKE_CTX.lock() {
+            *slot = Some(cc.egui_ctx.clone());
+        }
+        let prefs = engine::load_prefs();
+        diag::log(format!(
+            "prefs: start_with_windows={} boot_minimized={} server_mode={} diagnostics={}",
+            prefs.start_with_windows, prefs.boot_minimized,
+            prefs.server_mode, diag::enabled()));
+        engine::reconcile_autostart(&prefs);
+        diag::log("autostart registration reconciled");
+        let shared: SharedState = Arc::new(Mutex::new(Shared {
+            status: "Checking for updates…".into(),
+            history: engine::load_history(),
+            prefs,
+            ..Default::default()
+        }));
+        let cmd = engine::spawn_engine(shared.clone());
+        let (shot_tx, shot_rx) = std::sync::mpsc::channel();
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let tray = build_tray();
+        Self {
+            shared, cmd, tab: Tab::Apps, filter: Filter::All,
+            search: String::new(), search_focus: false, detail: None,
+            show_settings: false, status_note: String::new(),
+            quitting: false, hidden: start_hidden,
+            textures: HashMap::new(), screenshot_arm: false,
+            screenshot_pending: None, screenshot_main: None,
+            screenshot_wait: 0, settings_rect: None, screenshot_ppp: 1.0,
+            shot_rx, shot_tx,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            _tray: tray,
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<AppInfo>, String, String, bool, Vec<String>,
+                           engine::Prefs) {
+        match self.shared.lock() {
+            Ok(s) => (s.apps.clone(), s.status.clone(),
+                      s.last_check.clone(), s.checking,
+                      s.history.clone(), s.prefs.clone()),
+            Err(_) => (vec![], String::new(), String::new(), false,
+                       vec![], engine::Prefs::default()),
+        }
+    }
+
+    fn icon_texture(&mut self, ctx: &egui::Context, repo: &str)
+        -> Option<egui::TextureHandle> {
+        let path = if repo == "LaunchingReality" {
+            None
+        } else {
+            Some(catalog::icon_path(
+                if repo == "HomesteadCompanion" { "Homestead" } else { repo }))
+        };
+        let mtime = path.as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        if let Some((t, tex)) = self.textures.get(repo) {
+            if Some(*t) == mtime { return Some(tex.clone()); }
+        }
+        let image = match &path {
+            None => image::load_from_memory(
+                include_bytes!("../assets/icon.png")).ok()?,
+            Some(p) => image::open(p).ok()?,
+        };
+        let thumb = image.thumbnail(128, 128).to_rgba8();
+        let size = [thumb.width() as usize, thumb.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            size, thumb.as_raw());
+        let tex = ctx.load_texture(format!("icon-{repo}"), color,
+            egui::TextureOptions::LINEAR);
+        self.textures.insert(repo.to_string(),
+            (mtime.unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+             tex.clone()));
+        Some(tex)
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn build_tray() -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let menu = Menu::new();
+    let open = MenuItem::new("Open Launching Reality", true, None);
+    let check = MenuItem::new("Check for updates", true, None);
+    let server = MenuItem::new("Toggle Server mode", true, None);
+    let quit = MenuItem::new("Quit", true, None);
+    let _ = menu.append(&open);
+    let _ = menu.append(&check);
+    let _ = menu.append(&server);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit);
+    let (open_id, check_id, server_id, quit_id) =
+        (open.id().clone(), check.id().clone(),
+         server.id().clone(), quit.id().clone());
+    // Tray uses the full icon; mac menu bar gets the monochrome
+    // template mark.
+    #[cfg(target_os = "macos")]
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon-menubar.png");
+    #[cfg(not(target_os = "macos"))]
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(icon_bytes).ok()?
+        .thumbnail(64, 64).to_rgba8();
+    let (w, h) = (img.width(), img.height());
+    let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()?;
+    let mut builder = tray_icon::TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Launching Reality")
+        .with_icon(icon);
+    #[cfg(target_os = "macos")]
+    { builder = builder.with_icon_as_template(true); }
+    let tray = builder.build().ok()?;
+    diag::log("tray icon created");
+    // Dedicated receiver threads: events must land even while
+    // the window is hidden and no frame runs.
+    std::thread::spawn(move || {
+        use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+        let rx = TrayIconEvent::receiver();
+        while let Ok(ev) = rx.recv() {
+            let show = match &ev {
+                TrayIconEvent::DoubleClick { button, .. } =>
+                    *button == MouseButton::Left,
+                TrayIconEvent::Click { button, button_state, .. } =>
+                    *button == MouseButton::Left
+                        && *button_state == MouseButtonState::Up,
+                _ => false,
+            };
+            if show { dispatch_tray(TrayAction::Show); }
+        }
+    });
+    std::thread::spawn(move || {
+        let rx = tray_icon::menu::MenuEvent::receiver();
+        while let Ok(ev) = rx.recv() {
+            let a = if ev.id() == &open_id { Some(TrayAction::Show) }
+                else if ev.id() == &check_id { Some(TrayAction::Check) }
+                else if ev.id() == &server_id {
+                    Some(TrayAction::ToggleServer)
+                } else if ev.id() == &quit_id { Some(TrayAction::Quit) }
+                else { None };
+            if let Some(a) = a { dispatch_tray(a); }
+        }
+    });
+    Some(tray)
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() }
+    else { format!("{}…", s.chars().take(n).collect::<String>()) }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        #[cfg(target_os = "windows")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                    MAIN_HWND.store(h.hwnd.get(),
+                        std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
+
+        // Tray actions.
+        let actions: Vec<TrayAction> = TRAY_QUEUE.lock()
+            .map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+        for a in actions {
+            match a {
+                TrayAction::Show => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::Check => { let _ = self.cmd.send(Cmd::CheckNow); }
+                TrayAction::ToggleServer => {
+                    if let Ok(mut s) = self.shared.lock() {
+                        s.prefs.server_mode = !s.prefs.server_mode;
+                        engine::save_prefs(&s.prefs);
+                        diag::log(format!("server mode -> {}",
+                            s.prefs.server_mode));
+                    }
+                }
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    let _ = self.cmd.send(Cmd::Quit);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        // Close hides to tray; Quit is the only way out.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+            diag::log("window hidden to tray (engine keeps updating)");
+        }
+        if ctx.input(|i| i.focused) { self.hidden = false; }
+        // Ctrl+K search, like the reference layout.
+        if ctx.input(|i| i.modifiers.command
+            && i.key_pressed(egui::Key::K)) {
+            self.search_focus = true;
+            self.tab = Tab::Apps;
+        }
+
+        // Screenshot flow: main, then settings cropped + stitched.
+        while let Ok(image) = self.shot_rx.try_recv() {
+            match self.screenshot_pending {
+                Some("main") => {
+                    self.screenshot_main = Some(image);
+                    self.screenshot_pending = Some("settings");
+                    self.show_settings = true;
+                    self.screenshot_wait = 45;
+                    diag::log("screenshot: main captured, opening settings");
+                }
+                Some("settings") => {
+                    self.screenshot_pending = None;
+                    if let Some(main) = self.screenshot_main.take() {
+                        let panel = self.settings_rect
+                            .and_then(|r| crop_image(&image, r,
+                                self.screenshot_ppp));
+                        let tall = match panel {
+                            Some(p) => concat_images(&main, &p),
+                            None => (*image).clone(),
+                        };
+                        let path = diag::downloads_dir()
+                            .join("launching-reality-screenshots.png");
+                        match save_png(&tall, &path) {
+                            Ok(p) => {
+                                self.status_note = format!(
+                                    "Screenshots saved to {}", p.display());
+                                diag::log(&self.status_note);
+                            }
+                            Err(e) => self.status_note =
+                                format!("Screenshot failed: {e}"),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.screenshot_pending == Some("settings")
+            && self.screenshot_wait > 0 {
+            self.screenshot_wait -= 1;
+            ctx.request_repaint();
+            if self.screenshot_wait == 0 {
+                let tx = self.shot_tx.clone();
+                ctx.request_screenshot(move |image| {
+                    let _ = tx.send(image);
+                });
+            }
+        }
+        if self.screenshot_arm {
+            self.screenshot_arm = false;
+            self.screenshot_pending = Some("main");
+            let tx = self.shot_tx.clone();
+            ctx.request_screenshot(move |image| { let _ = tx.send(image); });
+        }
+
+        let (apps, status, last_check, checking, history, prefs) =
+            self.snapshot();
+        // Gentle refresh while visible so busy/status land;
+        // nothing while hidden (near-zero idle, no GPU work).
+        if !self.hidden {
+            ctx.request_repaint_after(
+                std::time::Duration::from_millis(750));
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG)
+                .inner_margin(egui::Margin::same(0)))
+            .show(ui, |ui| {
+            // ---- top bar ----
+            egui::Frame::new().fill(BG)
+                .inner_margin(egui::Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("LAUNCHING REALITY")
+                        .font(title_font_id(&ctx))
+                        .color(egui::Color32::WHITE));
+                    ui.add_space(18.0);
+                    for (tab, label) in [(Tab::Apps, "Apps"),
+                                         (Tab::History, "History")] {
+                        let selected = self.tab == tab;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label).size(13.0)
+                                .color(if selected {
+                                    egui::Color32::WHITE } else { MUTED }))
+                            .fill(if selected {
+                                egui::Color32::from_rgb(0x14, 0x1c, 0x2c)
+                            } else { BG })
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .min_size(egui::vec2(92.0, 30.0));
+                        if ui.add(btn).clicked() { self.tab = tab; }
+                    }
+                    ui.add_space(24.0);
+                    let search = egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("Search apps        Ctrl+K")
+                        .desired_width(360.0);
+                    let resp = ui.add(search);
+                    if self.search_focus {
+                        resp.request_focus();
+                        self.search_focus = false;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(
+                        egui::Align::Center), |ui| {
+                        if ui.button("Settings").clicked() {
+                            self.show_settings = !self.show_settings;
+                        }
+                        if checking { ui.spinner(); }
+                        ui.label(egui::RichText::new(format!(
+                            "v{}", catalog::VERSION)).color(MUTED));
+                    });
+                });
+            });
+            ui.separator();
+            // ---- filter row ----
+            egui::Frame::new().fill(BG)
+                .inner_margin(egui::Margin::symmetric(16, 8))
+                .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (f, label) in [(Filter::All, "All apps"),
+                                       (Filter::Installed, "Installed"),
+                                       (Filter::Updates, "Updates"),
+                                       (Filter::PhoneWeb, "Phone & web")] {
+                        let selected = self.filter == f;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label).size(12.5)
+                                .color(if selected {
+                                    egui::Color32::WHITE } else { MUTED }))
+                            .fill(if selected {
+                                egui::Color32::from_rgb(0x14, 0x1c, 0x2c)
+                            } else { BG })
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .min_size(egui::vec2(96.0, 28.0));
+                        if ui.add(btn).clicked() { self.filter = f; }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(
+                        egui::Align::Center), |ui| {
+                        if ui.button("⟳ Check now").clicked() {
+                            let _ = self.cmd.send(Cmd::CheckNow);
+                        }
+                    });
+                });
+            });
+
+            // ---- body ----
+            let body_h = (ui.available_height() - 34.0).max(80.0);
+            ui.allocate_ui(egui::vec2(ui.available_width(), body_h),
+                |ui| {
+                match self.tab {
+                    Tab::History => {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.add_space(6.0);
+                            if history.is_empty() {
+                                ui.label(egui::RichText::new(
+                                    "No updates yet.").color(MUTED));
+                            }
+                            for line in &history {
+                                ui.label(egui::RichText::new(line)
+                                    .size(12.5));
+                            }
+                        });
+                    }
+                    Tab::Apps => self.apps_grid(ui, &ctx, &apps, &prefs),
+                }
+            });
+
+            // ---- footer ----
+            ui.separator();
+            egui::Frame::new().fill(BG)
+                .inner_margin(egui::Margin::symmetric(16, 6))
+                .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let text = if !self.status_note.is_empty() {
+                        self.status_note.clone()
+                    } else if status.is_empty() {
+                        "Ready".to_string()
+                    } else { status.clone() };
+                    ui.label(egui::RichText::new(text.to_uppercase())
+                        .size(10.5).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(
+                        egui::Align::Center), |ui| {
+                        if !last_check.is_empty() {
+                            ui.label(egui::RichText::new(format!(
+                                "Last check {last_check}"))
+                                .size(10.5).color(MUTED));
+                        }
+                    });
+                });
+            });
+        });
+
+        if let Some(repo) = self.detail.clone() {
+            if let Some(app) = apps.iter().find(|a| a.repo == repo) {
+                self.detail_window(&ctx, app, &prefs);
+            } else {
+                self.detail = None;
+            }
+        }
+        if self.show_settings {
+            self.settings_window(&ctx, &status);
+        }
+    }
+}
+
+impl App {
+    fn apps_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
+                 apps: &[AppInfo], prefs: &engine::Prefs) {
+        let query = self.search.to_lowercase();
+        let visible: Vec<&AppInfo> = apps.iter().filter(|a| {
+            let f = match self.filter {
+                Filter::All => true,
+                Filter::Installed => a.installed,
+                Filter::Updates => a.update_needed,
+                Filter::PhoneWeb => a.platform_asset().is_none(),
+            };
+            f && (query.is_empty()
+                || a.name.to_lowercase().contains(&query)
+                || a.description.to_lowercase().contains(&query))
+        }).collect();
+        if visible.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(if apps.is_empty() {
+                    "Loading your apps from GitHub…"
+                } else { "No apps match." }).color(MUTED).size(14.0));
+            });
+            return;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(4.0);
+            let card_w = 338.0;
+            let cols = ((ui.available_width() - 32.0) / (card_w + 12.0))
+                .floor().max(1.0) as usize;
+            for row in visible.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    for app in row {
+                        self.card(ui, ctx, app, prefs, card_w);
+                        ui.add_space(12.0);
+                    }
+                });
+                ui.add_space(12.0);
+            }
+        });
+    }
+
+    fn card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
+            app: &AppInfo, prefs: &engine::Prefs, width: f32) {
+        let tex = self.icon_texture(ctx, &app.repo);
+        egui::Frame::new().fill(CARD)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+            ui.set_width(width - 28.0);
+            ui.set_height(118.0);
+            ui.horizontal(|ui| {
+                if let Some(tex) = &tex {
+                    ui.add(egui::Image::new(tex)
+                        .fit_to_exact_size(egui::vec2(56.0, 56.0))
+                        .corner_radius(10.0));
+                } else {
+                    ui.allocate_space(egui::vec2(56.0, 56.0));
+                }
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&app.name)
+                            .size(15.0).strong()
+                            .color(egui::Color32::WHITE));
+                        ui.with_layout(egui::Layout::right_to_left(
+                            egui::Align::Center), |ui| {
+                            let menu = ui.menu_button("···", |ui| {
+                                if ui.button("Details & release notes")
+                                    .clicked() {
+                                    self.detail = Some(app.repo.clone());
+                                    ui.close();
+                                }
+                                let mut auto = prefs.auto_for(&app.repo);
+                                if ui.checkbox(&mut auto,
+                                    "Automatic updates").changed() {
+                                    if let Ok(mut s) = self.shared.lock() {
+                                        s.prefs.auto_update.insert(
+                                            app.repo.clone(), auto);
+                                        engine::save_prefs(&s.prefs);
+                                    }
+                                    diag::log(format!(
+                                        "auto-update {} -> {auto}", app.name));
+                                }
+                                if app.installed && !app.is_self()
+                                    && ui.button("Uninstall").clicked() {
+                                    let _ = self.cmd.send(
+                                        Cmd::Uninstall(app.repo.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("View on GitHub").clicked() {
+                                    engine::open_url(&app.html_url);
+                                    ui.close();
+                                }
+                            });
+                            let _ = menu;
+                        });
+                    });
+                    ui.label(egui::RichText::new(
+                        truncate(&app.description, 92))
+                        .size(11.5).color(MUTED));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("By Shawn Rodis")
+                            .size(11.0).color(MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(
+                            egui::Align::Center), |ui| {
+                            let (label, color) = if app.update_needed {
+                                (format!("Update · {} → {}",
+                                    if app.installed_version.is_empty() {
+                                        "?".into()
+                                    } else { app.installed_version.clone() },
+                                    app.version),
+                                 egui::Color32::from_rgb(0xf0, 0xb4, 0x29))
+                            } else if app.installed {
+                                (format!("Current Version · {}",
+                                    if app.installed_version.is_empty() {
+                                        app.version.clone()
+                                    } else { app.installed_version.clone() }),
+                                 CYAN)
+                            } else if !app.version.is_empty() {
+                                (format!("Available Version · {}",
+                                    app.version), MUTED)
+                            } else { ("No release yet".into(), MUTED) };
+                            ui.label(egui::RichText::new(label)
+                                .size(11.0).color(color));
+                        });
+                    });
+                });
+            });
+            ui.add_space(10.0);
+            // Bottom action, full width like the reference.
+            if !app.busy.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new(&app.busy)
+                        .size(12.0).color(CYAN));
+                });
+            } else if app.platform_asset().is_some() {
+                ui.horizontal(|ui| {
+                    if !app.installed {
+                        ui.label(egui::RichText::new(format!(
+                            "↓ {}", app.size_label()))
+                            .size(11.0).color(MUTED));
+                    }
+                    let (label, fill) = if app.update_needed {
+                        ("Update", egui::Color32::from_rgb(0x1d, 0x4e, 0x89))
+                    } else if app.installed {
+                        ("Open", egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                    } else {
+                        ("Install", egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label).size(13.0))
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .min_size(egui::vec2(
+                            if app.installed { width - 28.0 }
+                            else { width - 96.0 }, 34.0));
+                    if ui.add(btn).clicked() {
+                        if app.installed && !app.update_needed {
+                            if app.is_self() {
+                                self.detail = Some(app.repo.clone());
+                            } else {
+                                engine::open_app(app);
+                            }
+                        } else {
+                            let _ = self.cmd.send(
+                                Cmd::Install(app.repo.clone()));
+                        }
+                    }
+                });
+            } else {
+                // Phone / web only: QR + link in details.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!(
+                        "↓ {}", app.size_label()))
+                        .size(11.0).color(MUTED));
+                    let label = if app.android.is_some() && !app.web_url.is_empty() {
+                        "Get it on your phone / web"
+                    } else if app.android.is_some() {
+                        "Get it on your phone"
+                    } else { "Open web version" };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label).size(13.0))
+                        .fill(egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .min_size(egui::vec2(width - 96.0, 34.0));
+                    if ui.add(btn).clicked() {
+                        self.detail = Some(app.repo.clone());
+                    }
+                });
+            }
+        });
+    }
+
+    fn detail_window(&mut self, ctx: &egui::Context, app: &AppInfo,
+                     prefs: &engine::Prefs) {
+        let tex = self.icon_texture(ctx, &app.repo);
+        let mut open = true;
+        egui::Window::new(&app.name)
+            .open(&mut open)
+            .default_width(520.0)
+            .frame(egui::Frame::new()
+                .fill(egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(16)))
+            .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(tex) = &tex {
+                    ui.add(egui::Image::new(tex)
+                        .fit_to_exact_size(egui::vec2(72.0, 72.0))
+                        .corner_radius(12.0));
+                }
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(&app.name)
+                        .size(18.0).strong());
+                    ui.label(egui::RichText::new(&app.description)
+                        .size(12.0).color(MUTED));
+                    ui.label(egui::RichText::new(format!(
+                        "Latest v{} · {}{}", app.version,
+                        app.size_label(),
+                        if app.installed {
+                            format!(" · Installed {}",
+                                if app.installed_version.is_empty() {
+                                    "(version unknown)".into()
+                                } else {
+                                    format!("v{}", app.installed_version)
+                                })
+                        } else { String::new() }))
+                        .size(12.0).color(CYAN));
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if app.platform_asset().is_some() {
+                    if app.installed && !app.update_needed && !app.is_self()
+                        && ui.button("Open").clicked() {
+                        engine::open_app(app);
+                    }
+                    let label = if app.update_needed { "Update now" }
+                        else if app.installed { "Reinstall / patch" }
+                        else { "Install" };
+                    if ui.button(label).clicked() {
+                        let _ = self.cmd.send(Cmd::Install(app.repo.clone()));
+                    }
+                    if app.installed && !app.is_self()
+                        && ui.button("Uninstall").clicked() {
+                        let _ = self.cmd.send(
+                            Cmd::Uninstall(app.repo.clone()));
+                    }
+                }
+                if !app.web_url.is_empty()
+                    && ui.button("Open web version").clicked() {
+                    engine::open_url(&app.web_url);
+                }
+                if ui.button("View on GitHub").clicked() {
+                    engine::open_url(&app.html_url);
+                }
+                let mut auto = prefs.auto_for(&app.repo);
+                if ui.checkbox(&mut auto, "Automatic updates").changed() {
+                    if let Ok(mut s) = self.shared.lock() {
+                        s.prefs.auto_update.insert(app.repo.clone(), auto);
+                        engine::save_prefs(&s.prefs);
+                    }
+                }
+            });
+            if app.android.is_some() || app.platform_asset().is_none() {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    draw_qr(ui, &app.qr_url(), 150.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(
+                            if app.android.is_some() {
+                                "Scan with your phone to download"
+                            } else { "Scan to open on your phone" })
+                            .size(12.5).strong());
+                        ui.label(egui::RichText::new(
+                            truncate(&app.qr_url(), 64))
+                            .size(11.0).color(MUTED));
+                        if ui.button("Copy link").clicked() {
+                            ctx.copy_text(app.qr_url());
+                        }
+                    });
+                });
+            }
+            if !app.notes.trim().is_empty() {
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Release notes")
+                    .size(13.0).strong());
+                egui::ScrollArea::vertical().max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(
+                            app.notes.trim()).size(12.0));
+                    });
+            }
+        });
+        if !open { self.detail = None; }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context, status: &str) {
+        let mut open = true;
+        let prefs = self.shared.lock().map(|s| s.prefs.clone())
+            .unwrap_or_default();
+        let mut new_prefs = prefs.clone();
+        let resp = egui::Window::new("Settings")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(460.0)
+            .frame(egui::Frame::new()
+                .fill(egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(14)))
+            .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Check for updates").clicked() {
+                    let _ = self.cmd.send(Cmd::CheckNow);
+                }
+                if ui.button("Reinstall / patch").clicked() {
+                    let _ = self.cmd.send(Cmd::ReinstallSelf);
+                }
+                ui.label(egui::RichText::new(status)
+                    .size(11.5).color(MUTED));
+            });
+            ui.add_space(8.0);
+            ui.checkbox(&mut new_prefs.start_with_windows,
+                "Start with Windows");
+            ui.checkbox(&mut new_prefs.boot_minimized,
+                "Boot minimized to the tray");
+            ui.checkbox(&mut new_prefs.server_mode,
+                "Server mode (quiet: checks every 30 minutes)");
+            ui.label(egui::RichText::new(
+                "Closing the window hides to the tray. Updates keep \
+                 installing in the background, this launcher included. \
+                 Quit lives on the tray icon's right-click menu.")
+                .size(11.0).color(MUTED));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Capture screenshots").clicked() {
+                    self.show_settings = false;
+                    self.screenshot_arm = true;
+                    ctx.request_repaint();
+                }
+                ui.label(egui::RichText::new(
+                    "Saves main + settings as one tall PNG in Downloads.")
+                    .color(MUTED).size(11.0));
+            });
+            ui.add_space(6.0);
+            let mut diag_on = diag::enabled();
+            if ui.checkbox(&mut diag_on, "Diagnostics logging").changed() {
+                diag::set_enabled(diag_on);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Copy log").clicked() {
+                    ctx.copy_text(diag::read_log());
+                    self.status_note = "Log copied.".into();
+                }
+                ui.label(egui::RichText::new(
+                    diag::log_path().display().to_string())
+                    .color(MUTED).size(11.0));
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!(
+                "Launching Reality v{} — keeps Shawn's apps installed \
+                 and up to date.", catalog::VERSION))
+                .color(MUTED).size(11.0));
+        });
+        if new_prefs.start_with_windows != prefs.start_with_windows
+            || new_prefs.boot_minimized != prefs.boot_minimized
+            || new_prefs.server_mode != prefs.server_mode {
+            diag::log(format!(
+                "settings: start_with_windows={} boot_minimized={} server_mode={}",
+                new_prefs.start_with_windows, new_prefs.boot_minimized,
+                new_prefs.server_mode));
+            if let Ok(mut s) = self.shared.lock() {
+                s.prefs.start_with_windows = new_prefs.start_with_windows;
+                s.prefs.boot_minimized = new_prefs.boot_minimized;
+                s.prefs.server_mode = new_prefs.server_mode;
+                engine::save_prefs(&s.prefs);
+            }
+            engine::reconcile_autostart(&new_prefs);
+        }
+        if let Some(resp) = resp {
+            self.settings_rect = Some(resp.response.rect);
+            self.screenshot_ppp = ctx.pixels_per_point();
+        }
+        if !open { self.show_settings = false; }
+    }
+}
+
+fn draw_qr(ui: &mut egui::Ui, url: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else {
+        ui.label("QR unavailable");
+        return;
+    };
+    let modules = code.width();
+    let colors = code.to_colors();
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, egui::Color32::WHITE);
+    let quiet = 4.0;
+    let cell = size / (modules as f32 + quiet * 2.0);
+    for y in 0..modules {
+        for x in 0..modules {
+            if colors[y * modules + x] == qrcode::Color::Dark {
+                let min = rect.min + egui::vec2(
+                    (x as f32 + quiet) * cell,
+                    (y as f32 + quiet) * cell);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(cell, cell)),
+                    0.0, egui::Color32::BLACK);
+            }
+        }
+    }
+}
+
+fn crop_image(img: &egui::ColorImage, rect: egui::Rect,
+              ppp: f32) -> Option<egui::ColorImage> {
+    let x0 = (rect.min.x * ppp).floor().max(0.0) as usize;
+    let y0 = (rect.min.y * ppp).floor().max(0.0) as usize;
+    let x1 = ((rect.max.x * ppp).ceil() as usize).min(img.size[0]);
+    let y1 = ((rect.max.y * ppp).ceil() as usize).min(img.size[1]);
+    if x1 <= x0 || y1 <= y0 { return None; }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in y0..y1 {
+        pixels.extend_from_slice(
+            &img.pixels[y * img.size[0] + x0..y * img.size[0] + x1]);
+    }
+    Some(egui::ColorImage { size: [w, h],
+        source_size: egui::vec2(w as f32, h as f32), pixels })
+}
+fn concat_images(a: &egui::ColorImage, b: &egui::ColorImage)
+    -> egui::ColorImage {
+    let width = a.size[0].max(b.size[0]);
+    let sep = 8usize;
+    let height = a.size[1] + sep + b.size[1];
+    let mut pixels = vec![egui::Color32::from_rgb(0x11, 0x11, 0x18);
+        width * height];
+    for (img, y0) in [(a, 0usize), (b, a.size[1] + sep)] {
+        let x0 = (width - img.size[0]) / 2;
+        for y in 0..img.size[1] {
+            let src = &img.pixels[y * img.size[0]..(y + 1) * img.size[0]];
+            pixels[(y0 + y) * width + x0..(y0 + y) * width + x0 + img.size[0]]
+                .copy_from_slice(src);
+        }
+    }
+    egui::ColorImage { size: [width, height],
+        source_size: egui::vec2(width as f32, height as f32), pixels }
+}
+fn save_png(img: &egui::ColorImage, path: &PathBuf)
+    -> Result<PathBuf, String> {
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let w = std::io::BufWriter::new(file);
+    let mut enc = png::Encoder::new(w, img.size[0] as u32, img.size[1] as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    let bytes: Vec<u8> = img.pixels.iter()
+        .flat_map(|p| p.to_array()).collect();
+    writer.write_image_data(&bytes).map_err(|e| e.to_string())?;
+    Ok(path.clone())
+}
+
+/// Orbitron title font, same registration guard as Mastering /
+/// Leveling Reality (set_fonts binds next pass).
+fn register_title_font(ctx: &egui::Context) {
+    let id = egui::Id::unique("lr_orbitron_registered_pass");
+    if ctx.data(|d| d.get_temp::<u64>(id)).is_some() { return; }
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("orbitron".to_owned(),
+        egui::FontData::from_static(
+            include_bytes!("../assets/Orbitron.ttf")).into());
+    fonts.families.insert(egui::FontFamily::Name("orbitron".into()),
+        vec!["orbitron".to_owned()]);
+    ctx.set_fonts(fonts);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(id, pass));
+}
+fn title_font_id(ctx: &egui::Context) -> egui::FontId {
+    let registered = ctx.data(|d| d.get_temp::<u64>(
+        egui::Id::unique("lr_orbitron_registered_pass")));
+    if registered.map(|p| ctx.cumulative_pass_nr() > p).unwrap_or(false) {
+        egui::FontId::new(19.0, egui::FontFamily::Name("orbitron".into()))
+    } else {
+        egui::FontId::proportional(19.0)
+    }
+}
+
+// ---- single instance (Windows): a second launch shows the
+// running copy instead of starting another tray icon ----
+#[cfg(target_os = "windows")]
+fn single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent,
+        WaitForSingleObject, EVENT_MODIFY_STATE,
+    };
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    unsafe {
+        let mutex_name = wide("LaunchingReality.SingleInstance");
+        let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let event_name = wide("LaunchingReality.ShowWindow");
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
+            if !ev.is_null() {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
+            diag::init();
+            diag::log("second launch: signalled running copy, exiting");
+            return false;
+        }
+        // Leak the mutex handle on purpose: held for process life.
+        let _ = mutex;
+        let event_name = wide("LaunchingReality.ShowWindow");
+        let ev = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+        let ev_addr = ev as usize;
+        std::thread::spawn(move || {
+            let ev = ev_addr as *mut core::ffi::c_void;
+            loop {
+                if WaitForSingleObject(ev, u32::MAX) == WAIT_OBJECT_0 {
+                    dispatch_tray(TrayAction::Show);
+                } else { break; }
+            }
+        });
+        true
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn single_instance() -> bool { true }
+
+fn main() -> eframe::Result<()> {
+    if !single_instance() { return Ok(()); }
+    let start_hidden = std::env::args().any(|a| a == "--minimized");
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Launching Reality")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([900.0, 600.0])
+        .with_visible(!start_hidden);
+    #[cfg(target_os = "macos")]
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon-mac.png");
+    #[cfg(target_os = "windows")]
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon-windows.png");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let icon_bytes: &[u8] = include_bytes!("../assets/icon.png");
+    if let Some(icon) = eframe::icon_data::from_png_bytes(icon_bytes).ok() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        // Wgpu explicit, same as Homestead/Leveling Reality:
+        // Glow flashed/stuttered on Windows + NVIDIA.
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    eframe::run_native("Launching Reality", options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, start_hidden)))))
+}
