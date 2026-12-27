@@ -64,7 +64,7 @@ fn win32_show_main() {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab { Apps, History }
 #[derive(Clone, Copy, PartialEq)]
-enum Filter { All, Installed, Updates, PhoneWeb }
+enum Filter { All, Installed, Updates, PhoneWeb, Hidden }
 
 struct App {
     shared: SharedState,
@@ -74,6 +74,8 @@ struct App {
     search: String,
     search_focus: bool,
     detail: Option<String>, // repo
+    launch_opts: Option<(String, String)>, // repo, args being edited
+    confirm: Option<(String, String, String)>, // repo, action, version
     show_settings: bool,
     status_note: String,
     quitting: bool,
@@ -134,7 +136,7 @@ impl App {
         let tray = build_tray();
         Self {
             shared, cmd, tab: Tab::Apps, filter: Filter::All,
-            search: String::new(), search_focus: false, detail: None,
+            search: String::new(), search_focus: false, detail: None, launch_opts: None, confirm: None,
             show_settings: false, status_note: String::new(),
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), screenshot_arm: false,
@@ -450,7 +452,8 @@ impl eframe::App for App {
                     for (f, label) in [(Filter::All, "All apps"),
                                        (Filter::Installed, "Installed"),
                                        (Filter::Updates, "Updates"),
-                                       (Filter::PhoneWeb, "Phone & web")] {
+                                       (Filter::PhoneWeb, "Phone & web"),
+                                       (Filter::Hidden, "Hidden")] {
                         let selected = self.filter == f;
                         let btn = egui::Button::new(
                             egui::RichText::new(label).size(12.5)
@@ -468,6 +471,29 @@ impl eframe::App for App {
                         if ui.button("⟳ Check now").clicked() {
                             let _ = self.cmd.send(Cmd::CheckNow);
                         }
+                        let sorts = [
+                            ("installed", "Installed"),
+                            ("name-asc", "Name A–Z"),
+                            ("name-desc", "Name Z–A"),
+                            ("recent", "Recently updated"),
+                            ("frequent", "Frequently used"),
+                            ("not-installed", "Not installed"),
+                        ];
+                        let cur = sorts.iter()
+                            .find(|(k, _)| *k == prefs.sort)
+                            .map(|(_, l)| *l).unwrap_or("Installed");
+                        egui::ComboBox::from_id_salt("sort")
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                for (key, label) in sorts {
+                                    if ui.selectable_label(
+                                        prefs.sort == key, label).clicked() {
+                                        self.save_pref(|p|
+                                            p.sort = key.to_string());
+                                        diag::log(format!("sort -> {key}"));
+                                    }
+                                }
+                            });
                     });
                 });
             });
@@ -529,24 +555,134 @@ impl eframe::App for App {
         if self.show_settings {
             self.settings_window(&ctx, &status);
         }
+        self.dialogs(&ctx, &apps);
     }
 }
 
 impl App {
+    fn save_pref<F: FnOnce(&mut engine::Prefs)>(&self, f: F) {
+        if let Ok(mut s) = self.shared.lock() {
+            f(&mut s.prefs);
+            engine::save_prefs(&s.prefs);
+        }
+    }
+    fn open_counted(&self, app: &AppInfo, prefs: &engine::Prefs) {
+        let args = prefs.launch_args.get(&app.repo)
+            .cloned().unwrap_or_default();
+        engine::open_app_with_args(app, &args);
+        self.save_pref(|p| {
+            *p.launch_counts.entry(app.repo.clone()).or_insert(0) += 1;
+        });
+    }
+    fn dialogs(&mut self, ctx: &egui::Context, apps: &[AppInfo]) {
+        if let Some((repo, mut args)) = self.launch_opts.clone() {
+            let name = apps.iter().find(|a| a.repo == repo)
+                .map(|a| a.name.clone()).unwrap_or_default();
+            let mut open = true;
+            egui::Window::new(format!("Launch options — {name}"))
+                .open(&mut open).resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Arguments passed when opening:");
+                    ui.add(egui::TextEdit::singleline(&mut args)
+                        .desired_width(320.0)
+                        .hint_text("--flag value"));
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            let r = repo.clone();
+                            let a = args.clone();
+                            self.save_pref(|p| {
+                                if a.trim().is_empty() {
+                                    p.launch_args.remove(&r);
+                                } else {
+                                    p.launch_args.insert(r, a);
+                                }
+                            });
+                            diag::log(format!(
+                                "launch options {name}: {args:?}"));
+                            self.launch_opts = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.launch_opts = None;
+                        }
+                    });
+                });
+            if self.launch_opts.is_some() {
+                self.launch_opts = Some((repo, args));
+            }
+            if !open { self.launch_opts = None; }
+        }
+        if let Some((repo, action, version)) = self.confirm.clone() {
+            let app = apps.iter().find(|a| a.repo == repo);
+            let name = app.map(|a| a.name.clone()).unwrap_or_default();
+            let (title, body, go) = if action == "uninstall" {
+                (format!("Uninstall {name}?"),
+                 format!("{name} will be removed from this computer."),
+                 "Uninstall")
+            } else {
+                (format!("Install older {name}?"),
+                 format!("v{version} is older than the installed                           version. Downgrading can lose settings or                           data the newer version created."),
+                 "Install anyway")
+            };
+            let mut open = true;
+            egui::Window::new(title).open(&mut open).resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(body);
+                    ui.horizontal(|ui| {
+                        if ui.button(go).clicked() {
+                            if action == "uninstall" {
+                                let _ = self.cmd.send(
+                                    Cmd::Uninstall(repo.clone()));
+                            } else {
+                                let _ = self.cmd.send(
+                                    Cmd::InstallVersion(
+                                        repo.clone(), version.clone()));
+                            }
+                            self.confirm = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm = None;
+                        }
+                    });
+                });
+            if !open { self.confirm = None; }
+        }
+    }
     fn apps_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
                  apps: &[AppInfo], prefs: &engine::Prefs) {
         let query = self.search.to_lowercase();
-        let visible: Vec<&AppInfo> = apps.iter().filter(|a| {
+        let mut visible: Vec<&AppInfo> = apps.iter().filter(|a| {
+            let hidden = prefs.hidden.contains(&a.repo);
             let f = match self.filter {
-                Filter::All => true,
-                Filter::Installed => a.installed,
-                Filter::Updates => a.update_needed,
-                Filter::PhoneWeb => a.platform_asset().is_none(),
+                Filter::All => !hidden,
+                Filter::Installed => a.installed && !hidden,
+                Filter::Updates => a.update_needed && !hidden,
+                Filter::PhoneWeb => a.platform_asset().is_none() && !hidden,
+                Filter::Hidden => hidden,
             };
             f && (query.is_empty()
                 || a.name.to_lowercase().contains(&query)
                 || a.description.to_lowercase().contains(&query))
         }).collect();
+        // Pinned first, then the chosen sort.
+        let pin_rank = |a: &AppInfo| prefs.pinned.iter()
+            .position(|r| r == &a.repo).unwrap_or(usize::MAX);
+        visible.sort_by(|a, b| {
+            pin_rank(a).cmp(&pin_rank(b)).then(match prefs.sort.as_str() {
+                "name-desc" => b.name.to_lowercase()
+                    .cmp(&a.name.to_lowercase()),
+                "recent" => b.release_date.cmp(&a.release_date)
+                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                "frequent" => prefs.launch_counts.get(&b.repo)
+                    .unwrap_or(&0).cmp(prefs.launch_counts.get(&a.repo)
+                    .unwrap_or(&0))
+                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                "not-installed" => a.installed.cmp(&b.installed)
+                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                "installed" => b.installed.cmp(&a.installed)
+                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            })
+        });
         if visible.is_empty() {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -618,30 +754,144 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
                             let _ = ui.menu_button("···", |ui| {
-                                if ui.button("Details & release notes")
-                                    .clicked() {
+                                ui.set_min_width(220.0);
+                                let pinned = prefs.pinned.contains(&app.repo);
+                                let hidden = prefs.hidden.contains(&app.repo);
+                                if app.installed && ui.button("Open").clicked() {
+                                    if app.is_self() {
+                                        self.detail = Some(app.repo.clone());
+                                    } else {
+                                        self.open_counted(app, prefs);
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button("Release notes").clicked() {
                                     self.detail = Some(app.repo.clone());
                                     ui.close();
                                 }
+                                ui.menu_button("Choose version", |ui| {
+                                    if app.releases.is_empty() {
+                                        ui.label("No releases");
+                                    }
+                                    for rel in &app.releases {
+                                        let cur = rel.version == app.version;
+                                        let label = format!("v{}{}",
+                                            rel.version,
+                                            if cur { "  (latest)" } else { "" });
+                                        if ui.button(label).clicked() {
+                                            let down = !app.installed_version.is_empty()
+                                                && catalog::version_tuple(&rel.version)
+                                                    < catalog::version_tuple(
+                                                        &app.installed_version);
+                                            if down {
+                                                self.confirm = Some((
+                                                    app.repo.clone(),
+                                                    "downgrade".into(),
+                                                    rel.version.clone()));
+                                            } else {
+                                                let _ = self.cmd.send(
+                                                    Cmd::InstallVersion(
+                                                        app.repo.clone(),
+                                                        rel.version.clone()));
+                                            }
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                if ui.button(if pinned {
+                                    "Unpin from top" } else { "Pin to top" })
+                                    .clicked() {
+                                    let repo = app.repo.clone();
+                                    self.save_pref(|p| {
+                                        if pinned {
+                                            p.pinned.retain(|r| r != &repo);
+                                        } else {
+                                            p.pinned.insert(0, repo);
+                                        }
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("Launch options…").clicked() {
+                                    self.launch_opts = Some((
+                                        app.repo.clone(),
+                                        prefs.launch_args.get(&app.repo)
+                                            .cloned().unwrap_or_default()));
+                                    ui.close();
+                                }
+                                #[cfg(target_os = "macos")]
+                                let show_label = "Show in Finder";
+                                #[cfg(not(target_os = "macos"))]
+                                let show_label = "Show in Explorer";
+                                if app.installed
+                                    && ui.button(show_label).clicked() {
+                                    engine::show_in_file_manager(app);
+                                    ui.close();
+                                }
+                                if app.installed && ui.button(
+                                    "Add desktop shortcut").clicked() {
+                                    match engine::add_desktop_shortcut(app) {
+                                        Ok(()) => self.status_note = format!(
+                                            "Desktop shortcut added for {}",
+                                            app.name),
+                                        Err(e) => self.status_note = format!(
+                                            "Shortcut failed: {e}"),
+                                    }
+                                    ui.close();
+                                }
+                                ui.separator();
                                 let mut auto = prefs.auto_for(&app.repo);
                                 if ui.checkbox(&mut auto,
                                     "Automatic updates").changed() {
-                                    if let Ok(mut s) = self.shared.lock() {
-                                        s.prefs.auto_update.insert(
-                                            app.repo.clone(), auto);
-                                        engine::save_prefs(&s.prefs);
-                                    }
-                                    diag::log(format!(
-                                        "auto-update {} -> {auto}", app.name));
+                                    let repo = app.repo.clone();
+                                    self.save_pref(|p| {
+                                        p.auto_update.insert(repo, auto);
+                                    });
                                 }
-                                if app.installed && !app.is_self()
-                                    && ui.button("Uninstall").clicked() {
+                                if app.platform_asset().is_some()
+                                    && ui.button("Reinstall").clicked() {
                                     let _ = self.cmd.send(
-                                        Cmd::Uninstall(app.repo.clone()));
+                                        Cmd::Install(app.repo.clone()));
                                     ui.close();
                                 }
-                                if ui.button("View on GitHub").clicked() {
+                                if app.installed && !app.is_self() {
+                                    let red = egui::RichText::new("Uninstall…")
+                                        .color(egui::Color32::from_rgb(
+                                            0xe5, 0x4d, 0x4d));
+                                    if ui.button(red).clicked() {
+                                        self.confirm = Some((
+                                            app.repo.clone(),
+                                            "uninstall".into(),
+                                            String::new()));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if !app.homepage.is_empty()
+                                    && ui.button("Website").clicked() {
+                                    engine::open_url(&app.homepage);
+                                    ui.close();
+                                }
+                                if ui.button("GitHub repository").clicked() {
                                     engine::open_url(&app.html_url);
+                                    ui.close();
+                                }
+                                if ui.button("All releases").clicked() {
+                                    engine::open_url(&format!(
+                                        "{}/releases", app.html_url));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(if hidden {
+                                    "Unhide App" } else { "Hide App" })
+                                    .clicked() {
+                                    let repo = app.repo.clone();
+                                    self.save_pref(|p| {
+                                        if hidden {
+                                            p.hidden.retain(|r| r != &repo);
+                                        } else {
+                                            p.hidden.push(repo);
+                                        }
+                                    });
                                     ui.close();
                                 }
                             });
@@ -734,7 +984,7 @@ impl App {
                                 if app.is_self() {
                                     self.detail = Some(app.repo.clone());
                                 } else {
-                                    engine::open_app(app);
+                                    self.open_counted(app, prefs);
                                 }
                             } else {
                                 let _ = self.cmd.send(
@@ -793,7 +1043,7 @@ impl App {
                 if app.platform_asset().is_some() {
                     if app.installed && !app.update_needed && !app.is_self()
                         && ui.button("Open").clicked() {
-                        engine::open_app(app);
+                        self.open_counted(app, prefs);
                     }
                     let label = if app.update_needed { "Update now" }
                         else if app.installed { "Reinstall / patch" }

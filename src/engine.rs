@@ -18,11 +18,24 @@ pub struct Prefs {
     pub boot_minimized: bool,
     pub server_mode: bool,
     pub auto_update: HashMap<String, bool>, // per repo, default true
+    #[serde(default)]
+    pub pinned: Vec<String>,               // repos, shown first
+    #[serde(default)]
+    pub hidden: Vec<String>,               // repos, hidden from grid
+    #[serde(default)]
+    pub launch_args: HashMap<String, String>, // per repo
+    #[serde(default)]
+    pub sort: String,                      // grid sort choice
+    #[serde(default)]
+    pub launch_counts: HashMap<String, u64>, // for Frequently used
 }
 impl Default for Prefs {
     fn default() -> Self {
         Self { start_with_windows: true, boot_minimized: true,
-               server_mode: false, auto_update: HashMap::new() }
+               server_mode: false, auto_update: HashMap::new(),
+               pinned: Vec::new(), hidden: Vec::new(),
+               launch_args: HashMap::new(), sort: String::new(),
+               launch_counts: HashMap::new() }
     }
 }
 impl Prefs {
@@ -47,6 +60,7 @@ pub struct Shared {
 pub enum Cmd {
     CheckNow,
     Install(String),       // repo; manual, ignores auto toggle
+    InstallVersion(String, String), // repo, version (Choose version)
     Uninstall(String),
     ReinstallSelf,
     Quit,
@@ -574,12 +588,21 @@ fn verify_file(path: &PathBuf, asset: &Asset) -> Result<(), String> {
 /// Install one app. Returns Ok(true) when this process must exit
 /// (self-update: silent install + relaunch script is running).
 fn install_app(app: &AppInfo, shared: &SharedState) -> Result<bool, String> {
-    let asset = app.platform_asset().cloned()
-        .ok_or("no installer for this platform")?;
+    install_app_version(app, shared, None)
+}
+fn install_app_version(app: &AppInfo, shared: &SharedState,
+                       version: Option<&str>) -> Result<bool, String> {
+    let asset = match version {
+        Some(v) => app.releases.iter().find(|r| r.version == v)
+            .and_then(|r| r.platform_asset().cloned())
+            .ok_or("that version has no installer for this platform")?,
+        None => app.platform_asset().cloned()
+            .ok_or("no installer for this platform")?,
+    };
     set_busy(shared, &app.repo, "Downloading…");
     let file = download_verified(&asset)?;
     diag::log(format!("install {} v{} from {} ({} bytes, verified)",
-        app.name, app.version, asset.name, asset.size));
+        app.name, version.unwrap_or(&app.version), asset.name, asset.size));
     set_busy(shared, &app.repo, "Installing…");
     #[cfg(target_os = "windows")]
     {
@@ -826,6 +849,87 @@ pub fn open_url(url: &str) {
     { let _ = url; }
 }
 
+
+pub fn open_app_with_args(app: &AppInfo, args: &str) {
+    diag::log(format!("open {} args={args:?}", app.name));
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    #[cfg(target_os = "windows")]
+    {
+        if !app.exe_path.is_empty() {
+            let _ = std::process::Command::new(&app.exe_path)
+                .args(&parts).spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !app.exe_path.is_empty() {
+            let mut cmd = std::process::Command::new("open");
+            cmd.arg(&app.exe_path);
+            if !parts.is_empty() {
+                cmd.arg("--args").args(&parts);
+            }
+            let _ = cmd.spawn();
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { let _ = parts; }
+}
+
+pub fn show_in_file_manager(app: &AppInfo) {
+    diag::log(format!("show in file manager {}", app.name));
+    if app.exe_path.is_empty() { return; }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", app.exe_path)).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-R", &app.exe_path]).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {}
+}
+
+pub fn add_desktop_shortcut(app: &AppInfo) -> Result<(), String> {
+    diag::log(format!("desktop shortcut {}", app.name));
+    if app.exe_path.is_empty() { return Err("not installed".into()); }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let desktop = dirs::desktop_dir()
+            .ok_or("no Desktop folder")?;
+        let link = desktop.join(format!("{}.lnk", app.name));
+        let esc = |s: &str| s.replace('\'', "''");
+        let script = format!(
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');\
+             $s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
+            esc(&link.to_string_lossy()), esc(&app.exe_path),
+            esc(&PathBuf::from(&app.exe_path).parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()));
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW).output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() && link.exists() { Ok(()) }
+        else { Err("shortcut creation failed".into()) }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dest = PathBuf::from(home).join("Desktop")
+            .join(format!("{}.app", app.name));
+        let _ = std::fs::remove_file(&dest);
+        std::os::unix::fs::symlink(&app.exe_path, &dest)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { Err("not supported on this OS".into()) }
+}
+
 // ---- autostart (default on, boot minimized) ----
 
 pub fn reconcile_autostart(prefs: &Prefs) {
@@ -937,7 +1041,10 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                     last_pass = Some(std::time::Instant::now());
                 }
             }
-            Ok(Cmd::Install(repo)) => { manual_install(&shared, &repo); }
+            Ok(Cmd::Install(repo)) => { manual_install(&shared, &repo, None); }
+            Ok(Cmd::InstallVersion(repo, v)) => {
+                manual_install(&shared, &repo, Some(&v));
+            }
             Ok(Cmd::Uninstall(repo)) => { manual_uninstall(&shared, &repo); }
             Ok(Cmd::ReinstallSelf) => {
                 let app = shared.lock().ok()
@@ -1114,7 +1221,7 @@ fn check_and_update(shared: &SharedState, force: bool) {
     });
 }
 
-fn manual_install(shared: &SharedState, repo: &str) {
+fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
     let app = shared.lock().ok()
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
     let Some(app) = app else { return };
@@ -1123,22 +1230,28 @@ fn manual_install(shared: &SharedState, repo: &str) {
             "{} is running — close it to install the update", app.name));
         return;
     }
-    match install_app(&app, shared) {
+    let chosen = version.unwrap_or(&app.version).to_string();
+    match install_app_version(&app, shared, version) {
         Ok(true) => {
             record_history(shared, format!(
-                "{} installed v{} (self)", app.name, app.version));
+                "{} installed v{chosen} (self)", app.name));
             std::process::exit(0);
         }
         Ok(false) => {
             let mut tracked = load_tracked();
-            if let Some(asset) = app.platform_asset() {
+            let asset = match version {
+                Some(v) => app.releases.iter().find(|r| r.version == v)
+                    .and_then(|r| r.platform_asset().cloned()),
+                None => app.platform_asset().cloned(),
+            };
+            if let Some(asset) = asset {
                 tracked.insert(app.repo.clone(), Tracked {
-                    version: app.version.clone(),
+                    version: chosen.clone(),
                     fingerprint: asset.fingerprint() });
                 save_tracked(&tracked);
             }
             record_history(shared, format!(
-                "{} installed v{}", app.name, app.version));
+                "{} installed v{chosen}", app.name));
             set_busy(shared, repo, "");
             redetect_local(shared);
             set_status(shared, format!("{} installed", app.name));

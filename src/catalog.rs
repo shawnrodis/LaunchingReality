@@ -26,6 +26,24 @@ impl Asset {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReleaseOption {
+    pub version: String,
+    pub windows: Option<Asset>,
+    pub macos: Option<Asset>,
+    pub android: Option<Asset>,
+}
+impl ReleaseOption {
+    pub fn platform_asset(&self) -> Option<&Asset> {
+        #[cfg(target_os = "windows")]
+        { self.windows.as_ref() }
+        #[cfg(target_os = "macos")]
+        { self.macos.as_ref() }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        { self.windows.as_ref().or(self.macos.as_ref()) }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppInfo {
     pub repo: String,          // e.g. "LevelingReality"
     pub name: String,          // display name
@@ -34,10 +52,14 @@ pub struct AppInfo {
     pub html_url: String,
     pub version: String,       // latest release version, "" if none
     pub notes: String,         // release notes (markdown, shown plain)
+    #[serde(default)]
+    pub release_date: String,  // published_at, for Recently updated sort
     pub windows: Option<Asset>,
     pub macos: Option<Asset>,
     pub android: Option<Asset>, // APK for QR
     pub web_url: String,        // web version, "" if none
+    #[serde(default)]
+    pub releases: Vec<ReleaseOption>, // for Choose version
     // Filled by installed detection (engine), not persisted in cache.
     #[serde(skip)]
     pub installed: bool,
@@ -170,6 +192,8 @@ fn app_from(repo: &serde_json::Value, releases: &[serde_json::Value],
         app.version = tag.trim_start_matches("companion-")
             .trim_start_matches('v').to_string();
         app.notes = rel["body"].as_str().unwrap_or("").to_string();
+        app.release_date = rel["published_at"].as_str()
+            .unwrap_or("").to_string();
         let assets: Vec<Asset> = rel["assets"].as_array().cloned()
             .unwrap_or_default().iter().map(|a| Asset {
                 name: a["name"].as_str().unwrap_or("").into(),
@@ -179,6 +203,33 @@ fn app_from(repo: &serde_json::Value, releases: &[serde_json::Value],
                 digest: a["digest"].as_str().unwrap_or("").into(),
             }).collect();
         classify(&mut app, &assets);
+    }
+    // Every release on this track, newest first (Choose version).
+    for rel in releases.iter().filter(|r| {
+        if r["draft"].as_bool().unwrap_or(false) { return false; }
+        let tag = r["tag_name"].as_str().unwrap_or("");
+        if companion { tag.starts_with("companion-v") }
+        else { tag.starts_with('v')
+            && tag[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) }
+    }) {
+        let tag = rel["tag_name"].as_str().unwrap_or("");
+        let assets: Vec<Asset> = rel["assets"].as_array().cloned()
+            .unwrap_or_default().iter().map(|a| Asset {
+                name: a["name"].as_str().unwrap_or("").into(),
+                url: a["browser_download_url"].as_str().unwrap_or("").into(),
+                size: a["size"].as_u64().unwrap_or(0),
+                updated_at: a["updated_at"].as_str().unwrap_or("").into(),
+                digest: a["digest"].as_str().unwrap_or("").into(),
+            }).collect();
+        let mut holder = AppInfo::default();
+        classify(&mut holder, &assets);
+        app.releases.push(ReleaseOption {
+            version: tag.trim_start_matches("companion-")
+                .trim_start_matches('v').to_string(),
+            windows: holder.windows,
+            macos: holder.macos,
+            android: holder.android,
+        });
     }
     app
 }
