@@ -785,9 +785,15 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
             return Ok(false);
         }
         match std::process::Command::new(&file)
-            .arg("/S").creation_flags(CREATE_NO_WINDOW).status() {
-            Ok(status) => {
-                diag::log(format!("installer {} exit: {status} code={:?}", app.name, status.code()));
+            .arg("/S").creation_flags(CREATE_NO_WINDOW).output() {
+            Ok(out) => {
+                let status = out.status;
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                diag::log(format!("installer {} exit: {status} code={:?} stdout={:?} stderr={:?}",
+                    app.name, status.code(),
+                    stdout.trim().chars().take(500).collect::<String>(),
+                    stderr.trim().chars().take(500).collect::<String>()));
                 if !status.success() {
                     return Err(format!("installer exited with {status}"));
                 }
@@ -1296,6 +1302,26 @@ fn refresh_apps(shared: &SharedState, force: bool)
     }
     save_tracked(&tracked);
     if let Ok(mut s) = shared.lock() {
+        // Catalog diff vs previous pass.
+        for a in &apps {
+            match s.apps.iter().find(|o| o.repo == a.repo) {
+                None => diag::log(format!(
+                    "catalog diff: added {} v{}", a.repo, a.version)),
+                Some(o) if o.version != a.version => diag::log(format!(
+                    "catalog diff: {} {} -> {}", a.repo,
+                    o.version, a.version)),
+                Some(o) if o.update_needed != a.update_needed =>
+                    diag::log(format!(
+                        "catalog diff: {} update_needed {} -> {}",
+                        a.repo, o.update_needed, a.update_needed)),
+                _ => {}
+            }
+        }
+        for o in &s.apps {
+            if !apps.iter().any(|a| a.repo == o.repo) {
+                diag::log(format!("catalog diff: removed {}", o.repo));
+            }
+        }
         s.apps = apps.clone();
         // Only a real network pass moves "Last check"; a cached
         // or backoff pass must not dress stale data as fresh.
@@ -1499,6 +1525,61 @@ fn matching_pids(exe_path: &str) -> Vec<u32> {
 }
 
 
+
+/// Elevation + integrity level of a pid, for kill diagnostics
+/// (an elevated copy is the usual reason a kill is denied).
+#[cfg(target_os = "windows")]
+fn process_elevation(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, TokenElevation, TokenIntegrityLevel,
+        TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return format!("elevation=unknown(OpenProcess {})",
+                           GetLastError());
+        }
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(h, TOKEN_QUERY, &mut token) == 0 {
+            let e = GetLastError(); CloseHandle(h);
+            return format!("elevation=unknown(token {e})");
+        }
+        let mut elev: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenElevation,
+            &mut elev as *mut _ as *mut _, 
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        let elevated = ok != 0 && elev.TokenIsElevated != 0;
+        let mut buf = [0u8; 256];
+        let mut il = String::from("unknown");
+        if GetTokenInformation(token, TokenIntegrityLevel,
+            buf.as_mut_ptr() as *mut _, buf.len() as u32,
+            &mut len) != 0 {
+            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            let sid = label.Label.Sid;
+            let count = *GetSidSubAuthorityCount(sid) as u32;
+            if count > 0 {
+                let rid = *GetSidSubAuthority(sid, count - 1);
+                il = match rid {
+                    0..=0x0FFF => "low".into(),
+                    0x1000..=0x1FFF => "medium".into(),
+                    0x2000..=0x2FFF => "high".into(),
+                    _ => "system".into(),
+                };
+                il = format!("{il}(0x{rid:x})");
+            }
+        }
+        CloseHandle(token); CloseHandle(h);
+        format!("elevated={elevated} integrity={il}")
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn process_elevation(_pid: u32) -> String { "elevated=n/a".into() }
+
 /// Kill one pid, returning the OS error on failure (sysinfo's
 /// kill() is a bare bool — a resistant pid gave no reason).
 /// Windows: OpenProcess+TerminateProcess so GetLastError says
@@ -1636,7 +1717,8 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
                 Err(e) => {
                     diag::log(format!(
                         "force update {app_name}: kill pid={pid} \
-                         name={pname} ok=false error={e}"));
+                         name={pname} ok=false error={e} {}",
+                        process_elevation(*pid)));
                     taskkill_fallback(*pid, app_name,
                                       &mut elevated_tried);
                 }

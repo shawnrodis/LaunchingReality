@@ -94,6 +94,7 @@ struct App {
     // focus/visibility/maximize/wake transitions log once.
     last_viewport: Option<(bool, bool, bool, bool)>,
     last_frame_at: Option<std::time::Instant>,
+    frame_hist: [u32; 6], frame_hist_n: u32,
     last_search_len: usize,
     // Geometry audit: search text rects/baselines, magnifier
     // bounds, menu row heights, deferred-row rects.
@@ -389,7 +390,7 @@ impl App {
             textures: HashMap::new(), icon_stat_at: None,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
             last_window: None, last_refresh_click: None, resize_drag: None,
-            last_viewport: None, last_frame_at: None, last_search_len: 0,
+            last_viewport: None, last_frame_at: None, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
             geo_search: None, geo_menu_rows: Vec::new(),
             geo_deferred: None, geo_settings_was_open: false,
             screenshot_arm: false,
@@ -616,6 +617,23 @@ impl eframe::App for App {
                 if gap > 10.0 {
                     diag::log(format!(
                         "frame gap {gap:.0}s (wake from sleep/hibernate or long hidden)"));
+                } else if gap > 0.0 && gap < 1.0 && !self.hidden {
+                    // Frame-time histogram, logged every 600 frames.
+                    let ms = gap * 1000.0;
+                    let b = if ms < 8.0 { 0 } else if ms < 16.7 { 1 }
+                        else if ms < 33.0 { 2 } else if ms < 50.0 { 3 }
+                        else if ms < 100.0 { 4 } else { 5 };
+                    self.frame_hist[b] += 1;
+                    self.frame_hist_n += 1;
+                    if self.frame_hist_n >= 600 {
+                        diag::log(format!(
+                            "frame histogram (600 frames, ms): <8={} 8-16={} 16-33={} 33-50={} 50-100={} >100={}",
+                            self.frame_hist[0], self.frame_hist[1],
+                            self.frame_hist[2], self.frame_hist[3],
+                            self.frame_hist[4], self.frame_hist[5]));
+                        self.frame_hist = [0; 6];
+                        self.frame_hist_n = 0;
+                    }
                 }
             }
             self.last_frame_at = Some(now);
