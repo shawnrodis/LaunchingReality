@@ -996,17 +996,46 @@ impl eframe::App for App {
                     let cur = sorts.iter()
                         .find(|(k, _)| *k == prefs.sort)
                         .map(|(_, l)| *l).unwrap_or("Installed");
+                    ui.spacing_mut().button_padding =
+                        egui::vec2(10.0, 7.0);
                     let combo = egui::ComboBox::from_id_salt("sort")
                         .selected_text(
                             egui::RichText::new(cur).size(13.0))
                         .width(sort_w)
                         .show_ui(ui, |ui| {
+                            // Spaced rows like the reference:
+                            // 38px tall, padded, hover fill.
+                            ui.set_min_width(190.0);
+                            ui.spacing_mut().item_spacing =
+                                egui::vec2(0.0, 2.0);
                             for (key, label) in sorts {
-                                if ui.selectable_label(
-                                    prefs.sort == key, label).clicked() {
+                                let selected = prefs.sort == key;
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(
+                                        egui::vec2(190.0, 38.0),
+                                        egui::Sense::click());
+                                if resp.hovered() || selected {
+                                    ui.painter().rect_filled(rect,
+                                        2.0, egui::Color32::from_rgb(
+                                            0x1a, 0x26, 0x3d));
+                                }
+                                ui.painter().text(
+                                    egui::pos2(rect.min.x + 14.0,
+                                        rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::proportional(13.5),
+                                    if selected {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        egui::Color32::from_rgb(
+                                            0xc4, 0xcf, 0xdd)
+                                    });
+                                if resp.clicked() {
                                     self.save_pref(|p|
                                         p.sort = key.to_string());
                                     diag::log(format!("sort -> {key}"));
+                                    ui.close();
                                 }
                             }
                         });
