@@ -1327,7 +1327,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                     .unwrap_or(false) {
                     diag::log("check: deduped (pass ran <60s ago)");
                 } else {
-                    check_and_update(&shared, true);
+                    check_and_update(&shared, true, "manual");
                     last_pass = Some(std::time::Instant::now());
                 }
             }
@@ -1355,7 +1355,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                check_and_update(&shared, false);
+                check_and_update(&shared, false, "periodic");
                 last_pass = Some(std::time::Instant::now());
             }
             Err(_) => return,
@@ -1452,8 +1452,16 @@ fn redetect_local(shared: &SharedState) {
     if let Ok(mut s) = shared.lock() { s.apps = apps; }
 }
 
-fn check_and_update(shared: &SharedState, force: bool) {
-    diag::log("check: batched catalog pass");
+fn check_and_update(shared: &SharedState, force: bool,
+                    trigger: &str) {
+    // Installs below run regardless of window visibility:
+    // tray-hidden periodic passes update apps (self first)
+    // exactly like foreground ones.
+    let (server_mode, window_hidden) = shared.lock()
+        .map(|s| (s.prefs.server_mode, s.window_hidden))
+        .unwrap_or((false, true));
+    diag::log(format!(
+        "check: trigger={trigger} window_hidden={window_hidden} server_mode={server_mode} batched catalog pass"));
     let (apps, stale, network, note) = match refresh_apps(shared, force) {
         Ok(a) => a,
         Err(e) => {
@@ -1474,7 +1482,7 @@ fn check_and_update(shared: &SharedState, force: bool) {
     for app in ordered {
         if !app.installed || !app.update_needed { continue; }
         diag::log(format!(
-            "update owed: {} installed={} latest={} fingerprint={}",
+            "update owed: {} installed={} latest={} window_hidden={window_hidden} fingerprint={}",
             app.name,
             if app.installed_version.is_empty() { "?" }
                 else { &app.installed_version },

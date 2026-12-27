@@ -16,7 +16,10 @@ at card size for your display scale instead of decoding the
 full-size source on every open, so the grid appears faster
 and still shows icons offline. A changed icon refreshes
 itself; the cache is size-bounded and repairs itself if an
-entry is damaged.
+entry is damaged. Tray-hidden checks and installs (itself
+included) now run at the same roughly five-minute cadence
+as when the window is open; only Server mode slows checks
+to 30 minutes, and rate-limit backoff still applies.
 
 **Patched 2026-12-27 (v0.1.0):** Send log (card menu and
 Settings) opens a prefilled GitHub issue draft in that app's own

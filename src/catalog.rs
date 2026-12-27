@@ -319,13 +319,20 @@ pub fn rate_remaining() -> Option<i64> {
 /// How long the engine should wait before the next pass, given
 /// the last seen quota. Low quota stretches the interval instead
 /// of spending the fleet's remaining calls on 304s.
-pub fn suggested_interval_secs(server_mode: bool, window_hidden: bool) -> u64 {
-    // Tray-hidden/server: nobody is looking, 30 min is plenty
-    // and keeps the unauthenticated quota for real changes.
-    if server_mode || window_hidden { return 30 * 60; }
-    let backoff = backoff_secs();
+///
+/// Window visibility is NOT an input: tray-hidden updates run
+/// at the same ~5-minute cadence as foreground ones, installs
+/// and self-update included. Only Server mode slows checks to
+/// 30 minutes. Rate-limit backoff still applies either way.
+pub fn suggested_interval_secs(server_mode: bool,
+                               _window_hidden: bool) -> u64 {
+    interval_secs(server_mode, backoff_secs(), rate_remaining())
+}
+fn interval_secs(server_mode: bool, backoff: i64,
+                 rate: Option<i64>) -> u64 {
+    if server_mode { return 30 * 60; }
     if backoff > 0 { return (backoff as u64 + 30).max(5 * 60); }
-    match rate_remaining() {
+    match rate {
         Some(r) if r <= 10 => 30 * 60,
         Some(r) if r <= 25 => 15 * 60,
         _ => 5 * 60,
@@ -991,8 +998,21 @@ mod tests {
     }
     #[test]
     fn server_mode_interval_is_long() {
-        assert_eq!(suggested_interval_secs(true, false), 30 * 60);
-        assert_eq!(suggested_interval_secs(false, true), 30 * 60);
+        assert_eq!(interval_secs(true, 0, None), 30 * 60);
+        assert_eq!(interval_secs(true, 0, Some(99)), 30 * 60);
+    }
+    #[test]
+    fn hidden_window_updates_at_foreground_cadence() {
+        // Tray-hidden must check (and install) as often as
+        // foreground; only Server mode and rate-limit
+        // backoff/low quota stretch the interval.
+        assert_eq!(interval_secs(false, 0, None), 5 * 60);
+        assert_eq!(interval_secs(false, 0, Some(99)), 5 * 60);
+        assert_eq!(suggested_interval_secs(false, true),
+                   suggested_interval_secs(false, false));
+        assert_eq!(interval_secs(false, 600, Some(99)), 630);
+        assert_eq!(interval_secs(false, 0, Some(20)), 15 * 60);
+        assert_eq!(interval_secs(false, 0, Some(5)), 30 * 60);
     }
     #[test]
     fn names_prettify() {
