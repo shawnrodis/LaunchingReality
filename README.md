@@ -11,6 +11,13 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-27 (v0.1.0):** app icons are cached on disk
+at card size for your display scale instead of decoding the
+full-size source on every open, so the grid appears faster
+and still shows icons offline. A changed icon refreshes
+itself; the cache is size-bounded and repairs itself if an
+entry is damaged.
+
 **Patched 2026-12-27 (v0.1.0):** Send log (card menu and
 Settings) opens a prefilled GitHub issue draft in that app's own
 repo with the newest sanitized log lines — nothing is uploaded

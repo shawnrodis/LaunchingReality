@@ -78,7 +78,13 @@ struct App {
     status_note: String,
     quitting: bool,
     hidden: bool,
-    textures: HashMap<String, (std::time::SystemTime, egui::TextureHandle)>,
+    // repo -> (raw icon mtime, thumbnail px, texture).
+    // None texture = known missing/corrupt at that mtime,
+    // so a bad icon isn't re-decoded every frame.
+    textures: HashMap<String, (Option<std::time::SystemTime>, u32,
+                               Option<egui::TextureHandle>)>,
+    icon_cache_hits: u32,
+    icon_cache_misses: u32,
     // Click instrumentation: hit rects registered each frame,
     // clicks logged against the previous frame's rects.
     hit_rects: Vec<(String, egui::Rect)>,
@@ -400,6 +406,7 @@ impl App {
             status_note: String::new(),
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), icon_stat_at: None,
+            icon_cache_hits: 0, icon_cache_misses: 0,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
             last_window: None, last_refresh_click: None, resize_drag: None,
             last_viewport: None, last_frame_at: None, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
@@ -431,19 +438,26 @@ impl App {
 
     fn icon_texture(&mut self, ctx: &egui::Context, repo: &str)
         -> Option<egui::TextureHandle> {
+        // Cards and the detail window show icons at 72pt;
+        // decode/cache at that size for this display scale
+        // (2x supersampled) instead of the full 1024px source.
+        let target = catalog::icon_target_px(ctx.pixels_per_point());
+        let cache_repo = if repo == "HomesteadCompanion" {
+            "Homestead"
+        } else { repo };
         let path = if repo == "LaunchingReality" {
-            None
+            None // embedded icon
         } else {
-            Some(catalog::icon_path(
-                if repo == "HomesteadCompanion" { "Homestead" } else { repo }))
+            Some(catalog::icon_path(cache_repo))
         };
-        // Throttle filesystem stats: icons change rarely.
+        // Throttle filesystem stats: icons change rarely. A
+        // scale change (different target) reloads at once.
         let fresh = self.icon_stat_at
             .map(|t| t.elapsed() < std::time::Duration::from_secs(30))
             .unwrap_or(false);
         if fresh {
-            if let Some((_, tex)) = self.textures.get(repo) {
-                return Some(tex.clone());
+            if let Some((_, t, tex)) = self.textures.get(repo) {
+                if *t == target { return tex.clone(); }
             }
         } else {
             self.icon_stat_at = Some(std::time::Instant::now());
@@ -451,24 +465,37 @@ impl App {
         let mtime = path.as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
-        if let Some((t, tex)) = self.textures.get(repo) {
-            if Some(*t) == mtime { return Some(tex.clone()); }
+        if let Some((t, px, tex)) = self.textures.get(repo) {
+            if *t == mtime && *px == target {
+                return tex.clone();
+            }
         }
-        let image = match &path {
-            None => image::load_from_memory(
-                include_bytes!("../assets/icon.png")).ok()?,
-            Some(p) => image::open(p).ok()?,
+        let raw: Vec<u8> = match &path {
+            None => include_bytes!("../assets/icon.png").to_vec(),
+            Some(p) => std::fs::read(p).unwrap_or_default(),
         };
-        let thumb = image.thumbnail(128, 128).to_rgba8();
-        let size = [thumb.width() as usize, thumb.height() as usize];
-        let color = egui::ColorImage::from_rgba_unmultiplied(
-            size, thumb.as_raw());
-        let tex = ctx.load_texture(format!("icon-{repo}"), color,
-            egui::TextureOptions::LINEAR);
-        self.textures.insert(repo.to_string(),
-            (mtime.unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-             tex.clone()));
-        Some(tex)
+        let thumb = if raw.is_empty() { None }
+            else { catalog::icon_thumb(cache_repo, &raw, target) };
+        let tex = thumb.map(|thumb| {
+            if thumb.cache_hit {
+                self.icon_cache_hits += 1;
+            } else {
+                self.icon_cache_misses += 1;
+            }
+            diag::log(format!(
+                "icons: {repo} {} target={target}px cache hits={} misses={}",
+                if thumb.cache_hit { "hit" } else { "miss" },
+                self.icon_cache_hits, self.icon_cache_misses));
+            let size = [thumb.image.width() as usize,
+                        thumb.image.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                size, thumb.image.as_raw());
+            ctx.load_texture(
+                format!("icon-{repo}-{target}-{}", thumb.hash),
+                color, egui::TextureOptions::LINEAR)
+        });
+        self.textures.insert(repo.to_string(), (mtime, target, tex.clone()));
+        tex
     }
 }
 
@@ -501,8 +528,11 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
     let px = 44;
     #[cfg(not(target_os = "macos"))]
     let px = 64;
-    let img = image::load_from_memory(icon_bytes).ok()?
-        .thumbnail(px, px).to_rgba8();
+    let img = catalog::icon_thumb("LaunchingReality-tray",
+            icon_bytes, px)
+        .map(|t| t.image)
+        .or_else(|| image::load_from_memory(icon_bytes).ok()
+            .map(|i| i.thumbnail(px, px).to_rgba8()))?;
     let (w, h) = (img.width(), img.height());
     let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()?;
     let mut builder = tray_icon::TrayIconBuilder::new()

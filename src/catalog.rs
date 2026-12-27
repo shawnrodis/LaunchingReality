@@ -679,70 +679,305 @@ pub fn cached_catalog() -> Vec<AppInfo> {
     build_catalog(&repos, &releases)
 }
 
-/// Icon cache: raw README icon per repo, ETag-conditional.
-/// Returns the local file path when present.
+/// Icon cache: raw README icon per repo, ETag-conditional,
+/// plus a decoded-thumbnail disk cache. Cards show icons at
+/// 72pt, but the source PNGs are typically 1024px: decoding a
+/// dozen of those on every cold open is the slow path. The
+/// thumbnail cache stores each icon once at display size
+/// (72pt x scale, 2x supersampled, bucketed) keyed by the
+/// raw bytes' content hash, so a cold open only decodes
+/// small PNGs, an upstream icon change produces a new key
+/// (old thumbnails are dropped), and the offline catalog
+/// still shows icons. Both cache dirs are size-bounded and
+/// a corrupt entry deletes itself and regenerates/refetches.
 pub fn icon_path(repo: &str) -> PathBuf {
     cache_dir().join("icons").join(format!("{repo}.png"))
 }
-pub fn refresh_icon(repo: &str, etags: &mut HashMap<String, String>) {
-    if repo == "HomesteadCompanion" { return; }
-    for file in ["assets/icon-readme.png", "assets/icon.png",
-                 "docs/icon-readme.png", "docs/icon.png"] {
-        let url = format!(
-            "https://raw.githubusercontent.com/{OWNER}/{repo}/HEAD/{file}");
-        let mut req = ureq::get(&url).set("User-Agent", "LaunchingReality");
-        if let Some(tag) = etags.get(&url) {
-            req = req.set("If-None-Match", tag);
-        }
-        match req.call() {
-            Ok(resp) => {
-                if let Some(tag) = resp.header("etag") {
-                    etags.insert(url.clone(), tag.to_string());
+fn icons_dir() -> PathBuf { cache_dir().join("icons") }
+
+/// Thumbnail edge for a display scale: 72pt card icon,
+/// 2x supersampled so it stays crisp and looks the same as
+/// the old fixed 128px decode at 1x, bucketed to 36px steps
+/// so small scale changes share a cache entry.
+pub fn icon_target_px(pixels_per_point: f32) -> u32 {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return 144;
+    }
+    let want = 144.0 * pixels_per_point;
+    ((want / 36.0).ceil() * 36.0).clamp(144.0, 432.0) as u32
+}
+
+fn icon_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+fn sanitize_repo(repo: &str) -> String {
+    repo.chars().map(|c|
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c }
+        else { '_' }).collect()
+}
+/// Hash embedded in a thumbnail filename for `repo`, if the
+/// name is one of ours: `{repo}-{target}-{hash}.png`.
+fn thumb_hash_of(name: &str, repo: &str) -> Option<String> {
+    let stem = name.strip_suffix(".png")?;
+    let rest = stem.strip_prefix(&format!("{}-", sanitize_repo(repo)))?;
+    let (target, hash) = rest.split_once('-')?;
+    if target.is_empty() || !target.chars().all(|c| c.is_ascii_digit())
+        || hash.len() != 16
+        || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hash.to_string())
+}
+
+fn write_atomic_bytes(path: &PathBuf, bytes: &[u8]) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).is_ok()
+        && std::fs::rename(&tmp, path).is_ok()
+}
+
+/// Bound a cache dir: oldest files go first until both the
+/// byte and file-count caps hold. `keep` is never removed.
+fn prune_dir(dir: &std::path::Path, max_bytes: u64,
+             max_files: usize, keep: Option<&PathBuf>) {
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    files.push((m.modified()
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                        m.len(), e.path()));
                 }
-                let mut bytes = Vec::new();
-                use std::io::Read;
-                if resp.into_reader().take(4_000_000)
-                    .read_to_end(&mut bytes).is_ok()
-                    && bytes.len() > 8 && &bytes[1..4] == b"PNG" {
-                    let path = icon_path(repo);
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&path, &bytes);
-                }
-                return;
             }
-            Err(ureq::Error::Status(304, _)) => return,
-            Err(_) => continue,
+        }
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    let mut total: u64 = files.iter().map(|(_, n, _)| n).sum();
+    let mut count = files.len();
+    for (_, len, path) in files {
+        if total <= max_bytes && count <= max_files { break; }
+        if keep.map(|k| k == &path).unwrap_or(false) { continue; }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            count -= 1;
         }
     }
 }
+
+pub struct IconThumb {
+    pub image: image::RgbaImage,
+    pub cache_hit: bool,
+    pub hash: String,
+}
+
+/// Decode `raw` at thumbnail size, serving/storing the
+/// disk cache under `dir` (the icons dir). A corrupt or
+/// wrong-size cached thumbnail is deleted and regenerated
+/// from the raw bytes; corrupt raw bytes return None.
+fn icon_thumb_in(dir: &std::path::Path, repo: &str,
+                 raw: &[u8], target: u32) -> Option<IconThumb> {
+    if raw.is_empty() || target == 0 { return None; }
+    let hash = icon_hash(raw);
+    let thumbs = dir.join("thumbs");
+    let path = thumbs.join(format!(
+        "{}-{target}-{hash}.png", sanitize_repo(repo)));
+    if path.exists() {
+        if let Ok(img) = image::open(&path) {
+            let rgba = img.to_rgba8();
+            if rgba.width() > 0 && rgba.height() > 0
+                && rgba.width() <= target && rgba.height() <= target {
+                return Some(IconThumb {
+                    image: rgba, cache_hit: true, hash });
+            }
+        }
+        // Corrupt or wrong-size entry: self-heal below.
+        let _ = std::fs::remove_file(&path);
+    }
+    let decoded = image::load_from_memory(raw).ok()?;
+    if decoded.width() > 8192 || decoded.height() > 8192 {
+        return None;
+    }
+    // thumbnail() upscales small sources; icons are shown
+    // at 72pt either way, so keep small ones as-is.
+    let thumb = if decoded.width() > target
+        || decoded.height() > target {
+        decoded.thumbnail(target, target).to_rgba8()
+    } else {
+        decoded.to_rgba8()
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    if thumb.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+        write_atomic_bytes(&path, png.get_ref());
+    }
+    // Drop this repo's thumbnails of any older icon version
+    // (different content hash, any size), then bound the dir.
+    if let Ok(entries) = std::fs::read_dir(&thumbs) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(h) = thumb_hash_of(&name, repo) {
+                if h != hash { let _ = std::fs::remove_file(e.path()); }
+            }
+        }
+    }
+    prune_dir(&thumbs, 8 * 1024 * 1024, 64, Some(&path));
+    Some(IconThumb { image: thumb, cache_hit: false, hash })
+}
+
+/// Thumbnail for a repo's raw icon bytes at `target` px.
+/// Corrupt raw bytes clear the cached raw file (only if it
+/// still holds those exact bytes) so the next refresh
+/// refetches unconditionally instead of trusting its ETag.
+pub fn icon_thumb(repo: &str, raw: &[u8], target: u32)
+    -> Option<IconThumb> {
+    let out = icon_thumb_in(&icons_dir(), repo, raw, target);
+    if out.is_none() && !raw.is_empty() {
+        let path = icon_path(repo);
+        if std::fs::read(&path).map(|b| b == raw).unwrap_or(false) {
+            let _ = std::fs::remove_file(&path);
+            crate::diag::log(format!(
+                "icons: {repo} cached icon corrupt, cleared for refetch"));
+        }
+    }
+    out
+}
+
+const ICON_FILES: [&str; 4] = ["assets/icon-readme.png",
+    "assets/icon.png", "docs/icon-readme.png", "docs/icon.png"];
+fn icon_url(repo: &str, file: &str) -> String {
+    format!("https://raw.githubusercontent.com/{OWNER}/{repo}/HEAD/{file}")
+}
+fn valid_icon(bytes: &[u8]) -> bool {
+    bytes.len() > 8 && &bytes[1..4] == b"PNG"
+        && image::load_from_memory(bytes)
+            .map(|i| i.width() <= 4096 && i.height() <= 4096)
+            .unwrap_or(false)
+}
+
+pub fn refresh_icon(repo: &str, etags: &mut HashMap<String, String>) {
+    if repo == "HomesteadCompanion" || repo == "LaunchingReality" {
+        return; // companion shares Homestead's; self is embedded
+    }
+    let path = icon_path(repo);
+    let existing = std::fs::read(&path).unwrap_or_default();
+    let existing_valid = existing.len() > 8
+        && &existing[1..4] == b"PNG";
+    for file in ICON_FILES {
+        let url = icon_url(repo, file);
+        // Only trust the ETag when the cached copy is usable;
+        // a missing/corrupt copy must refetch the full icon.
+        let mut conditional = existing_valid;
+        loop {
+            let mut req = ureq::get(&url)
+                .set("User-Agent", "LaunchingReality");
+            if conditional {
+                if let Some(tag) = etags.get(&url) {
+                    req = req.set("If-None-Match", tag);
+                }
+            }
+            match req.call() {
+                Ok(resp) if resp.status() == 304 => {
+                    if existing_valid { return; }
+                    if conditional {
+                        conditional = false;
+                        continue; // retry unconditional
+                    }
+                    break;
+                }
+                Ok(resp) if resp.status() == 200 => {
+                    let tag = resp.header("etag")
+                        .map(|t| t.to_string());
+                    let mut bytes = Vec::new();
+                    use std::io::Read;
+                    let read_ok = resp.into_reader().take(4_000_000)
+                        .read_to_end(&mut bytes).is_ok();
+                    if !read_ok || !valid_icon(&bytes) {
+                        break; // try the next candidate path
+                    }
+                    if bytes != existing {
+                        // Atomic replace; the content-hash key
+                        // invalidates old thumbnails on next
+                        // display, and unchanged icons keep
+                        // their mtime so nothing reloads.
+                        write_atomic_bytes(&path, &bytes);
+                    }
+                    if let Some(tag) = tag {
+                        etags.insert(url.clone(), tag);
+                    }
+                    return;
+                }
+                Ok(_) => break,
+                Err(ureq::Error::Status(304, _)) => {
+                    if existing_valid { return; }
+                    if conditional {
+                        conditional = false;
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Last icon-check time per repo, so the daily recheck gate
+/// doesn't need to touch the raw file (touching changed its
+/// mtime and forced a reload every day).
+fn icon_checks_path() -> PathBuf {
+    cache_dir().join("icon-checks.json")
+}
+fn load_icon_checks() -> HashMap<String, i64> {
+    std::fs::read_to_string(icon_checks_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 pub fn refresh_icons(repos: &[String]) {
     // Icons change rarely: only fetch missing ones, or recheck
     // at most daily — not 11 raw requests on every 5-min pass.
+    // A missing/corrupt copy of an icon we once had (ETag on
+    // file, or bad PNG signature) refetches immediately.
     let mut etags = load_etags();
+    let mut checks = load_icon_checks();
+    let now = now_secs();
     for r in repos {
-        let path = icon_path(r);
-        let age = std::fs::metadata(&path)
-            .and_then(|m| m.modified()).ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| d.as_secs());
-        if age.map(|a| a < 24 * 3600).unwrap_or(false) { continue; }
-        refresh_icon(r, &mut etags);
-        // Touch so a 304 (or a repo with no icon) isn't retried
-        // every pass; the daily recheck still applies.
-        if path.exists() {
-            if let Ok(bytes) = std::fs::read(&path) {
-                let _ = std::fs::write(&path, bytes);
-            }
-        } else {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&path, b"");
+        if r == "HomesteadCompanion" || r == "LaunchingReality" {
+            continue;
         }
+        let path = icon_path(r);
+        let raw = std::fs::read(&path).unwrap_or_default();
+        let had_icon = ICON_FILES.iter()
+            .any(|f| etags.contains_key(&icon_url(r, f)));
+        let broken = (!raw.is_empty()
+                && (raw.len() <= 8 || &raw[1..4] != b"PNG"))
+            || (raw.is_empty() && had_icon);
+        // Fall back to the raw file's mtime for caches from
+        // before the check-stamp file existed.
+        let last = checks.get(r).copied().unwrap_or_else(||
+            std::fs::metadata(&path)
+                .and_then(|m| m.modified()).ok()
+                .and_then(|t| t.duration_since(
+                    std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64).unwrap_or(0));
+        if !broken && last > 0 && now - last < 24 * 3600 { continue; }
+        refresh_icon(r, &mut etags);
+        checks.insert(r.clone(), now);
+    }
+    // Keep the stamp map to repos still in the catalog.
+    if !repos.is_empty() {
+        checks.retain(|r, _| repos.contains(r));
+    }
+    if let Ok(s) = serde_json::to_string(&checks) {
+        write_atomic(&icon_checks_path(), &s);
     }
     save_etags(&etags);
+    prune_dir(&icons_dir(), 32 * 1024 * 1024, 64, None);
+    prune_dir(&icons_dir().join("thumbs"), 8 * 1024 * 1024, 64, None);
 }
 
 #[cfg(test)]
@@ -826,6 +1061,112 @@ mod tests {
         let (v, fresh) = get_json_cached(&url, &mut etags).unwrap();
         assert!(!fresh);
         assert_eq!(v[0]["tag_name"], "v1.0.0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h,
+            image::Rgba(rgba));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+    fn thumb_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lr-icon-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn icon_target_scales_with_display() {
+        assert_eq!(icon_target_px(1.0), 144);  // 72pt, 2x supersample
+        assert_eq!(icon_target_px(1.25), 180);
+        assert_eq!(icon_target_px(1.5), 216);
+        assert_eq!(icon_target_px(2.0), 288);
+        assert_eq!(icon_target_px(4.0), 432);  // capped
+        assert_eq!(icon_target_px(0.0), 144);
+        assert_eq!(icon_target_px(f32::NAN), 144);
+    }
+    #[test]
+    fn icon_thumb_caches_at_display_size() {
+        let dir = thumb_test_dir("cache");
+        let raw = test_png(1024, 1024, [200, 30, 30, 255]);
+        let first = icon_thumb_in(&dir, "PaperTrail", &raw, 144)
+            .unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!((first.image.width(), first.image.height()),
+                   (144, 144));
+        let second = icon_thumb_in(&dir, "PaperTrail", &raw, 144)
+            .unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(second.image.as_raw(), first.image.as_raw());
+        // A different display size is its own cache entry.
+        let hidpi = icon_thumb_in(&dir, "PaperTrail", &raw, 288)
+            .unwrap();
+        assert!(!hidpi.cache_hit);
+        assert_eq!(hidpi.image.width(), 288);
+        // Changed icon upstream: new hash, miss, old thumbs gone.
+        let raw2 = test_png(1024, 1024, [30, 30, 200, 255]);
+        let changed = icon_thumb_in(&dir, "PaperTrail", &raw2, 144)
+            .unwrap();
+        assert!(!changed.cache_hit);
+        assert_ne!(changed.hash, first.hash);
+        let names: Vec<String> = std::fs::read_dir(dir.join("thumbs"))
+            .unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.iter().all(|n|
+            thumb_hash_of(n, "PaperTrail").as_deref()
+                == Some(changed.hash.as_str())), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn icon_thumb_self_heals_and_keeps_aspect() {
+        let dir = thumb_test_dir("heal");
+        // Non-square source keeps its aspect; small sources
+        // are never upscaled.
+        let raw = test_png(512, 256, [10, 200, 10, 255]);
+        let t = icon_thumb_in(&dir, "Picket", &raw, 144).unwrap();
+        assert_eq!((t.image.width(), t.image.height()), (144, 72));
+        let small = test_png(48, 48, [10, 10, 200, 255]);
+        let t = icon_thumb_in(&dir, "Toolbox", &small, 144).unwrap();
+        assert_eq!(t.image.width(), 48);
+        // Corrupt the cached thumbnail: next call regenerates.
+        let cached = dir.join("thumbs").join(format!(
+            "Picket-144-{}.png", icon_hash(&raw)));
+        std::fs::write(&cached, b"not a png").unwrap();
+        let healed = icon_thumb_in(&dir, "Picket", &raw, 144)
+            .unwrap();
+        assert!(!healed.cache_hit);
+        assert_eq!(healed.image.width(), 144);
+        assert!(icon_thumb_in(&dir, "Picket", &raw, 144)
+            .unwrap().cache_hit);
+        // Corrupt raw bytes yield no icon, not a panic.
+        assert!(icon_thumb_in(&dir, "Picket", b"garbage", 144)
+            .is_none());
+        assert!(icon_thumb_in(&dir, "Picket", b"", 144).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn icon_cache_prune_bounds_size() {
+        let dir = thumb_test_dir("prune");
+        let mut paths = Vec::new();
+        for i in 0..6 {
+            let path = dir.join(format!("f{i}.png"));
+            std::fs::write(&path, vec![0u8; 1000]).unwrap();
+            paths.push(path);
+            // Distinct mtimes, oldest first.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        prune_dir(&dir, 2500, 64, Some(&paths[5]));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap()
+            .flatten().collect();
+        assert!(left.len() <= 3, "{} files left", left.len());
+        assert!(paths[5].exists(), "kept file must survive");
+        assert!(!paths[0].exists(), "oldest goes first");
+        prune_dir(&dir, u64::MAX, 1, None);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
