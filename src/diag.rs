@@ -76,3 +76,35 @@ pub fn downloads_dir_with_source() -> (PathBuf, &'static str) {
     }
     (PathBuf::from("."), "cwd fallback")
 }
+
+/// Crash log in the real Downloads folder, so a crash is
+/// findable without digging through Documents. Appends panic
+/// message, location, and backtrace; also notes it in the
+/// diagnostics log. Installed first thing in main.
+pub fn install_crash_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else { "(non-string panic payload)".into() };
+        let loc = info.location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".into());
+        let bt = std::backtrace::Backtrace::force_capture();
+        let path = downloads_dir().join("launching-reality-crash.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true).append(true).open(&path) {
+            let _ = writeln!(f,
+                "[{secs}] CRASH Launching Reality pid={} thread={:?}\n  {payload}\n  at {loc}\n{bt}",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("unnamed"));
+        }
+        log(format!("CRASH: {payload} at {loc} (crash log in Downloads)"));
+        prev(info);
+    }));
+}

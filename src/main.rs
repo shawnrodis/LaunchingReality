@@ -89,6 +89,11 @@ struct App {
     // every click in the window (proven headless + on device).
     resize_drag: Option<(egui::ResizeDirection, egui::Pos2,
                          egui::Rect, egui::Vec2)>,
+    // Instrumentation: last viewport state + frame time, so
+    // focus/visibility/maximize/wake transitions log once.
+    last_viewport: Option<(bool, bool, bool, bool)>,
+    last_frame_at: Option<std::time::Instant>,
+    last_search_len: usize,
     icon_stat_at: Option<std::time::Instant>,
     screenshot_arm: bool,
     screenshot_pending: Option<&'static str>,
@@ -167,9 +172,11 @@ fn title_drag(ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
         egui::vec2(width, 32.0), egui::Sense::click_and_drag());
     let _ = rect;
     if resp.drag_started() {
+        diag::log("action: title-bar drag -> StartDrag");
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
     if resp.double_clicked() {
+        diag::log("action: title-bar double-click -> toggle maximize");
         let max = ctx.input(|i| i.viewport()
             .maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
@@ -345,6 +352,7 @@ impl App {
             textures: HashMap::new(), icon_stat_at: None,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
             last_window: None, last_refresh_click: None, resize_drag: None,
+            last_viewport: None, last_frame_at: None, last_search_len: 0,
             screenshot_arm: false,
             screenshot_pending: None, screenshot_main: None,
             screenshot_wait: 0, settings_rect: None, screenshot_ppp: 1.0,
@@ -561,6 +569,32 @@ impl eframe::App for App {
             }
             self.hit_rects.clear();
         }
+        // Viewport state transitions + wake/sleep gaps.
+        {
+            let now = std::time::Instant::now();
+            if let Some(prev) = self.last_frame_at {
+                let gap = now.duration_since(prev).as_secs_f32();
+                if gap > 10.0 {
+                    diag::log(format!(
+                        "frame gap {gap:.0}s (wake from sleep/hibernate or long hidden)"));
+                }
+            }
+            self.last_frame_at = Some(now);
+            let vp = ctx.input(|i| {
+                let v = i.viewport();
+                (i.focused, v.maximized.unwrap_or(false),
+                 v.minimized.unwrap_or(false),
+                 v.close_requested())
+            });
+            if self.last_viewport != Some(vp) {
+                if self.last_viewport.is_some() {
+                    diag::log(format!(
+                        "viewport: focused={} maximized={} minimized={} close_requested={} hidden={}",
+                        vp.0, vp.1, vp.2, vp.3, self.hidden));
+                }
+                self.last_viewport = Some(vp);
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -616,6 +650,7 @@ impl eframe::App for App {
         // Ctrl+K search, like the reference layout.
         if ctx.input(|i| i.modifiers.command
             && i.key_pressed(egui::Key::K)) {
+            diag::log("action: Ctrl+K -> focus search");
             self.search_focus = true;
             
         }
@@ -716,10 +751,12 @@ impl eframe::App for App {
                         .sense(egui::Sense::click_and_drag()));
                     self.reg_hit("logo", logo.rect);
                     if logo.drag_started() {
+                        diag::log("action: logo drag -> StartDrag");
                         ctx.send_viewport_cmd(
                             egui::ViewportCommand::StartDrag);
                     }
                     if logo.double_clicked() {
+                        diag::log("action: logo double-click -> toggle maximize");
                         let max = ctx.input(|i| i.viewport()
                             .maximized.unwrap_or(false));
                         ctx.send_viewport_cmd(
@@ -743,6 +780,20 @@ impl eframe::App for App {
                     let resp = ui.add_sized(
                         egui::vec2(search_w, 32.0), search);
                     self.reg_hit("search", resp.rect);
+                    if resp.gained_focus() {
+                        diag::log("search: focus gained");
+                    }
+                    if resp.lost_focus() {
+                        diag::log(format!(
+                            "search: focus lost ({} chars)",
+                            self.search.chars().count()));
+                    }
+                    if self.search.len() != self.last_search_len {
+                        self.last_search_len = self.search.len();
+                        diag::log(format!(
+                            "search: query {} chars",
+                            self.search.chars().count()));
+                    }
                     if self.search_focus {
                         resp.request_focus();
                         self.search_focus = false;
@@ -826,7 +877,10 @@ impl eframe::App for App {
                         let resp = ui.add_sized(
                             egui::vec2(btn_w, 28.0), btn);
                         self.reg_hit(&format!("filter-{label}"), resp.rect);
-                        if resp.clicked() { self.filter = *f; }
+                        if resp.clicked() {
+                            diag::log(format!("action: filter -> {label}"));
+                            self.filter = *f;
+                        }
                     }
                     let used = 5.0 * btn_w + 4.0 * 8.0;
                     ui.add_space((row_w - used - right_w).max(8.0));
@@ -873,6 +927,7 @@ impl eframe::App for App {
                         } else {
                             self.last_refresh_click =
                                 Some(std::time::Instant::now());
+                            diag::log("action: refresh -> CheckNow");
                             let _ = self.cmd.send(Cmd::CheckNow);
                         }
                     }
@@ -883,6 +938,9 @@ impl eframe::App for App {
                         else { "List view" });
                     self.reg_hit("view-toggle", toggle.rect);
                     if toggle.clicked() {
+                        diag::log(format!(
+                            "action: view toggle -> {}",
+                            if prefs.list_view { "grid" } else { "list" }));
                         self.save_pref(|p| p.list_view = !p.list_view);
                     }
                 });
@@ -1471,6 +1529,9 @@ impl App {
                     self.reg_hit(&format!("card:{}:{label}", app.repo),
                         resp.rect);
                     if resp.clicked() {
+                        diag::log(format!(
+                            "action: card {} button '{label}' installed={} update_needed={}",
+                            app.repo, app.installed, app.update_needed));
                         if app.platform_asset().is_some() {
                             if app.installed && !app.update_needed {
                                 if app.is_self() {
@@ -1616,9 +1677,11 @@ impl App {
             .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Check for updates").clicked() {
+                    diag::log("action: settings Check for updates -> CheckNow");
                     let _ = self.cmd.send(Cmd::CheckNow);
                 }
                 if ui.button("Reinstall / patch").clicked() {
+                    diag::log("action: settings Reinstall / patch -> ReinstallSelf");
                     let _ = self.cmd.send(Cmd::ReinstallSelf);
                 }
                 ui.label(egui::RichText::new(status)
@@ -1639,6 +1702,7 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Capture screenshots").clicked() {
+                    diag::log("action: capture screenshots");
                     self.show_settings = false;
                     self.screenshot_arm = true;
                     ctx.request_repaint();
@@ -1654,6 +1718,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if ui.button("Copy log").clicked() {
+                    diag::log("action: copy log");
                     ctx.copy_text(diag::read_log());
                     self.status_note = "Log copied.".into();
                 }
@@ -1863,6 +1928,7 @@ fn single_instance() -> bool {
 fn single_instance() -> bool { true }
 
 fn main() -> eframe::Result<()> {
+    diag::install_crash_hook();
     if !single_instance() { return Ok(()); }
     let start_hidden = std::env::args().any(|a| a == "--minimized");
     let mut viewport = egui::ViewportBuilder::default()
