@@ -442,6 +442,11 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
             if stale {
                 app.update_needed = true;
             } else {
+                // Exe is at least as new as the release asset and
+                // the app records no version anywhere (Leveling /
+                // Mastering Reality installers write none): the
+                // installed copy is this version.
+                app.installed_version = app.version.clone();
                 tracked.insert(app.repo.clone(), Tracked {
                     version: app.version.clone(), fingerprint: fp });
             }
@@ -897,6 +902,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
         }
     }
     let mut first = true;
+    let mut last_pass: Option<std::time::Instant> = None;
     loop {
         let (server_mode, _) = shared.lock()
             .map(|s| (s.prefs.server_mode, ())).unwrap_or((false, ()));
@@ -920,7 +926,17 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
         }
         match recv {
             Ok(Cmd::Quit) => return,
-            Ok(Cmd::CheckNow) => { check_and_update(&shared, None); }
+            Ok(Cmd::CheckNow) => {
+                // Dedupe: tray + window + Settings can all ask
+                // within seconds; one pass per minute is plenty.
+                if last_pass.map(|t| t.elapsed().as_secs() < 60)
+                    .unwrap_or(false) {
+                    diag::log("check: deduped (pass ran <60s ago)");
+                } else {
+                    check_and_update(&shared, true);
+                    last_pass = Some(std::time::Instant::now());
+                }
+            }
             Ok(Cmd::Install(repo)) => { manual_install(&shared, &repo); }
             Ok(Cmd::Uninstall(repo)) => { manual_uninstall(&shared, &repo); }
             Ok(Cmd::ReinstallSelf) => {
@@ -940,7 +956,8 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                check_and_update(&shared, None);
+                check_and_update(&shared, false);
+                last_pass = Some(std::time::Instant::now());
             }
             Err(_) => return,
         }
@@ -952,9 +969,9 @@ fn set_status(shared: &SharedState, status: String) {
     if let Ok(mut s) = shared.lock() { s.status = status; }
 }
 
-fn refresh_apps(shared: &SharedState) -> Result<Vec<AppInfo>, String> {
+fn refresh_apps(shared: &SharedState, force: bool) -> Result<Vec<AppInfo>, String> {
     if let Ok(mut s) = shared.lock() { s.checking = true; }
-    let result = catalog::fetch_catalog();
+    let result = catalog::fetch_catalog(force);
     if let Ok(mut s) = shared.lock() { s.checking = false; }
     let mut apps = result?;
     let server_mode = shared.lock().map(|s| s.prefs.server_mode)
@@ -981,9 +998,28 @@ fn refresh_apps(shared: &SharedState) -> Result<Vec<AppInfo>, String> {
     Ok(apps)
 }
 
-fn check_and_update(shared: &SharedState, _only: Option<&str>) {
+/// Re-run detection on the catalog already in hand — no network.
+/// (A second full catalog pass after installs doubled every
+/// check's GitHub calls and burned the rate limit.)
+fn redetect_local(shared: &SharedState) {
+    let mut apps = match shared.lock() {
+        Ok(s) => s.apps.clone(),
+        Err(_) => return,
+    };
+    let mut tracked = load_tracked();
+    for a in &mut apps {
+        let busy = a.busy.clone();
+        detect_installed(a);
+        assess(a, &mut tracked);
+        a.busy = busy;
+    }
+    save_tracked(&tracked);
+    if let Ok(mut s) = shared.lock() { s.apps = apps; }
+}
+
+fn check_and_update(shared: &SharedState, force: bool) {
     diag::log("check: batched catalog pass");
-    let apps = match refresh_apps(shared) {
+    let apps = match refresh_apps(shared, force) {
         Ok(a) => a,
         Err(e) => {
             set_status(shared, format!("Check failed: {e}"));
@@ -1058,7 +1094,7 @@ fn check_and_update(shared: &SharedState, _only: Option<&str>) {
         }
     }
     // Re-detect after installs so cards show fresh versions.
-    let _ = refresh_apps(shared);
+    redetect_local(shared);
     // Honest footer: never claim up to date after a failure,
     // a deferral, or with updates still pending.
     let pending = shared.lock().map(|s| s.apps.iter()
@@ -1104,7 +1140,7 @@ fn manual_install(shared: &SharedState, repo: &str) {
             record_history(shared, format!(
                 "{} installed v{}", app.name, app.version));
             set_busy(shared, repo, "");
-            let _ = refresh_apps(shared);
+            redetect_local(shared);
             set_status(shared, format!("{} installed", app.name));
         }
         Err(e) => {
@@ -1129,7 +1165,7 @@ fn manual_uninstall(shared: &SharedState, repo: &str) {
             tracked.remove(repo);
             save_tracked(&tracked);
             record_history(shared, format!("{} uninstalled", app.name));
-            let _ = refresh_apps(shared);
+            redetect_local(shared);
             set_status(shared, format!("{} uninstalled", app.name));
         }
         Err(e) => set_status(shared,
