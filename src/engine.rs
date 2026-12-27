@@ -787,7 +787,7 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
         match std::process::Command::new(&file)
             .arg("/S").creation_flags(CREATE_NO_WINDOW).status() {
             Ok(status) => {
-                diag::log(format!("installer {} exit: {status}", app.name));
+                diag::log(format!("installer {} exit: {status} code={:?}", app.name, status.code()));
                 if !status.success() {
                     return Err(format!("installer exited with {status}"));
                 }
@@ -915,6 +915,11 @@ fn needs_elevation(app: &AppInfo) -> bool {
 fn set_busy(shared: &SharedState, repo: &str, busy: &str) {
     if let Ok(mut s) = shared.lock() {
         if let Some(a) = s.apps.iter_mut().find(|a| a.repo == repo) {
+            if a.busy != busy {
+                diag::log(format!(
+                    "busy {}: {:?} -> {:?} (deferred reason \
+                     transition)", a.name, a.busy, busy));
+            }
             a.busy = busy.to_string();
         }
         if !busy.is_empty() {
@@ -978,14 +983,24 @@ pub fn open_app(app: &AppInfo) {
     #[cfg(target_os = "windows")]
     {
         if !app.exe_path.is_empty() {
-            let _ = std::process::Command::new(&app.exe_path).spawn();
+            match std::process::Command::new(&app.exe_path).spawn() {
+                Ok(child) => diag::log(format!(
+                    "open {} spawned pid={}", app.name, child.id())),
+                Err(e) => diag::log(format!(
+                    "open {} spawn failed: {e}", app.name)),
+            }
         }
     }
     #[cfg(target_os = "macos")]
     {
         if !app.exe_path.is_empty() {
-            let _ = std::process::Command::new("open")
-                .arg(&app.exe_path).spawn();
+            match std::process::Command::new("open")
+                .arg(&app.exe_path).spawn() {
+                Ok(child) => diag::log(format!(
+                    "open {} spawned pid={}", app.name, child.id())),
+                Err(e) => diag::log(format!(
+                    "open {} spawn failed: {e}", app.name)),
+            }
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -1471,6 +1486,18 @@ fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
     }
 }
 
+fn matching_pids(exe_path: &str) -> Vec<u32> {
+    let name = PathBuf::from(exe_path).file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.processes().values()
+        .filter(|p| p.pid().as_u32() != std::process::id()
+            && p.name().to_string_lossy().to_lowercase() == name)
+        .map(|p| p.pid().as_u32()).collect()
+}
+
 /// Kill the app's whole process tree: roots matching the exe
 /// (name or full path), plus every descendant (tray/watchdog
 /// children respawn the parent otherwise). Children first,
@@ -1568,7 +1595,13 @@ fn force_update(shared: &SharedState, repo: &str) {
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
     let Some(app) = app else { return };
     if app.is_self() { manual_install(shared, repo, None); return; }
+    let force_start = std::time::Instant::now();
     let was_running = process_running(&app.exe_path);
+    diag::log(format!(
+        "force update {}: lifecycle start repo={} \
+         installed_version={} target={} was_running={} pids={:?}",
+        app.name, repo, app.installed_version, app.version,
+        was_running, matching_pids(&app.exe_path)));
     if was_running {
         set_busy(shared, repo, "Closing…");
         if !kill_process_tree(&app.exe_path, &app.name) {
@@ -1602,6 +1635,27 @@ fn force_update(shared: &SharedState, repo: &str) {
                     "force update {}: reopening after install",
                     fresh.name));
                 open_app(&fresh);
+                // Verify the reopen actually took.
+                let mut verified = false;
+                for attempt in 0..30 {
+                    let pids = matching_pids(&fresh.exe_path);
+                    if !pids.is_empty() {
+                        diag::log(format!(
+                            "force update {}: reopen verified \
+                             attempt={attempt} pids={pids:?}",
+                            fresh.name));
+                        verified = true;
+                        break;
+                    }
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(200));
+                }
+                if !verified {
+                    diag::log(format!(
+                        "force update {}: reopen NOT verified \
+                         (no matching process after 6s)",
+                        fresh.name));
+                }
                 if !fresh.update_needed {
                     set_status(shared, format!(
                         "{} updated and reopened", fresh.name));
@@ -1609,6 +1663,9 @@ fn force_update(shared: &SharedState, repo: &str) {
             }
         }
     }
+    diag::log(format!(
+        "force update {}: lifecycle end {:.1}s",
+        app.name, force_start.elapsed().as_secs_f32()));
 }
 
 fn manual_uninstall(shared: &SharedState, repo: &str) {
