@@ -92,6 +92,24 @@ struct App {
 
 
 
+/// Empty title-bar area: drag to move, double-click toggles
+/// maximize/restore. Explicit areas only, so buttons/search
+/// in the bar are never covered.
+fn title_drag(ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+    if width <= 0.0 { return; }
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 32.0), egui::Sense::click_and_drag());
+    let _ = rect;
+    if resp.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        let max = ctx.input(|i| i.viewport()
+            .maximized.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+    }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
         diag::init();
@@ -422,26 +440,6 @@ impl eframe::App for App {
                 .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                // Background drag surface for the whole bar:
-                // widgets drawn after it take precedence, so any
-                // empty area drags and double-click toggles
-                // maximize/restore, both OS.
-                let bar_rect = egui::Rect::from_min_size(
-                    ui.cursor().min,
-                    egui::vec2(ui.available_width(), 32.0));
-                let bar = ui.interact(bar_rect,
-                    ui.id().with("titlebar"),
-                    egui::Sense::click_and_drag());
-                if bar.drag_started() {
-                    ctx.send_viewport_cmd(
-                        egui::ViewportCommand::StartDrag);
-                }
-                if bar.double_clicked() {
-                    let max = ctx.input(|i| i.viewport()
-                        .maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(
-                        egui::ViewportCommand::Maximized(!max));
-                }
                 ui.horizontal(|ui| {
                     #[cfg(target_os = "macos")]
                     ui.add_space(64.0); // traffic lights
@@ -462,8 +460,12 @@ impl eframe::App for App {
                     }
                     let total = ui.available_width();
                     let search_w = 340.0;
-                    let right_w = search_w + 40.0 + 24.0;
-                    ui.add_space((total - right_w).max(12.0));
+                    #[cfg(target_os = "windows")]
+                    let right_w = search_w + 44.0 + 3.0 * 52.0;
+                    #[cfg(not(target_os = "windows"))]
+                    let right_w = search_w + 44.0;
+                    title_drag(ui, &ctx,
+                        (total - right_w).max(12.0));
                     let search = egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Search apps        Ctrl+K")
                         .desired_width(search_w);
@@ -1233,6 +1235,8 @@ impl App {
         let mut new_prefs = prefs.clone();
         let resp = egui::Window::new("Settings")
             .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .collapsible(false)
             .resizable(false)
             .default_width(460.0)
             .frame(egui::Frame::new()
