@@ -110,7 +110,7 @@ impl App {
             egui::Color32::from_rgb(0x1a, 0x26, 0x3d);
         style.visuals.selection.bg_fill =
             egui::Color32::from_rgb(0x1d, 0x4e, 0x89);
-        register_title_font(&cc.egui_ctx);
+        register_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_global_style(style);
         if let Ok(mut slot) = WAKE_CTX.lock() {
             *slot = Some(cc.egui_ctx.clone());
@@ -255,6 +255,20 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
     Some(tray)
 }
 
+/// One-line card description: first clause, cut at a word
+/// boundary — never mid-word like the old 92-char slice.
+fn short_desc(s: &str) -> String {
+    let first = s.split(['.', ':']).next().unwrap_or(s).trim();
+    let base = if first.chars().count() >= 18 { first } else { s.trim() };
+    if base.chars().count() <= 52 { return base.to_string(); }
+    let mut out = String::new();
+    for word in base.split_whitespace() {
+        if out.chars().count() + word.chars().count() + 1 > 52 { break; }
+        if !out.is_empty() { out.push(' '); }
+        out.push_str(word);
+    }
+    format!("{out}…")
+}
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() }
     else { format!("{}…", s.chars().take(n).collect::<String>()) }
@@ -572,38 +586,38 @@ impl App {
     fn card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
             app: &AppInfo, prefs: &engine::Prefs, width: f32) {
         let tex = self.icon_texture(ctx, &app.repo);
-        // Exact card rect: without this the right-to-left inner
-        // layouts expand to the whole row width and clip.
-        ui.allocate_ui_with_layout(egui::vec2(width, 146.0),
+        let inner = width - 32.0;
+        ui.allocate_ui_with_layout(egui::vec2(width, 172.0),
             egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_max_width(width);
         egui::Frame::new().fill(CARD)
             .stroke(egui::Stroke::new(1.0, BORDER))
             .corner_radius(4.0)
-            .inner_margin(egui::Margin::same(14))
+            .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
-            ui.set_width(width - 28.0);
-            ui.set_height(118.0);
+            ui.set_width(inner);
+            ui.set_height(140.0);
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.horizontal(|ui| {
                 if let Some(tex) = &tex {
                     ui.add(egui::Image::new(tex)
-                        .fit_to_exact_size(egui::vec2(56.0, 56.0))
-                        .corner_radius(10.0));
+                        .fit_to_exact_size(egui::vec2(72.0, 72.0))
+                        .corner_radius(12.0));
                 } else {
-                    ui.allocate_space(egui::vec2(56.0, 56.0));
+                    ui.allocate_space(egui::vec2(72.0, 72.0));
                 }
-                ui.add_space(10.0);
+                ui.add_space(14.0);
                 ui.allocate_ui_with_layout(
-                    egui::vec2((width - 28.0 - 66.0).max(120.0), 72.0),
+                    egui::vec2((inner - 86.0).max(140.0), 72.0),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&app.name)
-                            .size(15.0).strong()
+                            .size(16.0).strong()
                             .color(egui::Color32::WHITE));
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
-                            let menu = ui.menu_button("···", |ui| {
+                            let _ = ui.menu_button("···", |ui| {
                                 if ui.button("Details & release notes")
                                     .clicked() {
                                     self.detail = Some(app.repo.clone());
@@ -631,15 +645,15 @@ impl App {
                                     ui.close();
                                 }
                             });
-                            let _ = menu;
                         });
                     });
-                    ui.label(egui::RichText::new(
-                        truncate(&app.description, 92))
-                        .size(11.5).color(MUTED));
+                    ui.add(egui::Label::new(egui::RichText::new(
+                        short_desc(&app.description))
+                        .size(13.0).color(MUTED)).truncate());
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("By Shawn Rodis")
-                            .size(11.0).color(MUTED));
+                            .size(12.0).color(MUTED));
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
                             let (label, color) = if app.update_needed {
@@ -660,72 +674,75 @@ impl App {
                                     app.version), MUTED)
                             } else { ("No release yet".into(), MUTED) };
                             ui.label(egui::RichText::new(label)
-                                .size(11.0).color(color));
+                                .size(12.0).color(color));
                         });
                     });
                 });
-                });
             });
-            ui.add_space(10.0);
-            // Bottom action, full width like the reference.
+            ui.add_space(16.0);
+            // Bottom action row: download size left of the button
+            // (installs only), button fills the rest of the card
+            // width exactly — no inset.
             if !app.busy.is_empty() {
                 ui.horizontal(|ui| {
                     ui.spinner();
+                    ui.add_space(8.0);
                     ui.label(egui::RichText::new(&app.busy)
-                        .size(12.0).color(CYAN));
-                });
-            } else if app.platform_asset().is_some() {
-                ui.horizontal(|ui| {
-                    if !app.installed {
-                        ui.label(egui::RichText::new(format!(
-                            "↓ {}", app.size_label()))
-                            .size(11.0).color(MUTED));
-                    }
-                    let (label, fill) = if app.update_needed {
-                        ("Update", egui::Color32::from_rgb(0x1d, 0x4e, 0x89))
-                    } else if app.installed {
-                        ("Open", egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
-                    } else {
-                        ("Install", egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
-                    };
-                    let btn = egui::Button::new(
-                        egui::RichText::new(label).size(13.0))
-                        .fill(fill)
-                        .stroke(egui::Stroke::new(1.0, BORDER))
-                        .min_size(egui::vec2(
-                            if app.installed { width - 28.0 }
-                            else { width - 96.0 }, 34.0));
-                    if ui.add(btn).clicked() {
-                        if app.installed && !app.update_needed {
-                            if app.is_self() {
-                                self.detail = Some(app.repo.clone());
-                            } else {
-                                engine::open_app(app);
-                            }
-                        } else {
-                            let _ = self.cmd.send(
-                                Cmd::Install(app.repo.clone()));
-                        }
-                    }
+                        .size(13.0).color(CYAN));
                 });
             } else {
-                // Phone / web only: QR + link in details.
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!(
-                        "↓ {}", app.size_label()))
-                        .size(11.0).color(MUTED));
-                    let label = if app.android.is_some() && !app.web_url.is_empty() {
-                        "Get it on your phone / web"
+                let (label, fill, show_size) =
+                    if app.platform_asset().is_some() {
+                        if app.update_needed {
+                            ("Update", egui::Color32::from_rgb(0x1d, 0x4e, 0x89), true)
+                        } else if app.installed {
+                            ("Open", egui::Color32::from_rgb(0x12, 0x1a, 0x2a), false)
+                        } else {
+                            ("Install", egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
+                        }
+                    } else if app.android.is_some() && !app.web_url.is_empty() {
+                        ("Get it on your phone / web",
+                         egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
                     } else if app.android.is_some() {
-                        "Get it on your phone"
-                    } else { "Open web version" };
+                        ("Get it on your phone",
+                         egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
+                    } else {
+                        ("Open web version",
+                         egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
+                    };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let size_w = if show_size && !app.size_label().is_empty() {
+                        ui.allocate_ui_with_layout(egui::vec2(68.0, 38.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new(format!(
+                                    "↓ {}", app.size_label()))
+                                    .size(12.0).color(MUTED));
+                            });
+                        68.0
+                    } else { 0.0 };
                     let btn = egui::Button::new(
-                        egui::RichText::new(label).size(13.0))
-                        .fill(egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                        egui::RichText::new(label).size(14.0))
+                        .fill(fill)
                         .stroke(egui::Stroke::new(1.0, BORDER))
-                        .min_size(egui::vec2(width - 96.0, 34.0));
+                        .corner_radius(2.0)
+                        .min_size(egui::vec2(inner - size_w, 38.0));
                     if ui.add(btn).clicked() {
-                        self.detail = Some(app.repo.clone());
+                        if app.platform_asset().is_some() {
+                            if app.installed && !app.update_needed {
+                                if app.is_self() {
+                                    self.detail = Some(app.repo.clone());
+                                } else {
+                                    engine::open_app(app);
+                                }
+                            } else {
+                                let _ = self.cmd.send(
+                                    Cmd::Install(app.repo.clone()));
+                            }
+                        } else {
+                            self.detail = Some(app.repo.clone());
+                        }
                     }
                 });
             }
@@ -1006,7 +1023,7 @@ fn save_png(img: &egui::ColorImage, path: &PathBuf)
 
 /// Orbitron title font, same registration guard as Mastering /
 /// Leveling Reality (set_fonts binds next pass).
-fn register_title_font(ctx: &egui::Context) {
+fn register_fonts(ctx: &egui::Context) {
     let id = egui::Id::unique("lr_orbitron_registered_pass");
     if ctx.data(|d| d.get_temp::<u64>(id)).is_some() { return; }
     let mut fonts = egui::FontDefinitions::default();
@@ -1015,7 +1032,32 @@ fn register_title_font(ctx: &egui::Context) {
             include_bytes!("../assets/Orbitron.ttf")).into());
     fonts.families.insert(egui::FontFamily::Name("orbitron".into()),
         vec!["orbitron".to_owned()]);
+    // egui's default proportional font is Ubuntu-Light: thin at
+    // small sizes, and egui rasterizes grayscale AA only (no
+    // ClearType/subpixel, no hinting in ab_glyph). The native
+    // UI font at regular weight reads far smoother; fall back
+    // to the default when it isn't present.
+    #[cfg(target_os = "windows")]
+    let ui_font = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok();
+    #[cfg(target_os = "macos")]
+    let ui_font = std::fs::read("/System/Library/Fonts/SFNS.ttf").ok();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let ui_font: Option<Vec<u8>> = None;
+    if let Some(bytes) = ui_font {
+        fonts.font_data.insert("ui".to_owned(),
+            egui::FontData::from_owned(bytes).into());
+        if let Some(family) = fonts.families
+            .get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "ui".to_owned());
+        }
+        diag::log("fonts: native UI font loaded");
+    }
     ctx.set_fonts(fonts);
+    // Feathered AA at full strength; native pixels-per-point.
+    ctx.options_mut(|o| {
+        o.tessellation_options.feathering = true;
+        o.tessellation_options.feathering_size_in_pixels = 1.0;
+    });
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(id, pass));
 }
