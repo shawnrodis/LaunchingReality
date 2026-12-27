@@ -1324,7 +1324,16 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
                             let _ = ui.menu_button("···", |ui| {
-                                ui.set_min_width(220.0);
+                                // Cleaner menu: taller rows,
+                                // real padding, grouped sections.
+                                ui.set_min_width(240.0);
+                                ui.spacing_mut().item_spacing =
+                                    egui::vec2(0.0, 2.0);
+                                ui.spacing_mut().button_padding =
+                                    egui::vec2(10.0, 7.0);
+                                ui.style_mut().visuals.widgets
+                                    .inactive.weak_bg_fill =
+                                    egui::Color32::TRANSPARENT;
                                 let pinned = prefs.pinned.contains(&app.repo);
                                 let hidden = prefs.hidden.contains(&app.repo);
                                 if app.installed && ui.button("Open").clicked() {
@@ -1340,6 +1349,10 @@ impl App {
                                     ui.close();
                                 }
                                 ui.menu_button("Choose version", |ui| {
+                                    ui.spacing_mut().item_spacing =
+                                        egui::vec2(0.0, 2.0);
+                                    ui.spacing_mut().button_padding =
+                                        egui::vec2(10.0, 7.0);
                                     if app.releases.is_empty() {
                                         ui.label("No releases");
                                     }
@@ -1408,7 +1421,9 @@ impl App {
                                     }
                                     ui.close();
                                 }
+                                ui.add_space(4.0);
                                 ui.separator();
+                                ui.add_space(4.0);
                                 let mut auto = prefs.auto_for(&app.repo);
                                 if ui.checkbox(&mut auto,
                                     "Automatic updates").changed() {
@@ -1435,7 +1450,9 @@ impl App {
                                         ui.close();
                                     }
                                 }
+                                ui.add_space(4.0);
                                 ui.separator();
+                                ui.add_space(4.0);
                                 if !app.homepage.is_empty()
                                     && ui.button("Website").clicked() {
                                     engine::open_url(&app.homepage);
