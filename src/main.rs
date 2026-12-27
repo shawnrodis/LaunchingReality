@@ -229,6 +229,25 @@ fn caption_button(ui: &mut egui::Ui, kind: &str, hover: &str)
     resp.on_hover_text(hover)
 }
 
+/// Reference-style hover glow: brightened fill + cyan edge
+/// on hover, applied via scoped widget visuals.
+fn hover_glow(ui: &mut egui::Ui, base: egui::Color32) {
+    let lift = |c: egui::Color32, n: u8| egui::Color32::from_rgb(
+        c.r().saturating_add(n), c.g().saturating_add(n),
+        c.b().saturating_add(n));
+    let cyan = egui::Color32::from_rgb(0x3d, 0xc8, 0xe8);
+    let v = &mut ui.visuals_mut().widgets;
+    v.inactive.bg_fill = base;
+    v.inactive.weak_bg_fill = base;
+    v.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER);
+    v.hovered.bg_fill = lift(base, 0x1c);
+    v.hovered.weak_bg_fill = lift(base, 0x1c);
+    v.hovered.bg_stroke = egui::Stroke::new(1.0, cyan);
+    v.active.bg_fill = lift(base, 0x2c);
+    v.active.weak_bg_fill = lift(base, 0x2c);
+    v.active.bg_stroke = egui::Stroke::new(1.0, cyan);
+}
+
 /// 36x28 toolbar icon button with a drawn 16px glyph (refresh /
 /// grid / list / gear) instead of a small unicode glyph.
 fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
@@ -241,7 +260,11 @@ fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
         egui::Color32::from_rgb(0x1a, 0x26, 0x3d)
     } else if kind == "gear" { egui::Color32::BLACK } else { BG };
     painter.rect_filled(rect, 2.0, fill);
-    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, BORDER),
+    painter.rect_stroke(rect, 2.0,
+        if resp.hovered() {
+            egui::Stroke::new(1.0,
+                egui::Color32::from_rgb(0x3d, 0xc8, 0xe8))
+        } else { egui::Stroke::new(1.0, BORDER) },
         egui::StrokeKind::Inside);
     let c = rect.center();
     let col = egui::Color32::from_rgb(0xd6, 0xde, 0xe8);
@@ -868,14 +891,13 @@ impl eframe::App for App {
                         .iter().enumerate() {
                         if i > 0 { ui.add_space(8.0); }
                         let selected = self.filter == *f;
+                        hover_glow(ui, if selected {
+                            egui::Color32::from_rgb(0x14, 0x1c, 0x2c)
+                        } else { BG });
                         let btn = egui::Button::new(
                             egui::RichText::new(*label).size(12.5)
                                 .color(if selected {
                                     egui::Color32::WHITE } else { MUTED }))
-                            .fill(if selected {
-                                egui::Color32::from_rgb(0x14, 0x1c, 0x2c)
-                            } else { BG })
-                            .stroke(egui::Stroke::new(1.0, BORDER))
                             .corner_radius(2.0)
                             .min_size(egui::vec2(btn_w, 28.0));
                         let resp = ui.add_sized(
@@ -1490,10 +1512,10 @@ impl App {
                     if app.busy.starts_with("Update deferred") {
                         ui.label(egui::RichText::new(&app.busy)
                             .size(13.0).color(CYAN));
+                        hover_glow(ui,
+                            egui::Color32::from_rgb(0x1d, 0x4e, 0x89));
                         let btn = egui::Button::new(
                             egui::RichText::new("Force update").size(13.0))
-                            .fill(egui::Color32::from_rgb(0x1d, 0x4e, 0x89))
-                            .stroke(egui::Stroke::new(1.0, BORDER))
                             .corner_radius(2.0);
                         let resp = ui.add(btn);
                         self.reg_hit(
@@ -1559,10 +1581,9 @@ impl App {
                         reserve
                     };
                     let btn_w = (inner - size_w).max(80.0);
+                    hover_glow(ui, fill);
                     let btn = egui::Button::new(
                         egui::RichText::new(label).size(14.0))
-                        .fill(fill)
-                        .stroke(egui::Stroke::new(1.0, BORDER))
                         .corner_radius(2.0)
                         .min_size(egui::vec2(btn_w, 38.0));
                     let resp = ui.add_sized(
