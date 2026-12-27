@@ -400,15 +400,23 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(BG)
                 .inner_margin(egui::Margin::same(0)))
             .show(ui, |ui| {
-            // ---- top bar ----
-            egui::Frame::new().fill(BG)
+            // ---- top bar: black, logo left, tabs center,
+            // search + bell/settings right ----
+            egui::Frame::new().fill(egui::Color32::BLACK)
                 .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("LAUNCHING REALITY")
                         .font(title_font_id(&ctx))
                         .color(egui::Color32::WHITE));
-                    ui.add_space(18.0);
+                    // Center the tabs in the remaining space.
+                    let total = ui.available_width();
+                    let tabs_w = 92.0 * 2.0 + 8.0;
+                    let search_w = 340.0;
+                    let right_w = search_w + 40.0 + 40.0 + 24.0;
+                    let gap = ((total - tabs_w - right_w) / 2.0).max(12.0);
+                    ui.add_space(gap);
                     for (tab, label) in [(Tab::Apps, "Apps"),
                                          (Tab::History, "History")] {
                         let selected = self.tab == tab;
@@ -418,29 +426,42 @@ impl eframe::App for App {
                                     egui::Color32::WHITE } else { MUTED }))
                             .fill(if selected {
                                 egui::Color32::from_rgb(0x14, 0x1c, 0x2c)
-                            } else { BG })
+                            } else { egui::Color32::BLACK })
                             .stroke(egui::Stroke::new(1.0, BORDER))
-                            .min_size(egui::vec2(92.0, 30.0));
+                            .corner_radius(2.0)
+                            .min_size(egui::vec2(92.0, 32.0));
                         if ui.add(btn).clicked() { self.tab = tab; }
                     }
-                    ui.add_space(24.0);
+                    ui.add_space(gap);
                     let search = egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Search apps        Ctrl+K")
-                        .desired_width(360.0);
+                        .desired_width(search_w);
                     let resp = ui.add(search);
                     if self.search_focus {
                         resp.request_focus();
                         self.search_focus = false;
                     }
-                    ui.with_layout(egui::Layout::right_to_left(
-                        egui::Align::Center), |ui| {
-                        if ui.button("Settings").clicked() {
-                            self.show_settings = !self.show_settings;
-                        }
-                        if checking { ui.spinner(); }
-                        ui.label(egui::RichText::new(format!(
-                            "v{}", catalog::VERSION)).color(MUTED));
-                    });
+                    if checking { ui.spinner(); }
+                    let bell = egui::Button::new(
+                        egui::RichText::new("🔔").size(14.0))
+                        .fill(egui::Color32::BLACK)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .corner_radius(2.0)
+                        .min_size(egui::vec2(36.0, 32.0));
+                    if ui.add(bell).on_hover_text("Update history")
+                        .clicked() {
+                        self.tab = Tab::History;
+                    }
+                    let gear = egui::Button::new(
+                        egui::RichText::new("⚙").size(16.0))
+                        .fill(egui::Color32::BLACK)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .corner_radius(2.0)
+                        .min_size(egui::vec2(36.0, 32.0));
+                    if ui.add(gear).on_hover_text(format!(
+                        "Settings · v{}", catalog::VERSION)).clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
                 });
             });
             ui.separator();
@@ -468,7 +489,25 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(
                         egui::Align::Center), |ui| {
-                        if ui.button("⟳ Check now").clicked() {
+                        let toggle = egui::Button::new(
+                            egui::RichText::new(if prefs.list_view {
+                                "▦" } else { "☰" }).size(15.0))
+                            .fill(BG)
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .corner_radius(2.0)
+                            .min_size(egui::vec2(36.0, 28.0));
+                        if ui.add(toggle).on_hover_text(if prefs.list_view {
+                            "Grid view" } else { "List view" }).clicked() {
+                            self.save_pref(|p| p.list_view = !p.list_view);
+                        }
+                        let refresh = egui::Button::new(
+                            egui::RichText::new("⟳").size(15.0))
+                            .fill(BG)
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .corner_radius(2.0)
+                            .min_size(egui::vec2(36.0, 28.0));
+                        if ui.add(refresh).on_hover_text("Check now")
+                            .clicked() {
                             let _ = self.cmd.send(Cmd::CheckNow);
                         }
                         let sorts = [
@@ -701,8 +740,10 @@ impl App {
             .show(ui, |ui| {
             ui.add_space(4.0);
             let avail = ui.available_width();
-            let cols = (((avail - 32.0 + 12.0) / 392.0).floor() as usize)
-                .clamp(1, 8);
+            let cols = if prefs.list_view { 1 } else {
+                (((avail - 32.0 + 12.0) / 392.0).floor() as usize)
+                    .clamp(1, 8)
+            };
             let card_w = ((avail - 32.0 - 12.0 * (cols - 1) as f32)
                 / cols as f32).max(280.0);
             for row in visible.chunks(cols) {

@@ -28,6 +28,8 @@ pub struct Prefs {
     pub sort: String,                      // grid sort choice
     #[serde(default)]
     pub launch_counts: HashMap<String, u64>, // for Frequently used
+    #[serde(default)]
+    pub list_view: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -35,7 +37,7 @@ impl Default for Prefs {
                server_mode: false, auto_update: HashMap::new(),
                pinned: Vec::new(), hidden: Vec::new(),
                launch_args: HashMap::new(), sort: String::new(),
-               launch_counts: HashMap::new() }
+               launch_counts: HashMap::new(), list_view: false }
     }
 }
 impl Prefs {
