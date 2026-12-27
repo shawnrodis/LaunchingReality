@@ -9,6 +9,7 @@ use eframe::egui;
 use launching_reality::catalog::{self, AppInfo};
 use launching_reality::engine::{self, Cmd, Shared, SharedState};
 use launching_reality::diag;
+use launching_reality::logexport;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -1718,6 +1719,18 @@ impl App {
                                     self.detail = Some(app.repo.clone());
                                     ui.close();
                                 }
+                                if app.installed
+                                    && ui.button("Send log").clicked() {
+                                    match logexport::export_logs(
+                                        std::slice::from_ref(app),
+                                        &app.repo.to_lowercase()) {
+                                        Ok(p) => self.status_note = format!(
+                                            "Log zip saved: {}", p.display()),
+                                        Err(e) => self.status_note = format!(
+                                            "Log export failed: {e}"),
+                                    }
+                                    ui.close();
+                                }
                                 ui.menu_button("Choose version", |ui| {
                                     ui.spacing_mut().item_spacing =
                                         egui::vec2(0.0, 2.0);
@@ -2191,6 +2204,22 @@ impl App {
             if ui.checkbox(&mut diag_on, "Diagnostics logging").changed() {
                 diag::set_enabled(diag_on);
             }
+            ui.horizontal(|ui| {
+                if ui.button("Export all logs").clicked() {
+                    diag::log("action: export all logs");
+                    let apps = self.shared.lock()
+                        .map(|s| s.apps.clone()).unwrap_or_default();
+                    match logexport::export_logs(&apps, "all") {
+                        Ok(p) => self.status_note = format!(
+                            "Log zip saved: {}", p.display()),
+                        Err(e) => self.status_note = format!(
+                            "Log export failed: {e}"),
+                    }
+                }
+                ui.label(egui::RichText::new(
+                    "One sanitized zip in Downloads: every installed app's log + crash log.")
+                    .color(MUTED).size(11.0));
+            });
             ui.horizontal(|ui| {
                 if ui.button("Copy log").clicked() {
                     diag::log("action: copy log");
