@@ -9,7 +9,7 @@ their own when I publish them.
 
 **[Download the latest release](https://github.com/shawnrodis/LaunchingReality/releases/latest)**
 
-![Launching Reality](assets/screenshots/launching-reality-main-v2.png)
+![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
 **Patched 2026-12-27 (v0.1.0):** catalog checks are atom-feed-first
 (the releases API is only hit when a feed changed), tray-hidden and
