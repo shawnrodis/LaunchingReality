@@ -407,9 +407,23 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("LAUNCHING REALITY")
-                        .font(title_font_id(&ctx))
-                        .color(egui::Color32::WHITE));
+                    #[cfg(target_os = "macos")]
+                    ui.add_space(64.0); // traffic lights
+                    let logo = ui.add(egui::Label::new(
+                        egui::RichText::new("LAUNCHING REALITY")
+                            .font(title_font_id(&ctx))
+                            .color(egui::Color32::WHITE))
+                        .sense(egui::Sense::click_and_drag()));
+                    if logo.drag_started() {
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::StartDrag);
+                    }
+                    if logo.double_clicked() {
+                        let max = ctx.input(|i| i.viewport()
+                            .maximized.unwrap_or(false));
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::Maximized(!max));
+                    }
                     // Center the tabs in the remaining space.
                     let total = ui.available_width();
                     let tabs_w = 92.0 * 2.0 + 8.0;
@@ -461,6 +475,34 @@ impl eframe::App for App {
                     if ui.add(gear).on_hover_text(format!(
                         "Settings · v{}", catalog::VERSION)).clicked() {
                         self.show_settings = !self.show_settings;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let maximized = ctx.input(|i| i.viewport()
+                            .maximized.unwrap_or(false));
+                        for (glyph, hover) in
+                            [("─", "Minimize"),
+                             (if maximized { "❐" } else { "□" },
+                              if maximized { "Restore" } else { "Maximize" }),
+                             ("✕", "Close to tray")] {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(glyph).size(13.0))
+                                .fill(egui::Color32::BLACK)
+                                .stroke(egui::Stroke::new(0.0,
+                                    egui::Color32::TRANSPARENT))
+                                .min_size(egui::vec2(44.0, 32.0));
+                            if ui.add(btn).on_hover_text(hover).clicked() {
+                                match glyph {
+                                    "─" => ctx.send_viewport_cmd(
+                                        egui::ViewportCommand::Minimized(true)),
+                                    "✕" => ctx.send_viewport_cmd(
+                                        egui::ViewportCommand::Close),
+                                    _ => ctx.send_viewport_cmd(
+                                        egui::ViewportCommand::Maximized(
+                                            !maximized)),
+                                }
+                            }
+                        }
                     }
                 });
             });
@@ -584,6 +626,52 @@ impl eframe::App for App {
             });
         });
 
+        // Resize edges for the undecorated window (Windows).
+        #[cfg(target_os = "windows")]
+        {
+            let rect = ctx.content_rect();
+            let maximized = ctx.input(|i| i.viewport()
+                .maximized.unwrap_or(false));
+            if !maximized {
+                use egui::ResizeDirection::*;
+                let t = 6.0;
+                let edges = [
+                    (North, egui::Rect::from_min_max(rect.min,
+                        egui::pos2(rect.max.x, rect.min.y + t))),
+                    (South, egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x, rect.max.y - t), rect.max)),
+                    (West, egui::Rect::from_min_max(rect.min,
+                        egui::pos2(rect.min.x + t, rect.max.y))),
+                    (East, egui::Rect::from_min_max(
+                        egui::pos2(rect.max.x - t, rect.min.y), rect.max)),
+                    (NorthWest, egui::Rect::from_min_size(rect.min,
+                        egui::vec2(12.0, 12.0))),
+                    (NorthEast, egui::Rect::from_min_size(
+                        egui::pos2(rect.max.x - 12.0, rect.min.y),
+                        egui::vec2(12.0, 12.0))),
+                    (SouthWest, egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x, rect.max.y - 12.0),
+                        egui::vec2(12.0, 12.0))),
+                    (SouthEast, egui::Rect::from_min_size(
+                        egui::pos2(rect.max.x - 12.0, rect.max.y - 12.0),
+                        egui::vec2(12.0, 12.0))),
+                ];
+                for (dir, r) in edges {
+                    let resp = egui::Area::new(egui::Id::new(
+                        ("resize", dir as u8)))
+                        .fixed_pos(r.min)
+                        .order(egui::Order::Foreground)
+                        .interactable(true)
+                        .show(&ctx, |ui| {
+                            ui.allocate_rect(r, egui::Sense::drag())
+                        }).inner;
+                    if resp.drag_started() {
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::BeginResize(dir));
+                    }
+                }
+            }
+        }
         if let Some(repo) = self.detail.clone() {
             if let Some(app) = apps.iter().find(|a| a.repo == repo) {
                 self.detail_window(&ctx, app, &prefs);
@@ -1417,6 +1505,18 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([900.0, 600.0])
         .with_visible(!start_hidden);
+    // Integrated custom title bar: no OS title bar; logo/tabs/
+    // search/window controls share one black bar. Mac keeps its
+    // traffic lights over the full-size content view.
+    #[cfg(target_os = "windows")]
+    { viewport = viewport.with_decorations(false); }
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_titlebar_shown(false)
+            .with_titlebar_buttons_shown(true)
+            .with_fullsize_content_view(true);
+    }
     #[cfg(target_os = "macos")]
     let icon_bytes: &[u8] = include_bytes!("../assets/icon-mac.png");
     #[cfg(target_os = "windows")]

@@ -45,3 +45,8 @@ embed-resource = "2"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+# Vendored winit 0.30.13 + Win11 WM_DPICHANGED fix (W1), copied
+# from Homestead. See vendor/winit/TUYA-PATCH-README.md.
+winit = { path = "vendor/winit" }
