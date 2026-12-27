@@ -343,9 +343,20 @@ fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
         diag::init();
+        // GPU adapter the renderer actually picked (wgpu): name +
+        // backend + driver, the trio behind "flashes/stutters on
+        // my machine" reports.
+        let gpu = cc.wgpu_render_state.as_ref().map(|rs| {
+            let info = rs.adapter.get_info();
+            format!("{} backend={:?} type={:?} driver={} {}",
+                info.name, info.backend, info.device_type,
+                info.driver, info.driver_info)
+        }).unwrap_or_else(|| "none (no wgpu adapter)".into());
         diag::log(format!(
-            "Launching Reality {} started (os={} arch={} boot={} pid={})",
-            catalog::VERSION, std::env::consts::OS, std::env::consts::ARCH,
+            "startup: Launching Reality {} build={} os={} os_version=\"{}\" arch={} gpu=\"{gpu}\" display_ppp={:.3} boot={} pid={}",
+            catalog::VERSION, diag::BUILD_STAMP,
+            std::env::consts::OS, diag::os_version_string(),
+            std::env::consts::ARCH, cc.egui_ctx.pixels_per_point(),
             if start_hidden { "minimized-to-tray" } else { "window" },
             std::process::id()));
         let mut style = (*cc.egui_ctx.global_style()).clone();
@@ -687,6 +698,7 @@ impl eframe::App for App {
                     }
                 }
                 TrayAction::Quit => {
+                    diag::note_session_end_reason("tray-quit");
                     self.quitting = true;
                     let _ = self.cmd.send(Cmd::Quit);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1721,13 +1733,19 @@ impl App {
                                 }
                                 if app.installed
                                     && ui.button("Send log").clicked() {
-                                    match logexport::export_logs(
-                                        std::slice::from_ref(app),
-                                        &app.repo.to_lowercase()) {
-                                        Ok(p) => self.status_note = format!(
-                                            "Log zip saved: {}", p.display()),
+                                    diag::log(format!(
+                                        "action: send log {}", app.name));
+                                    match logexport::send_log_url(app) {
+                                        Ok(url) => {
+                                            engine::open_url_quiet(&url,
+                                                &format!("send log {}",
+                                                    app.repo));
+                                            self.status_note = format!(
+                                                "Opened a GitHub issue draft for {} — review it and submit.",
+                                                app.name);
+                                        }
                                         Err(e) => self.status_note = format!(
-                                            "Log export failed: {e}"),
+                                            "Send log failed: {e}"),
                                     }
                                     ui.close();
                                 }
@@ -2205,6 +2223,15 @@ impl App {
                 diag::set_enabled(diag_on);
             }
             ui.horizontal(|ui| {
+                if ui.button("Send log").clicked() {
+                    diag::log("action: send log (settings)");
+                    engine::open_url_quiet(
+                        &logexport::send_own_log_url(),
+                        "send log LaunchingReality");
+                    self.status_note =
+                        "Opened a GitHub issue draft — review it and submit."
+                            .into();
+                }
                 if ui.button("Export all logs").clicked() {
                     diag::log("action: export all logs");
                     let apps = self.shared.lock()
@@ -2217,7 +2244,7 @@ impl App {
                     }
                 }
                 ui.label(egui::RichText::new(
-                    "One sanitized zip in Downloads: every installed app's log + crash log.")
+                    "Send log opens a prefilled GitHub issue (sanitized, newest lines). Export: one zip in Downloads, every installed app's log + crash log.")
                     .color(MUTED).size(11.0));
             });
             ui.horizontal(|ui| {
@@ -2434,7 +2461,13 @@ fn single_instance() -> bool { true }
 fn main() -> eframe::Result<()> {
     diag::install_crash_hook();
     if !single_instance() { return Ok(()); }
+    let started = std::time::Instant::now();
     let start_hidden = std::env::args().any(|a| a == "--minimized");
+    diag::init();
+    diag::log(format!(
+        "session start: Launching Reality {} build={} pid={} boot={}",
+        catalog::VERSION, diag::BUILD_STAMP, std::process::id(),
+        if start_hidden { "minimized-to-tray" } else { "window" }));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Launching Reality")
         .with_inner_size([1280.0, 820.0])
@@ -2471,8 +2504,16 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    eframe::run_native("Launching Reality", options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, start_hidden)))))
+    let result = eframe::run_native("Launching Reality", options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, start_hidden)))));
+    if let Err(e) = &result {
+        diag::log(format!("startup: window/runtime failed error={e}"));
+    }
+    diag::log(format!(
+        "session end: reason={} uptime={}s result={}",
+        diag::session_end_reason(), started.elapsed().as_secs(),
+        if result.is_ok() { "ok" } else { "runtime-error" }));
+    result
 }
 
 #[cfg(test)]

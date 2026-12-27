@@ -597,7 +597,8 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
                                         &asset.updated_at) => {
                 diag::log(format!(
                     "assess {}: exe newer than asset — external \
-                     install, re-baselining fingerprint", app.name));
+                     install, re-baselining fingerprint={}", app.name,
+                    diag::fingerprint_short(&fp)));
                 tracked.insert(app.repo.clone(), Tracked {
                     version: app.version.clone(), fingerprint: fp });
             }
@@ -672,7 +673,7 @@ fn exe_newer_than_asset(exe_path: &str, asset_updated_at: &str)
 
 fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join("launching-reality-downloads");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(io_err)?;
     let file = dir.join(&asset.name);
     let part = dir.join(format!("{}.part", asset.name));
     // Already have the exact file? Verify and reuse.
@@ -692,7 +693,7 @@ fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
                 match verify_file(&part, asset) {
                     Ok(()) => {
                         std::fs::rename(&part, &file)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(io_err)?;
                         return Ok(file);
                     }
                     Err(e) => {
@@ -715,19 +716,23 @@ fn download_once(asset: &Asset, part: &PathBuf) -> Result<(), String> {
         req = req.set("Range", &format!("bytes={existing}-"));
         diag::log(format!("download {} resuming at {existing}", asset.name));
     }
-    let resp = req.call().map_err(|e| e.to_string())?;
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(code, _) =>
+            format!("download HTTP {code} for {}", asset.name),
+        other => format!("download transport error: {other}"),
+    })?;
     let resumed = resp.status() == 206;
     let mut out = std::fs::OpenOptions::new().create(true)
         .write(true).append(resumed).truncate(!resumed)
-        .open(part).map_err(|e| e.to_string())?;
+        .open(part).map_err(io_err)?;
     let mut reader = resp.into_reader();
     let mut buf = [0u8; 65536];
     let mut got: u64 = if resumed { existing } else { 0 };
     let mut next_log = 25u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = reader.read(&mut buf).map_err(io_err)?;
         if n == 0 { break; }
-        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        out.write_all(&buf[..n]).map_err(io_err)?;
         got += n as u64;
         if asset.size > 0 {
             let pct = got * 100 / asset.size;
@@ -745,7 +750,7 @@ fn download_once(asset: &Asset, part: &PathBuf) -> Result<(), String> {
 
 fn verify_file(path: &PathBuf, asset: &Asset) -> Result<(), String> {
     use sha2::Digest;
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(path).map_err(io_err)?;
     if bytes.len() as u64 != asset.size || bytes.is_empty() {
         return Err(format!("size mismatch ({} vs {})",
             bytes.len(), asset.size));
@@ -780,8 +785,10 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
     };
     set_busy(shared, &app.repo, "Downloading…");
     let file = download_verified(&asset)?;
-    diag::log(format!("install {} v{} from {} ({} bytes, verified)",
-        app.name, version.unwrap_or(&app.version), asset.name, asset.size));
+    diag::log(format!(
+        "install {} v{} from {} ({} bytes, verified) fingerprint={}",
+        app.name, version.unwrap_or(&app.version), asset.name, asset.size,
+        diag::fingerprint_short(&asset.fingerprint())));
     set_busy(shared, &app.repo, "Installing…");
     #[cfg(target_os = "windows")]
     {
@@ -796,12 +803,12 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
             let body = format!(
                 "@echo off\r\ntimeout /t 2 /nobreak >nul\r\n\"{}\" /S\r\nstart \"\" \"{}\" --minimized\r\n",
                 file.display(), exe.display());
-            std::fs::write(&script, body).map_err(|e| e.to_string())?;
+            std::fs::write(&script, body).map_err(io_err)?;
             std::process::Command::new("cmd")
                 .args(["/C", "start", "", "/min",
                        &script.to_string_lossy()])
                 .creation_flags(CREATE_NO_WINDOW)
-                .spawn().map_err(|e| e.to_string())?;
+                .spawn().map_err(io_err)?;
             return Ok(true);
         }
         if needs_elevation(app) {
@@ -835,7 +842,7 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
                 run_elevated(&file, "/S", &app.name)?;
                 Ok(false)
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(io_err(e)),
         }
     }
     #[cfg(target_os = "macos")]
@@ -847,8 +854,11 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
         let st = std::process::Command::new("hdiutil")
             .args(["attach", &file.to_string_lossy(), "-nobrowse",
                    "-quiet", "-mountpoint", &mount.to_string_lossy()])
-            .status().map_err(|e| e.to_string())?;
-        if !st.success() { return Err("could not mount DMG".into()); }
+            .status().map_err(io_err)?;
+        if !st.success() {
+            return Err(format!("could not mount DMG (hdiutil exit {:?})",
+                               st.code()));
+        }
         let mut result = Err("no .app in DMG".to_string());
         if let Ok(entries) = std::fs::read_dir(&mount) {
             for e in entries.flatten() {
@@ -860,9 +870,10 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
                     result = std::process::Command::new("cp")
                         .args(["-R", &p.to_string_lossy(),
                                &dest.to_string_lossy()])
-                        .status().map_err(|e| e.to_string())
+                        .status().map_err(io_err)
                         .and_then(|s| if s.success() { Ok(()) }
-                            else { Err("copy failed".into()) });
+                            else { Err(format!(
+                                "copy failed (cp exit {:?})", s.code())) });
                     break;
                 }
             }
@@ -1026,23 +1037,57 @@ fn uninstall_app(app: &AppInfo) -> Result<(), String> {
 }
 
 pub fn open_app(app: &AppInfo) { open_app_with_args(app, ""); }
+/// Windows browser-open arguments. NOT `cmd /C start`: cmd
+/// re-parses its command line and splits on `&`, truncating a
+/// prefilled-issue URL after its first query parameter.
+/// rundll32's FileProtocolHandler takes the URL as one argv
+/// entry, ampersands intact (same fix as Homestead).
+#[allow(dead_code)] // used on Windows; tested everywhere
+fn windows_open_args(url: &str) -> Vec<String> {
+    vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
+}
+
+fn spawn_open_url(url: &str) -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("rundll32");
+        c.args(windows_open_args(url));
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c.spawn()
+    }
+    #[cfg(target_os = "macos")]
+    { std::process::Command::new("open").arg(url).spawn() }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { std::process::Command::new("xdg-open").arg(url).spawn() }
+}
+
 pub fn open_url(url: &str) {
     diag::log(format!("open url {url}"));
-    #[cfg(target_os = "windows")]
-    { match std::process::Command::new("cmd")
-        .args(["/C", "start", "", url]).spawn() {
+    match spawn_open_url(url) {
         Ok(c) => diag::log(format!("open url spawned pid={}", c.id())),
         Err(e) => diag::log(format!(
             "open url failed: {e} os_error={:?}", e.raw_os_error())),
-    } }
-    #[cfg(target_os = "macos")]
-    { match std::process::Command::new("open").arg(url).spawn() {
-        Ok(c) => diag::log(format!("open url spawned pid={}", c.id())),
+    }
+}
+
+/// Open a URL whose contents must not land in the log (a Send
+/// log issue draft carries the log itself). Logs label + length.
+pub fn open_url_quiet(url: &str, label: &str) {
+    diag::log(format!("open url ({label}, {} chars)", url.len()));
+    match spawn_open_url(url) {
+        Ok(c) => diag::log(format!(
+            "open url ({label}) spawned pid={}", c.id())),
         Err(e) => diag::log(format!(
-            "open url failed: {e} os_error={:?}", e.raw_os_error())),
-    } }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    { let _ = url; }
+            "open url ({label}) failed: {e} os_error={:?}",
+            e.raw_os_error())),
+    }
+}
+
+/// io error with its OS code — "Access is denied" alone does
+/// not say 5 vs 740 vs 32, and the code is the diagnosis.
+fn io_err(e: std::io::Error) -> String {
+    format!("{e} (os_error={:?})", e.raw_os_error())
 }
 
 pub fn open_app_with_args(app: &AppInfo, args: &str) {
@@ -1300,6 +1345,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                         Ok(true) => {
                             record_history(&shared,
                                 "Launching Reality reinstalled / patched".into());
+                            diag::log("session end: reason=reinstall-self");
                             std::process::exit(0);
                         }
                         Ok(false) => {}
@@ -1411,6 +1457,7 @@ fn check_and_update(shared: &SharedState, force: bool) {
     let (apps, stale, network, note) = match refresh_apps(shared, force) {
         Ok(a) => a,
         Err(e) => {
+            diag::log(format!("check failed: {e}"));
             set_status(shared, format!("Check failed: {e}"));
             return;
         }
@@ -1426,6 +1473,15 @@ fn check_and_update(shared: &SharedState, force: bool) {
     let mut deferred: Vec<String> = Vec::new();
     for app in ordered {
         if !app.installed || !app.update_needed { continue; }
+        diag::log(format!(
+            "update owed: {} installed={} latest={} fingerprint={}",
+            app.name,
+            if app.installed_version.is_empty() { "?" }
+                else { &app.installed_version },
+            app.version,
+            app.platform_asset().map(|a|
+                diag::fingerprint_short(&a.fingerprint()))
+                .unwrap_or_else(|| "none".into())));
         if !prefs.auto_for(&app.repo) {
             diag::log(format!("update {} v{} available, auto-update off",
                 app.name, app.version));
@@ -1458,7 +1514,7 @@ fn check_and_update(shared: &SharedState, force: bool) {
                         fingerprint: asset.fingerprint() });
                     save_tracked(&tracked);
                 }
-                diag::log("self-update installed, restarting minimized");
+                diag::log("session end: reason=self-update-restart");
                 std::process::exit(0);
             }
             Ok(false) => {
@@ -1531,6 +1587,7 @@ fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
         Ok(true) => {
             record_history(shared, format!(
                 "{} installed v{chosen} (self)", app.name));
+            diag::log("session end: reason=self-install-restart");
             std::process::exit(0);
         }
         Ok(false) => {
@@ -1968,6 +2025,15 @@ fn manual_uninstall(shared: &SharedState, repo: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_open_keeps_query_ampersands() {
+        // cmd /C start would split this at the &; rundll32 argv
+        // must carry the whole prefilled-issue URL as one entry.
+        let url = "https://github.com/shawnrodis/Picket/issues/new?title=a&body=b%26c";
+        assert_eq!(windows_open_args(url),
+            vec!["url.dll,FileProtocolHandler".to_string(),
+                 url.to_string()]);
+    }
     #[test]
     fn rfc3339_parses() {
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));

@@ -1,6 +1,10 @@
 //! Export installed apps' logs as one sanitized zip in
 //! Downloads: per-app diagnostics + crash logs, plus a
-//! manifest of versions. "Send log" on a card does one app.
+//! manifest of versions. "Send log" (card menu / Settings)
+//! instead opens a prefilled GitHub issue draft in that app's
+//! own repo: nothing is uploaded by the app, no token is
+//! involved — the user reads the draft, edits it, and submits
+//! it (or closes the tab) themselves.
 
 use crate::catalog::AppInfo;
 use crate::diag;
@@ -321,6 +325,151 @@ pub fn export_logs(apps: &[AppInfo], label: &str)
     Ok(path)
 }
 
+
+/// Whole-URL budget for a prefilled issue. GitHub and browsers
+/// accept more, but a handler in the chain (rundll32, a browser,
+/// a proxy) gets unhappy well before the theoretical limit;
+/// 6k is safe everywhere and still holds dozens of log lines.
+const MAX_ISSUE_URL_LEN: usize = 6000;
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// owner/repo for an app's own GitHub repo, from its catalog
+/// html_url (the Homestead Companion card points at Homestead,
+/// which is where its issues belong). Falls back to
+/// shawnrodis/<repo>. None when neither looks like a repo path,
+/// so a bad catalog entry can never send a log elsewhere.
+fn repo_path(app: &AppInfo) -> Option<String> {
+    let valid = |seg: &str| !seg.is_empty() && seg.len() <= 100
+        && seg.chars().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.'));
+    if let Some(rest) = app.html_url.trim().trim_end_matches('/')
+        .strip_prefix("https://github.com/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 2 && parts[0] == "shawnrodis"
+            && valid(parts[1]) {
+            return Some(rest.to_string());
+        }
+    }
+    if app.repo == "HomesteadCompanion" {
+        return Some("shawnrodis/Homestead".into());
+    }
+    if valid(&app.repo) {
+        return Some(format!("shawnrodis/{}", app.repo));
+    }
+    None
+}
+
+fn issue_body(name: &str, installed: &str, latest: &str,
+              log_tail: &str, truncated: bool) -> String {
+    let note = if truncated {
+        " (newest lines only — the full log was too long for a \
+         link; Export all logs in Launching Reality grabs all of it)"
+    } else { "" };
+    format!(
+        "What happened:\n\n\n---\n{name} installed={} latest={}\n\
+         OS: {} {} ({})\nLaunching Reality {} (build {})\n\n\
+         Log{note} (sanitized — review before submitting):\n```\n{log_tail}\n```\n",
+        if installed.is_empty() { "?" } else { installed },
+        if latest.is_empty() { "?" } else { latest },
+        std::env::consts::OS, diag::os_version_string(),
+        std::env::consts::ARCH,
+        crate::catalog::VERSION, diag::BUILD_STAMP)
+}
+
+/// Prefilled new-issue URL carrying the tail of `log`, sanitized
+/// again on the way in. At most MAX_ISSUE_URL_LEN characters.
+fn build_issue_url(path: &str, name: &str, installed: &str,
+                   latest: &str, log: &str) -> String {
+    let title = format!("Log report ({name} {})",
+        if installed.is_empty() { latest } else { installed });
+    let base = format!(
+        "https://github.com/{path}/issues/new?title={}&body=",
+        percent_encode(&title));
+    // Defang code fences so a log line cannot break out of the
+    // fenced block in the issue.
+    let clean: Vec<String> = sanitize(log).lines()
+        .map(|l| l.replace("```", "'''")).collect();
+    let clean = if clean.is_empty() {
+        vec!["(no log found)".to_string()]
+    } else { clean };
+    let body = |lines: &[&str], trunc: bool| percent_encode(
+        &issue_body(name, installed, latest, &lines.join("\n"), trunc));
+    // Grow from the newest line backwards while it still fits;
+    // a single over-long line keeps its tail.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut truncated = false;
+    for line in clean.iter().rev() {
+        let mut trial: Vec<&str> = vec![line.as_str()];
+        trial.extend(kept.iter().copied());
+        if base.len() + body(&trial, true).len() <= MAX_ISSUE_URL_LEN {
+            kept = trial;
+        } else {
+            truncated = true;
+            if kept.is_empty() {
+                let mut lo = 0usize;
+                let mut hi = line.len();
+                while lo < hi {
+                    let mid = (lo + hi + 1) / 2;
+                    let start = (line.len() - mid..=line.len())
+                        .find(|i| line.is_char_boundary(*i))
+                        .unwrap_or(line.len());
+                    if base.len() + body(&[&line[start..]], true).len()
+                        <= MAX_ISSUE_URL_LEN {
+                        lo = mid;
+                    } else { hi = mid - 1; }
+                }
+                let start = (line.len() - lo..=line.len())
+                    .find(|i| line.is_char_boundary(*i))
+                    .unwrap_or(line.len());
+                return format!("{base}{}", body(&[&line[start..]], true));
+            }
+            break;
+        }
+    }
+    if kept.len() < clean.len() { truncated = true; }
+    format!("{base}{}", body(&kept, truncated))
+}
+
+/// "Send log" for one app: prefilled issue in its own repo with
+/// the newest sanitized lines of its diagnostics + crash logs.
+pub fn send_log_url(app: &AppInfo) -> Result<String, String> {
+    let path = repo_path(app)
+        .ok_or_else(|| format!("no GitHub repo known for {}", app.name))?;
+    let mut log = String::new();
+    for f in app_log_files(app) {
+        if let Some(text) = tail_text(&f) {
+            let base = f.file_name().map(|n|
+                n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "log".into());
+            log.push_str(&format!("== {base} ==\n{text}\n"));
+        }
+    }
+    if app.is_self() && log.is_empty() {
+        log = diag::read_log();
+    }
+    Ok(build_issue_url(&path, &app.name, &app.installed_version,
+                       &app.version, &log))
+}
+
+/// "Send log" in Settings: Launching Reality's own log (read
+/// fresh, so the click itself is in it) to its own repo.
+pub fn send_own_log_url() -> String {
+    build_issue_url("shawnrodis/LaunchingReality", "Launching Reality",
+                    crate::catalog::VERSION, crate::catalog::VERSION,
+                    &diag::read_log())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,4 +492,52 @@ mod tests {
         assert_eq!(&data[0..4], b"PK\x03\x04");
         assert!(data.windows(5).any(|w| w == b"hello"));
     }
+    #[test]
+    fn issue_url_budget_newest_lines_and_redaction() {
+        let mut log: String = (0..500).map(|i|
+            format!("event number {i} with some detail text"))
+            .collect::<Vec<_>>().join("\n");
+        log.push_str("\nlogin token=abc123 from 192.168.1.50 ``` fence");
+        let url = build_issue_url("shawnrodis/LaunchingReality",
+            "Launching Reality", "0.1.0", "0.1.0", &log);
+        assert!(url.len() <= MAX_ISSUE_URL_LEN, "{} chars", url.len());
+        assert!(url.starts_with(
+            "https://github.com/shawnrodis/LaunchingReality/issues/new?title="));
+        assert!(url.contains("event%20number%20499"));
+        assert!(!url.contains("event%20number%200%20"));
+        assert!(url.contains("newest%20lines%20only"));
+        assert!(!url.contains("abc123"));
+        assert!(!url.contains("192.168"));
+        assert_eq!(url.matches("%60%60%60").count(), 2, "only the body fences");
+    }
+    #[test]
+    fn issue_url_short_log_whole_and_huge_line_tail() {
+        let url = build_issue_url("shawnrodis/Picket", "Picket",
+            "1.3.0", "1.3.0", "started\nready");
+        assert!(url.contains("started") && url.contains("ready"));
+        assert!(!url.contains("newest%20lines%20only"));
+        let huge = format!("{}TAIL-MARKER", "x".repeat(50_000));
+        let url = build_issue_url("shawnrodis/Picket", "Picket",
+            "1.3.0", "1.3.0", &huge);
+        assert!(url.len() <= MAX_ISSUE_URL_LEN);
+        assert!(url.contains("TAIL-MARKER"));
+        let empty = build_issue_url("shawnrodis/Picket", "Picket",
+            "", "", "");
+        assert!(empty.contains("no%20log%20found"));
+    }
+    #[test]
+    fn repo_path_own_repo_only() {
+        let mut app = AppInfo::default();
+        app.repo = "HomesteadCompanion".into();
+        app.html_url = "https://github.com/shawnrodis/Homestead".into();
+        assert_eq!(repo_path(&app).as_deref(),
+                   Some("shawnrodis/Homestead"));
+        app.html_url = "https://github.com/someoneelse/Evil".into();
+        assert_eq!(repo_path(&app).as_deref(),
+                   Some("shawnrodis/Homestead"));
+        app.repo = "../evil".into();
+        app.html_url = "https://example.com/x".into();
+        assert_eq!(repo_path(&app), None);
+    }
+
 }

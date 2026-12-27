@@ -108,3 +108,89 @@ pub fn install_crash_hook() {
         prev(info);
     }));
 }
+
+pub const BUILD_STAMP: &str = match option_env!("LAUNCHING_REALITY_BUILD_STAMP") {
+    Some(s) => s,
+    None => "unknown",
+};
+
+/// Why this session is ending, for the session-end log line:
+/// set by the quit/update paths, "window-closed" otherwise.
+/// A missing session-end after a session-start is itself the
+/// signal (crash, kill, power loss).
+static SESSION_END_REASON: Mutex<&'static str> = Mutex::new("window-closed");
+pub fn note_session_end_reason(reason: &'static str) {
+    if let Ok(mut slot) = SESSION_END_REASON.lock() { *slot = reason; }
+}
+pub fn session_end_reason() -> &'static str {
+    SESSION_END_REASON.lock().map(|g| *g).unwrap_or("window-closed")
+}
+
+/// OS name + version/build for the startup line (consts::OS only
+/// says "windows", not which build). Cached, best-effort.
+pub fn os_version_string() -> String {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            let read = |name: &str| -> Option<String> {
+                let mut cmd = std::process::Command::new("reg");
+                cmd.args(["query",
+                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "/v", name]);
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                let out = cmd.output().ok()?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines().find_map(|l| {
+                    let l = l.trim();
+                    let rest = l.strip_prefix(name)?.trim_start();
+                    let rest = rest.strip_prefix("REG_SZ")
+                        .or_else(|| rest.strip_prefix("REG_DWORD"))?.trim();
+                    (!rest.is_empty()).then(|| rest.to_string())
+                })
+            };
+            let product = read("ProductName").unwrap_or_else(|| "Windows".into());
+            let build = read("CurrentBuild").unwrap_or_default();
+            let ubr_raw = read("UBR").unwrap_or_default();
+            let ubr = u32::from_str_radix(ubr_raw.trim_start_matches("0x"), 16)
+                .map(|v| v.to_string()).unwrap_or(ubr_raw);
+            let display = read("DisplayVersion").unwrap_or_default();
+            return format!("{product} {display} build {build}.{ubr}")
+                .split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let read = |arg: &str| -> String {
+                std::process::Command::new("sw_vers").arg(arg).output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default()
+            };
+            return format!("{} {} ({})", read("-productName"),
+                read("-productVersion"), read("-buildVersion"))
+                .split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        #[allow(unreachable_code)]
+        {
+            std::fs::read_to_string("/etc/os-release").ok()
+                .and_then(|t| t.lines().find_map(|l| {
+                    l.strip_prefix("PRETTY_NAME=")
+                        .map(|v| v.trim_matches('"').to_string())
+                })).unwrap_or_else(|| "unknown".into())
+        }
+    }).clone()
+}
+
+/// Short form of an update fingerprint (name|size|updated|digest).
+pub fn fingerprint_short(fp: &str) -> String {
+    let parts: Vec<&str> = fp.split('|').collect();
+    if parts.len() == 4 {
+        let digest = parts[3].trim_start_matches("sha256:");
+        format!("{}@{} size={} digest={}", parts[0], parts[2], parts[1],
+            &digest[..digest.len().min(12)])
+    } else if fp.is_empty() {
+        "none recorded".to_string()
+    } else {
+        fp.chars().take(80).collect()
+    }
+}

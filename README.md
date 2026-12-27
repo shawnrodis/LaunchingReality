@@ -11,6 +11,13 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-27 (v0.1.0):** Send log (card menu and
+Settings) opens a prefilled GitHub issue draft in that app's own
+repo with the newest sanitized log lines — nothing is uploaded
+until you review and submit it. The diagnostics log now records
+OS build, GPU, display scale, session start/end reason, update
+fingerprints, and OS/HTTP error codes.
+
 **Patched 2026-12-27 (v0.1.0):** catalog checks are atom-feed-first
 (the releases API is only hit when a feed changed), tray-hidden and
 server checks run every 30 minutes, rate-limit backoff persists
@@ -39,8 +46,10 @@ reinstalling the same version.
   no window needed.
 - History tab shows what updated and when. Settings has
   Check for updates, Reinstall / patch, screenshot capture
-  (saves to Downloads), and a diagnostics log toggle with
-  Copy log. Server mode slows checks down for quiet machines.
+  (saves to Downloads), a diagnostics log toggle with Copy log,
+  Send log (prefilled GitHub issue), and Export all logs (one
+  sanitized zip of every installed app's logs). Server mode slows
+  checks down for quiet machines.
 - Downloads are verified (size and SHA-256 digest) before
   anything installs, and interrupted downloads resume.
 
