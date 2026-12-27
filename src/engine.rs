@@ -892,6 +892,11 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
 #[cfg(target_os = "windows")]
 fn run_elevated(file: &std::path::Path, args: &str, what: &str)
     -> Result<(), String> {
+    run_elevated_show(file, args, what, 0, true)
+}
+#[cfg(target_os = "windows")]
+fn run_elevated_show(file: &std::path::Path, args: &str, what: &str,
+                     show: i32, wait: bool) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, WaitForSingleObject, INFINITE};
@@ -910,7 +915,12 @@ fn run_elevated(file: &std::path::Path, args: &str, what: &str)
     info.lpVerb = verb.as_ptr();
     info.lpFile = path.as_ptr();
     info.lpParameters = params.as_ptr();
-    info.nShow = 0; // SW_HIDE; installer runs silent (/S)
+    info.nShow = show;
+    if let Some(dir) = file.parent() {
+        // lpDirectory must outlive the call; leak is tiny/rare.
+        let d = wide(&dir.to_string_lossy());
+        info.lpDirectory = Box::leak(d.into_boxed_slice()).as_ptr();
+    }
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
         let err = unsafe { GetLastError() };
@@ -922,6 +932,11 @@ fn run_elevated(file: &std::path::Path, args: &str, what: &str)
         });
     }
     let proc = info.hProcess;
+    if !wait && !proc.is_null() {
+        diag::log(format!("{what}: elevated launch ok"));
+        unsafe { CloseHandle(proc); }
+        return Ok(());
+    }
     if !proc.is_null() {
         unsafe { WaitForSingleObject(proc, INFINITE); }
         let mut code: u32 = 0;
@@ -1010,65 +1025,71 @@ fn uninstall_app(app: &AppInfo) -> Result<(), String> {
     { Err("uninstall not supported on this OS".into()) }
 }
 
-pub fn open_app(app: &AppInfo) {
-    diag::log(format!("open {}", app.name));
-    #[cfg(target_os = "windows")]
-    {
-        if !app.exe_path.is_empty() {
-            match std::process::Command::new(&app.exe_path).spawn() {
-                Ok(child) => diag::log(format!(
-                    "open {} spawned pid={}", app.name, child.id())),
-                Err(e) => diag::log(format!(
-                    "open {} spawn failed: {e}", app.name)),
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if !app.exe_path.is_empty() {
-            match std::process::Command::new("open")
-                .arg(&app.exe_path).spawn() {
-                Ok(child) => diag::log(format!(
-                    "open {} spawned pid={}", app.name, child.id())),
-                Err(e) => diag::log(format!(
-                    "open {} spawn failed: {e}", app.name)),
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    { let _ = app; }
-}
+pub fn open_app(app: &AppInfo) { open_app_with_args(app, ""); }
 pub fn open_url(url: &str) {
     diag::log(format!("open url {url}"));
     #[cfg(target_os = "windows")]
-    { let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url]).spawn(); }
+    { match std::process::Command::new("cmd")
+        .args(["/C", "start", "", url]).spawn() {
+        Ok(c) => diag::log(format!("open url spawned pid={}", c.id())),
+        Err(e) => diag::log(format!(
+            "open url failed: {e} os_error={:?}", e.raw_os_error())),
+    } }
     #[cfg(target_os = "macos")]
-    { let _ = std::process::Command::new("open").arg(url).spawn(); }
+    { match std::process::Command::new("open").arg(url).spawn() {
+        Ok(c) => diag::log(format!("open url spawned pid={}", c.id())),
+        Err(e) => diag::log(format!(
+            "open url failed: {e} os_error={:?}", e.raw_os_error())),
+    } }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     { let _ = url; }
 }
 
-
 pub fn open_app_with_args(app: &AppInfo, args: &str) {
-    diag::log(format!("open {} args={args:?}", app.name));
+    diag::log(format!("open {} args={args:?} exe={:?}",
+                      app.name, app.exe_path));
+    if app.exe_path.is_empty() {
+        diag::log(format!("open {}: no exe path known", app.name));
+        return;
+    }
     let parts: Vec<&str> = args.split_whitespace().collect();
     #[cfg(target_os = "windows")]
     {
-        if !app.exe_path.is_empty() {
-            let _ = std::process::Command::new(&app.exe_path)
-                .args(&parts).spawn();
+        let exe = PathBuf::from(&app.exe_path);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&parts);
+        if let Some(dir) = exe.parent() { cmd.current_dir(dir); }
+        match cmd.spawn() {
+            Ok(child) => diag::log(format!(
+                "open {} spawned pid={}", app.name, child.id())),
+            Err(e) if e.raw_os_error() == Some(740) => {
+                diag::log(format!(
+                    "open {} needs elevation (740), retrying via UAC",
+                    app.name));
+                // SW_SHOWNORMAL=1, don't wait for the app to exit.
+                if let Err(e2) = run_elevated_show(
+                    &exe, args, &app.name, 1, false) {
+                    diag::log(format!(
+                        "open {} elevated launch failed: {e2}",
+                        app.name));
+                }
+            }
+            Err(e) => diag::log(format!(
+                "open {} spawn failed: {e} os_error={:?}",
+                app.name, e.raw_os_error())),
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if !app.exe_path.is_empty() {
-            let mut cmd = std::process::Command::new("open");
-            cmd.arg(&app.exe_path);
-            if !parts.is_empty() {
-                cmd.arg("--args").args(&parts);
-            }
-            let _ = cmd.spawn();
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(&app.exe_path);
+        if !parts.is_empty() { cmd.arg("--args").args(&parts); }
+        match cmd.spawn() {
+            Ok(child) => diag::log(format!(
+                "open {} spawned pid={}", app.name, child.id())),
+            Err(e) => diag::log(format!(
+                "open {} spawn failed: {e} os_error={:?}",
+                app.name, e.raw_os_error())),
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

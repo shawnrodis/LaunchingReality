@@ -80,50 +80,104 @@ pub fn sanitize(text: &str) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-fn candidate_dirs(app: &AppInfo) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+fn known_log_names(repo: &str) -> &'static [&'static str] {
+    match repo {
+        "FileNamerAI" => &["filenamer_diagnostics.log"],
+        "PaperTrail" => &["papertrail_diagnostics.log"],
+        "UtilityCloset" => &["utilitycloset-diagnostics.log"],
+        "MasteringReality" => &["mastering-reality.log"],
+        "LevelingReality" => &["leveling-reality.log"],
+        "LaunchingReality" => &["launching-reality.log"],
+        "Homestead" | "Picket" => &["diagnostics.log"],
+        _ => &[],
+    }
+}
+
+fn search_roots(app: &AppInfo) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     let mut push = |p: PathBuf| {
-        if !dirs.contains(&p) { dirs.push(p); }
+        if !roots.contains(&p) { roots.push(p); }
     };
-    if let Some(d) = dirs::document_dir() {
-        push(d.join(&app.name));
-        push(d.join(&app.repo));
+    // Flutter app-support lives at %APPDATA%/<company>/<product>,
+    // Mastering Reality uses literal USERPROFILE/Documents, and
+    // Documents may be OneDrive-redirected: scan all roots.
+    for var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Ok(v) = std::env::var(var) { push(PathBuf::from(v)); }
     }
-    if let Some(d) = dirs::data_local_dir() {
-        push(d.join(&app.repo));
-        push(d.join(&app.name));
+    if let Some(d) = dirs::data_dir() { push(d); }
+    if let Some(d) = dirs::data_local_dir() { push(d); }
+    if let Some(d) = dirs::document_dir() { push(d); }
+    if let Ok(home) = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME")) {
+        push(PathBuf::from(&home).join("Documents"));
+        push(PathBuf::from(&home).join("OneDrive").join("Documents"));
+        push(PathBuf::from(home).join("Library")
+            .join("Application Support"));
     }
-    if let Some(d) = dirs::data_dir() {
-        push(d.join(&app.repo));
-        push(d.join(&app.name));
-    }
-    if let Some(d) = dirs::config_dir() {
-        push(d.join(&app.repo));
-        push(d.join(&app.name));
-    }
+    push(std::env::temp_dir());
     if !app.exe_path.is_empty() {
         if let Some(parent) = PathBuf::from(&app.exe_path).parent() {
             push(parent.to_path_buf());
         }
     }
-    dirs
+    roots
 }
 
-/// Log files for one app: *.log in its known folders, plus
-/// crash logs in Downloads matching its name.
+fn scan(dir: &PathBuf, depth: usize, app: &AppInfo,
+        seen: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let known = known_log_names(&app.repo);
+    let repo_low = app.repo.to_lowercase();
+    let name_low = app.name.to_lowercase().replace(' ', "");
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            // Only descend into plausibly-ours folders past
+            // depth 1 (company/product), to stay fast.
+            if depth < 3 {
+                let dn = p.file_name().map(|n|
+                    n.to_string_lossy().to_lowercase()
+                        .replace([' ', '-', '_'], ""))
+                    .unwrap_or_default();
+                if depth == 0 || dn.contains(&repo_low)
+                    || dn.contains(&name_low)
+                    || repo_low.contains(&dn) && dn.len() > 3 {
+                    scan(&p, depth + 1, app, seen, files);
+                }
+            }
+            continue;
+        }
+        let base = p.file_name().map(|n|
+            n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !base.ends_with(".log") { continue; }
+        let parent = p.parent().and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().to_lowercase()
+                .replace([' ', '-', '_'], ""))
+            .unwrap_or_default();
+        let ours = known.iter().any(|k| base == *k
+                && (*k != "diagnostics.log"
+                    || parent.contains(&repo_low)
+                    || parent.contains(&name_low)))
+            || (base.contains("diagnostics")
+                && (parent.contains(&repo_low)
+                    || parent.contains(&name_low)))
+            || ((base.contains(&repo_low)
+                 || base.replace(['-', '_'], "").contains(&name_low))
+                && depth > 0);
+        if ours && seen.insert(p.clone()) {
+            files.push(p);
+        }
+    }
+}
+
+/// Log files for one app: known diagnostics names anywhere
+/// under app-data/documents roots, plus crash logs in
+/// Downloads matching its name.
 fn app_log_files(app: &AppInfo) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut files = Vec::new();
-    for dir in candidate_dirs(app) {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().map(|x| x == "log").unwrap_or(false)
-                    && seen.insert(p.clone()) {
-                    files.push(p);
-                }
-            }
-        }
+    for root in search_roots(app) {
+        scan(&root, 0, app, &mut seen, &mut files);
     }
     let needle = app.repo.to_lowercase();
     let needle2 = app.name.to_lowercase().replace(' ', "-");
