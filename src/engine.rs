@@ -1757,6 +1757,59 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
     false
 }
 
+
+/// Windows service that respawns an app's desktop process
+/// (Homestead's SYSTEM service owns the pre-login endpoint
+/// and relaunches/yields with the desktop; killing the
+/// desktop alone fails — the service pid is SYSTEM-owned).
+fn app_service(repo: &str) -> Option<&'static str> {
+    match repo { "Homestead" => Some("HomesteadService"), _ => None }
+}
+
+/// Stop/start that service around a force update. sc.exe first;
+/// access denied -> elevated sc.exe via UAC. All logged.
+#[cfg(target_os = "windows")]
+fn service_control(repo: &str, app_name: &str, verb: &str) {
+    let Some(svc) = app_service(repo) else { return };
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("sc.exe")
+        .args([verb, svc])
+        .creation_flags(CREATE_NO_WINDOW).output();
+    match out {
+        Ok(o) => {
+            let text = format!("{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr));
+            diag::log(format!(
+                "force update {app_name}: sc {verb} {svc}                  status={} output={}", o.status,
+                text.trim().replace('\n', " | ")
+                    .chars().take(300).collect::<String>()));
+            let denied = text.to_lowercase().contains("access is denied")
+                || text.contains("FAILED 5");
+            if denied {
+                let sc = std::path::PathBuf::from(
+                    std::env::var("SystemRoot")
+                        .unwrap_or_else(|_| "C:\\Windows".into()))
+                    .join("System32").join("sc.exe");
+                diag::log(format!(
+                    "force update {app_name}: sc {verb} denied                      — elevated via UAC"));
+                match run_elevated(&sc, &format!("{verb} {svc}"),
+                                   app_name) {
+                    Ok(()) => diag::log(format!(
+                        "force update {app_name}: elevated sc                          {verb} {svc} ok")),
+                    Err(e) => diag::log(format!(
+                        "force update {app_name}: elevated sc                          {verb} {svc} failed: {e}")),
+                }
+            }
+        }
+        Err(e) => diag::log(format!(
+            "force update {app_name}: sc {verb} {svc} spawn              failed: {e} (os error {:?})", e.raw_os_error())),
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn service_control(_repo: &str, _app_name: &str, _verb: &str) {}
+
 /// Force update a deferred (running) app: close it, install,
 /// then reopen it. Confirmed in the UI first.
 fn force_update(shared: &SharedState, repo: &str) {
@@ -1773,7 +1826,11 @@ fn force_update(shared: &SharedState, repo: &str) {
         was_running, matching_pids(&app.exe_path)));
     if was_running {
         set_busy(shared, repo, "Closing…");
+        // Stop a respawning SYSTEM service first, or the
+        // desktop kill fails / the service relaunches it.
+        service_control(repo, &app.name, "stop");
         if !kill_process_tree(&app.exe_path, &app.name) {
+            service_control(repo, &app.name, "start");
             set_busy(shared, repo, "Update deferred (in use)");
             set_status(shared, format!(
                 "{} would not close — update still deferred",
@@ -1782,6 +1839,7 @@ fn force_update(shared: &SharedState, repo: &str) {
         }
     }
     manual_install(shared, repo, None);
+    service_control(repo, &app.name, "start");
     // Clear any deferred state and re-detect so the card
     // reflects the install, not the pre-force snapshot.
     set_busy(shared, repo, "");
