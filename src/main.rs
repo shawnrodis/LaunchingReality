@@ -78,6 +78,12 @@ struct App {
     quitting: bool,
     hidden: bool,
     textures: HashMap<String, (std::time::SystemTime, egui::TextureHandle)>,
+    // Click instrumentation: hit rects registered each frame,
+    // clicks logged against the previous frame's rects.
+    hit_rects: Vec<(String, egui::Rect)>,
+    prev_hit_rects: Vec<(String, egui::Rect)>,
+    last_window: Option<(egui::Vec2, f32, bool)>,
+    last_refresh_click: Option<std::time::Instant>,
     icon_stat_at: Option<std::time::Instant>,
     screenshot_arm: bool,
     screenshot_pending: Option<&'static str>,
@@ -109,6 +115,116 @@ fn title_drag(ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
             .maximized.unwrap_or(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
+}
+
+/// Native-sized Windows caption button: 46x32, contiguous with
+/// its neighbours, glyph drawn as vector lines at 11x11 so it
+/// stays crisp at any scale (unicode glyphs rendered tiny).
+/// Hit rect is exactly the painted rect.
+fn caption_button(ui: &mut egui::Ui, kind: &str, hover: &str)
+    -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(46.0, 32.0), egui::Sense::click());
+    let painter = ui.painter();
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        let fill = if kind == "close" {
+            egui::Color32::from_rgb(0xe8, 0x11, 0x23)
+        } else { egui::Color32::from_rgb(0x2a, 0x2a, 0x2a) };
+        painter.rect_filled(rect, 0.0, fill);
+    }
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.1, egui::Color32::WHITE);
+    let h = 5.5; // half of the 11px glyph box
+    match kind {
+        "min" => { painter.line_segment(
+            [egui::pos2(c.x - h, c.y), egui::pos2(c.x + h, c.y)], stroke); }
+        "max" => { painter.rect_stroke(
+            egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0)),
+            0.0, stroke, egui::StrokeKind::Middle); }
+        "restore" => {
+            painter.rect_stroke(egui::Rect::from_min_size(
+                egui::pos2(c.x - 3.0, c.y - 6.0), egui::vec2(9.0, 9.0)),
+                0.0, stroke, egui::StrokeKind::Middle);
+            painter.rect_filled(egui::Rect::from_min_size(
+                egui::pos2(c.x - 6.0, c.y - 3.0), egui::vec2(9.0, 9.0)),
+                0.0, egui::Color32::BLACK);
+            painter.rect_stroke(egui::Rect::from_min_size(
+                egui::pos2(c.x - 6.0, c.y - 3.0), egui::vec2(9.0, 9.0)),
+                0.0, stroke, egui::StrokeKind::Middle);
+        }
+        _ => { // close
+            painter.line_segment([egui::pos2(c.x - h, c.y - h),
+                egui::pos2(c.x + h, c.y + h)], stroke);
+            painter.line_segment([egui::pos2(c.x - h, c.y + h),
+                egui::pos2(c.x + h, c.y - h)], stroke);
+        }
+    }
+    resp.on_hover_text(hover)
+}
+
+/// 36x28 toolbar icon button with a drawn 16px glyph (refresh /
+/// grid / list / gear) instead of a small unicode glyph.
+fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
+    -> egui::Response {
+    let size = if kind == "gear" { egui::vec2(36.0, 32.0) }
+               else { egui::vec2(36.0, 28.0) };
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter();
+    let fill = if resp.hovered() {
+        egui::Color32::from_rgb(0x1a, 0x26, 0x3d)
+    } else if kind == "gear" { egui::Color32::BLACK } else { BG };
+    painter.rect_filled(rect, 2.0, fill);
+    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside);
+    let c = rect.center();
+    let col = egui::Color32::from_rgb(0xd6, 0xde, 0xe8);
+    let stroke = egui::Stroke::new(1.6, col);
+    match kind {
+        "refresh" => {
+            // 300-degree arc + arrowhead, 16px across.
+            let r = 7.0;
+            let pts: Vec<egui::Pos2> = (0..=24).map(|i| {
+                let a = -0.9 + (i as f32 / 24.0) * 5.2;
+                egui::pos2(c.x + r * a.cos(), c.y + r * a.sin())
+            }).collect();
+            painter.add(egui::Shape::line(pts, stroke));
+            let tip = egui::pos2(c.x + r * (-0.9f32).cos(),
+                                 c.y + r * (-0.9f32).sin());
+            painter.line_segment([tip,
+                egui::pos2(tip.x - 6.0, tip.y - 1.0)], stroke);
+            painter.line_segment([tip,
+                egui::pos2(tip.x - 1.0, tip.y + 6.0)], stroke);
+        }
+        "grid" => {
+            for dx in [-8.0, 1.0] { for dy in [-8.0, 1.0] {
+                painter.rect_stroke(egui::Rect::from_min_size(
+                    egui::pos2(c.x + dx, c.y + dy), egui::vec2(7.0, 7.0)),
+                    1.0, egui::Stroke::new(1.4, col),
+                    egui::StrokeKind::Middle);
+            } }
+        }
+        "list" => {
+            for dy in [-6.0, 0.0, 6.0] {
+                painter.circle_filled(
+                    egui::pos2(c.x - 7.0, c.y + dy), 1.6, col);
+                painter.line_segment(
+                    [egui::pos2(c.x - 3.0, c.y + dy),
+                     egui::pos2(c.x + 8.0, c.y + dy)], stroke);
+            }
+        }
+        _ => { // gear: ring + spokes, 18px across
+            painter.circle_stroke(c, 5.5, stroke);
+            painter.circle_filled(c, 2.0, col);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                painter.line_segment([
+                    egui::pos2(c.x + 7.0 * a.cos(), c.y + 7.0 * a.sin()),
+                    egui::pos2(c.x + 9.5 * a.cos(), c.y + 9.5 * a.sin()),
+                ], egui::Stroke::new(2.2, col));
+            }
+        }
+    }
+    resp.on_hover_text(hover)
 }
 
 impl App {
@@ -159,6 +275,8 @@ impl App {
             status_note: String::new(),
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), icon_stat_at: None,
+            hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
+            last_window: None, last_refresh_click: None,
             screenshot_arm: false,
             screenshot_pending: None, screenshot_main: None,
             screenshot_wait: 0, settings_rect: None, screenshot_ppp: 1.0,
@@ -166,6 +284,10 @@ impl App {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             _tray: tray,
         }
+    }
+
+    fn reg_hit(&mut self, label: &str, rect: egui::Rect) {
+        self.hit_rects.push((label.to_string(), rect));
     }
 
     fn snapshot(&self) -> (Vec<AppInfo>, String, String, bool, Vec<String>,
@@ -326,6 +448,51 @@ fn truncate(s: &str, n: usize) -> String {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Click instrumentation: coords, window size/scale, and
+        // which registered element the click hit (or missed, and
+        // the nearest one) — button alignment bugs are invisible
+        // without this.
+        {
+            let (clicked, pos) = ctx.input(|i| (
+                i.pointer.primary_clicked(),
+                i.pointer.interact_pos()));
+            if clicked {
+                if let Some(pos) = pos {
+                    let rect = ctx.content_rect();
+                    let ppp = ctx.pixels_per_point();
+                    let maximized = ctx.input(|i| i.viewport()
+                        .maximized.unwrap_or(false));
+                    let hit = self.prev_hit_rects.iter().rev()
+                        .find(|(_, r)| r.contains(pos));
+                    let nearest = self.prev_hit_rects.iter()
+                        .min_by(|a, b| {
+                            let d = |r: &egui::Rect| {
+                                let c = r.center();
+                                (c.x - pos.x).powi(2)
+                                    + (c.y - pos.y).powi(2)
+                            };
+                            d(&a.1).partial_cmp(&d(&b.1))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    match hit {
+                        Some((label, r)) => diag::log(format!(
+                            "click ({:.0},{:.0}) phys ({:.0},{:.0}) window {:.0}x{:.0} scale {ppp:.2} maximized={maximized} hit {label} rect ({:.0},{:.0})-({:.0},{:.0})",
+                            pos.x, pos.y, pos.x * ppp, pos.y * ppp,
+                            rect.width(), rect.height(),
+                            r.min.x, r.min.y, r.max.x, r.max.y)),
+                        None => diag::log(format!(
+                            "click ({:.0},{:.0}) phys ({:.0},{:.0}) window {:.0}x{:.0} scale {ppp:.2} maximized={maximized} hit none nearest {}",
+                            pos.x, pos.y, pos.x * ppp, pos.y * ppp,
+                            rect.width(), rect.height(),
+                            nearest.map(|(l, r)| format!(
+                                "{l} rect ({:.0},{:.0})-({:.0},{:.0})",
+                                r.min.x, r.min.y, r.max.x, r.max.y))
+                                .unwrap_or_else(|| "none".into()))),
+                    }
+                }
+            }
+            self.hit_rects.clear();
+        }
         #[cfg(target_os = "windows")]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -452,20 +619,29 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(BG)
                 .inner_margin(egui::Margin::same(0)))
             .show(ui, |ui| {
-            // ---- top bar: black, logo left, tabs center,
-            // search + settings right ----
+            // ---- top bar: black, logo left, search + settings
+            // + caption buttons right. Exact widths, zero item
+            // spacing: the old estimate overflowed the frame and
+            // pushed caption hit-rects off the window edge, worse
+            // at smaller sizes. Search shrinks first; caption
+            // buttons never move or clip.
             egui::Frame::new().fill(egui::Color32::BLACK)
                 .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.horizontal(|ui| {
+                    let bar_w = ui.available_width();
                     #[cfg(target_os = "macos")]
-                    ui.add_space(64.0); // traffic lights
+                    let lights_w = 64.0;
+                    #[cfg(not(target_os = "macos"))]
+                    let lights_w = 0.0;
+                    if lights_w > 0.0 { ui.add_space(lights_w); }
                     let logo = ui.add(egui::Label::new(
                         egui::RichText::new("LAUNCHING REALITY")
                             .font(title_font_id(&ctx))
                             .color(egui::Color32::WHITE))
                         .sense(egui::Sense::click_and_drag()));
+                    self.reg_hit("logo", logo.rect);
                     if logo.drag_started() {
                         ctx.send_viewport_cmd(
                             egui::ViewportCommand::StartDrag);
@@ -476,133 +652,158 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(
                             egui::ViewportCommand::Maximized(!max));
                     }
-                    let total = ui.available_width();
-                    let search_w = 340.0;
                     #[cfg(target_os = "windows")]
-                    let right_w = search_w + 44.0 + 3.0 * 52.0;
+                    let caption_w = 3.0 * 46.0;
                     #[cfg(not(target_os = "windows"))]
-                    let right_w = search_w + 44.0;
-                    title_drag(ui, &ctx,
-                        (total - right_w).max(12.0));
+                    let caption_w = 0.0;
+                    let gear_w = 36.0;
+                    let fixed = lights_w + logo.rect.width()
+                        + gear_w + caption_w + 24.0;
+                    let search_w = (bar_w - fixed - 40.0)
+                        .clamp(110.0, 340.0);
+                    let drag_w = (bar_w - fixed - search_w).max(0.0);
+                    title_drag(ui, &ctx, drag_w);
+                    ui.add_space(8.0);
                     let search = egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Search apps        Ctrl+K")
                         .desired_width(search_w);
-                    let resp = ui.add(search);
+                    let resp = ui.add_sized(
+                        egui::vec2(search_w, 32.0), search);
+                    self.reg_hit("search", resp.rect);
                     if self.search_focus {
                         resp.request_focus();
                         self.search_focus = false;
                     }
-                    if checking { ui.spinner(); }
-                    let gear = egui::Button::new(
-                        egui::RichText::new("⚙").size(16.0))
-                        .fill(egui::Color32::BLACK)
-                        .stroke(egui::Stroke::new(1.0, BORDER))
-                        .corner_radius(2.0)
-                        .min_size(egui::vec2(36.0, 32.0));
-                    if ui.add(gear).on_hover_text(format!(
-                        "Settings · v{}", catalog::VERSION)).clicked() {
+                    ui.add_space(8.0);
+                    let gear = icon_button(ui, "gear",
+                        &format!("Settings · v{}", catalog::VERSION));
+                    self.reg_hit("settings-gear", gear.rect);
+                    if gear.clicked() {
                         self.show_settings = !self.show_settings;
                     }
                     #[cfg(target_os = "windows")]
                     {
+                        ui.add_space(8.0);
                         let maximized = ctx.input(|i| i.viewport()
                             .maximized.unwrap_or(false));
-                        for (glyph, hover) in
-                            [("─", "Minimize"),
-                             (if maximized { "❐" } else { "□" },
-                              if maximized { "Restore" } else { "Maximize" }),
-                             ("✕", "Close to tray")] {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(glyph).size(13.0))
-                                .fill(egui::Color32::BLACK)
-                                .stroke(egui::Stroke::new(0.0,
-                                    egui::Color32::TRANSPARENT))
-                                .min_size(egui::vec2(44.0, 32.0));
-                            if ui.add(btn).on_hover_text(hover).clicked() {
-                                match glyph {
-                                    "─" => ctx.send_viewport_cmd(
-                                        egui::ViewportCommand::Minimized(true)),
-                                    "✕" => ctx.send_viewport_cmd(
-                                        egui::ViewportCommand::Close),
-                                    _ => ctx.send_viewport_cmd(
-                                        egui::ViewportCommand::Maximized(
-                                            !maximized)),
-                                }
-                            }
+                        let min = caption_button(ui, "min", "Minimize");
+                        self.reg_hit("caption-min", min.rect);
+                        if min.clicked() {
+                            ctx.send_viewport_cmd(
+                                egui::ViewportCommand::Minimized(true));
+                        }
+                        let maxb = caption_button(ui,
+                            if maximized { "restore" } else { "max" },
+                            if maximized { "Restore" } else { "Maximize" });
+                        self.reg_hit("caption-max", maxb.rect);
+                        if maxb.clicked() {
+                            ctx.send_viewport_cmd(
+                                egui::ViewportCommand::Maximized(!maximized));
+                        }
+                        let close = caption_button(ui, "close",
+                            "Close to tray");
+                        self.reg_hit("caption-close", close.rect);
+                        if close.clicked() {
+                            ctx.send_viewport_cmd(
+                                egui::ViewportCommand::Close);
                         }
                     }
                 });
             });
             ui.separator();
-            // ---- filter row ----
+            // ---- filter row: exact widths so the right cluster
+            // (sort/refresh/view) never overlaps filters at
+            // narrow sizes; filter buttons shrink first.
             egui::Frame::new().fill(BG)
                 .inner_margin(egui::Margin::symmetric(16, 8))
                 .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.horizontal(|ui| {
-                    for (f, label) in [(Filter::All, "All apps"),
+                    let row_w = ui.available_width();
+                    let sort_w = 150.0;
+                    let right_w = sort_w + 8.0 + 36.0 + 8.0 + 36.0;
+                    let btn_w = ((row_w - right_w - 16.0 - 4.0 * 8.0)
+                        / 5.0).clamp(58.0, 96.0);
+                    for (i, (f, label)) in [(Filter::All, "All apps"),
                                        (Filter::Installed, "Installed"),
                                        (Filter::Updates, "Updates"),
                                        (Filter::PhoneWeb, "Phone & web"),
-                                       (Filter::Hidden, "Hidden")] {
-                        let selected = self.filter == f;
+                                       (Filter::Hidden, "Hidden")]
+                        .iter().enumerate() {
+                        if i > 0 { ui.add_space(8.0); }
+                        let selected = self.filter == *f;
                         let btn = egui::Button::new(
-                            egui::RichText::new(label).size(12.5)
+                            egui::RichText::new(*label).size(12.5)
                                 .color(if selected {
                                     egui::Color32::WHITE } else { MUTED }))
                             .fill(if selected {
                                 egui::Color32::from_rgb(0x14, 0x1c, 0x2c)
                             } else { BG })
                             .stroke(egui::Stroke::new(1.0, BORDER))
-                            .min_size(egui::vec2(96.0, 28.0));
-                        if ui.add(btn).clicked() { self.filter = f; }
+                            .corner_radius(2.0)
+                            .min_size(egui::vec2(btn_w, 28.0));
+                        let resp = ui.add_sized(
+                            egui::vec2(btn_w, 28.0), btn);
+                        self.reg_hit(&format!("filter-{label}"), resp.rect);
+                        if resp.clicked() { self.filter = *f; }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(
-                        egui::Align::Center), |ui| {
-                        let toggle = egui::Button::new(
-                            egui::RichText::new(if prefs.list_view {
-                                "▦" } else { "☰" }).size(15.0))
-                            .fill(BG)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(2.0)
-                            .min_size(egui::vec2(36.0, 28.0));
-                        if ui.add(toggle).on_hover_text(if prefs.list_view {
-                            "Grid view" } else { "List view" }).clicked() {
-                            self.save_pref(|p| p.list_view = !p.list_view);
-                        }
-                        let refresh = egui::Button::new(
-                            egui::RichText::new("⟳").size(15.0))
-                            .fill(BG)
-                            .stroke(egui::Stroke::new(1.0, BORDER))
-                            .corner_radius(2.0)
-                            .min_size(egui::vec2(36.0, 28.0));
-                        if ui.add(refresh).on_hover_text("Check now")
-                            .clicked() {
+                    let used = 5.0 * btn_w + 4.0 * 8.0;
+                    ui.add_space((row_w - used - right_w).max(8.0));
+                    let sorts = [
+                        ("installed", "Installed"),
+                        ("name-asc", "Name A–Z"),
+                        ("name-desc", "Name Z–A"),
+                        ("recent", "Recently updated"),
+                        ("frequent", "Frequently used"),
+                        ("not-installed", "Not installed"),
+                    ];
+                    let cur = sorts.iter()
+                        .find(|(k, _)| *k == prefs.sort)
+                        .map(|(_, l)| *l).unwrap_or("Installed");
+                    let combo = egui::ComboBox::from_id_salt("sort")
+                        .selected_text(
+                            egui::RichText::new(cur).size(13.0))
+                        .width(sort_w)
+                        .show_ui(ui, |ui| {
+                            for (key, label) in sorts {
+                                if ui.selectable_label(
+                                    prefs.sort == key, label).clicked() {
+                                    self.save_pref(|p|
+                                        p.sort = key.to_string());
+                                    diag::log(format!("sort -> {key}"));
+                                }
+                            }
+                        });
+                    self.reg_hit("sort-dropdown", combo.response.rect);
+                    ui.add_space(8.0);
+                    let refresh = icon_button(ui, "refresh",
+                        "Check now");
+                    self.reg_hit("refresh", refresh.rect);
+                    if refresh.clicked() {
+                        // Debounce: bursts of clicks (or a click
+                        // while a pass runs) must not queue passes.
+                        let recent = self.last_refresh_click
+                            .map(|t| t.elapsed()
+                                < std::time::Duration::from_secs(2))
+                            .unwrap_or(false);
+                        if checking || recent {
+                            diag::log(format!(
+                                "refresh click debounced (checking={checking} recent={recent})"));
+                        } else {
+                            self.last_refresh_click =
+                                Some(std::time::Instant::now());
                             let _ = self.cmd.send(Cmd::CheckNow);
                         }
-                        let sorts = [
-                            ("installed", "Installed"),
-                            ("name-asc", "Name A–Z"),
-                            ("name-desc", "Name Z–A"),
-                            ("recent", "Recently updated"),
-                            ("frequent", "Frequently used"),
-                            ("not-installed", "Not installed"),
-                        ];
-                        let cur = sorts.iter()
-                            .find(|(k, _)| *k == prefs.sort)
-                            .map(|(_, l)| *l).unwrap_or("Installed");
-                        egui::ComboBox::from_id_salt("sort")
-                            .selected_text(cur)
-                            .show_ui(ui, |ui| {
-                                for (key, label) in sorts {
-                                    if ui.selectable_label(
-                                        prefs.sort == key, label).clicked() {
-                                        self.save_pref(|p|
-                                            p.sort = key.to_string());
-                                        diag::log(format!("sort -> {key}"));
-                                    }
-                                }
-                            });
-                    });
+                    }
+                    ui.add_space(8.0);
+                    let toggle = icon_button(ui,
+                        if prefs.list_view { "grid" } else { "list" },
+                        if prefs.list_view { "Grid view" }
+                        else { "List view" });
+                    self.reg_hit("view-toggle", toggle.rect);
+                    if toggle.clicked() {
+                        self.save_pref(|p| p.list_view = !p.list_view);
+                    }
                 });
             });
 
@@ -672,17 +873,44 @@ impl eframe::App for App {
                     let resp = egui::Area::new(egui::Id::new(
                         ("resize", dir as u8)))
                         .fixed_pos(r.min)
-                        .order(egui::Order::Foreground)
+                        // Background: foreground resize strips
+                        // stole clicks from caption/card buttons
+                        // at the window edges.
+                        .order(egui::Order::Background)
                         .interactable(true)
                         .show(&ctx, |ui| {
                             ui.allocate_rect(r, egui::Sense::drag())
                         }).inner;
                     if resp.drag_started() {
+                        diag::log(format!(
+                            "resize drag {dir:?} rect ({:.0},{:.0})-({:.0},{:.0}) window {:.0}x{:.0} scale {:.2}",
+                            r.min.x, r.min.y, r.max.x, r.max.y,
+                            rect.width(), rect.height(),
+                            ctx.pixels_per_point()));
                         ctx.send_viewport_cmd(
                             egui::ViewportCommand::BeginResize(dir));
                     }
                 }
             }
+        }
+        // Window size/scale changes: log with the title/filter
+        // hit rects so alignment at each size is on record.
+        {
+            let rect = ctx.content_rect();
+            let cur = (rect.size(), ctx.pixels_per_point(),
+                ctx.input(|i| i.viewport().maximized.unwrap_or(false)));
+            if self.last_window != Some(cur) {
+                self.last_window = Some(cur);
+                let rects: Vec<String> = self.hit_rects.iter()
+                    .filter(|(l, _)| !l.starts_with("card:"))
+                    .map(|(l, r)| format!(
+                        "{l} ({:.0},{:.0})-({:.0},{:.0})",
+                        r.min.x, r.min.y, r.max.x, r.max.y)).collect();
+                diag::log(format!(
+                    "window {:.0}x{:.0} scale {:.2} maximized={} buttons: {}",
+                    cur.0.x, cur.0.y, cur.1, cur.2, rects.join("; ")));
+            }
+            self.prev_hit_rects = self.hit_rects.clone();
         }
         if let Some(repo) = self.detail.clone() {
             if let Some(app) = apps.iter().find(|a| a.repo == repo) {
@@ -1048,11 +1276,15 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
                             let (label, color) = if app.update_needed {
-                                (format!("Update · {} → {}",
-                                    if app.installed_version.is_empty() {
-                                        "?".into()
-                                    } else { app.installed_version.clone() },
-                                    app.version),
+                                // No bare "?": some installers
+                                // record no version anywhere.
+                                (if app.installed_version.is_empty() {
+                                    format!("Update available · {}",
+                                        app.version)
+                                } else {
+                                    format!("Update · {} → {}",
+                                        app.installed_version, app.version)
+                                },
                                  egui::Color32::from_rgb(0xf0, 0xb4, 0x29))
                             } else if app.installed {
                                 (format!("Current Version · {}",
@@ -1103,23 +1335,41 @@ impl App {
                     };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let size_w = if show_size && !app.size_label().is_empty() {
-                        ui.allocate_ui_with_layout(egui::vec2(68.0, 38.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.label(egui::RichText::new(format!(
-                                    "↓ {}", app.size_label()))
-                                    .size(12.0).color(MUTED));
-                            });
-                        68.0
-                    } else { 0.0 };
+                    // Measure the size text and reserve exactly
+                    // that + gap: the fixed 68px slot was narrower
+                    // than the rendered text, so the button painted
+                    // over its tail ("11.3 MB" clipped).
+                    let size_text = if show_size
+                        && !app.size_label().is_empty() {
+                        format!("↓ {}", app.size_label())
+                    } else { String::new() };
+                    let size_w = if size_text.is_empty() { 0.0 } else {
+                        let text_w = ui.fonts_mut(|f| f.layout_no_wrap(
+                            size_text.clone(),
+                            egui::FontId::proportional(12.0), MUTED)
+                            .size().x);
+                        let reserve = text_w.ceil() + 12.0;
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(reserve, 38.0),
+                            egui::Sense::hover());
+                        ui.painter().text(
+                            egui::pos2(rect.min.x, rect.center().y),
+                            egui::Align2::LEFT_CENTER, &size_text,
+                            egui::FontId::proportional(12.0), MUTED);
+                        reserve
+                    };
+                    let btn_w = (inner - size_w).max(80.0);
                     let btn = egui::Button::new(
                         egui::RichText::new(label).size(14.0))
                         .fill(fill)
                         .stroke(egui::Stroke::new(1.0, BORDER))
                         .corner_radius(2.0)
-                        .min_size(egui::vec2(inner - size_w, 38.0));
-                    if ui.add(btn).clicked() {
+                        .min_size(egui::vec2(btn_w, 38.0));
+                    let resp = ui.add_sized(
+                        egui::vec2(btn_w, 38.0), btn);
+                    self.reg_hit(&format!("card:{}:{label}", app.repo),
+                        resp.rect);
+                    if resp.clicked() {
                         if app.platform_asset().is_some() {
                             if app.installed && !app.update_needed {
                                 if app.is_self() {
