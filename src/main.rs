@@ -1688,16 +1688,25 @@ impl App {
                     .size(11.5).color(MUTED));
             });
             ui.add_space(8.0);
-            ui.checkbox(&mut new_prefs.start_with_windows,
-                "Start with Windows");
-            ui.checkbox(&mut new_prefs.boot_minimized,
-                "Boot minimized to the tray");
-            ui.checkbox(&mut new_prefs.server_mode,
-                "Server mode (quiet: checks every 30 minutes)");
-            ui.label(egui::RichText::new(
+            #[cfg(target_os = "macos")]
+            let (start_label, boot_label, hide_note) = (
+                "Start at login",
+                "Boot minimized to the menu bar",
+                "Closing the window hides to the menu bar. Updates keep \
+                 installing in the background, this launcher included. \
+                 Quit lives on the menu bar icon's menu.");
+            #[cfg(not(target_os = "macos"))]
+            let (start_label, boot_label, hide_note) = (
+                "Start with Windows",
+                "Boot minimized to the tray",
                 "Closing the window hides to the tray. Updates keep \
                  installing in the background, this launcher included. \
-                 Quit lives on the tray icon's right-click menu.")
+                 Quit lives on the tray icon's right-click menu.");
+            ui.checkbox(&mut new_prefs.start_with_windows, start_label);
+            ui.checkbox(&mut new_prefs.boot_minimized, boot_label);
+            ui.checkbox(&mut new_prefs.server_mode,
+                "Server mode (quiet: checks every 30 minutes)");
+            ui.label(egui::RichText::new(hide_note)
                 .size(11.0).color(MUTED));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
