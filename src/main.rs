@@ -1529,6 +1529,9 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "macos")]
     {
         viewport = viewport
+            // title_shown is separate from titlebar_shown in egui:
+            // without it the native title text draws over the tabs.
+            .with_title_shown(false)
             .with_titlebar_shown(false)
             .with_titlebar_buttons_shown(true)
             .with_fullsize_content_view(true);
