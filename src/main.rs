@@ -804,32 +804,40 @@ impl eframe::App for App {
                     // Wordmark with the app icon's launch
                     // chevrons integrated before the text.
                     let title_font = title_font_id(&ctx);
-                    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(
-                        "LAUNCHING REALITY".into(),
-                        title_font.clone(), egui::Color32::WHITE)
-                        .size().x);
+                    let measure = |ui: &mut egui::Ui, t: &str| {
+                        ui.fonts_mut(|f| f.layout_no_wrap(
+                            t.into(), title_font.clone(),
+                            egui::Color32::WHITE).size().x)
+                    };
+                    let l_w = measure(ui, "L");
+                    let rest_w = measure(ui, "UNCHING REALITY");
+                    let a_w = 15.0;
                     let (logo_rect, logo) = ui.allocate_exact_size(
-                        egui::vec2(text_w + 28.0, 32.0),
+                        egui::vec2(l_w + a_w + rest_w, 32.0),
                         egui::Sense::click_and_drag());
                     {
+                        // The A in LAUNCHING is the icon's
+                        // stacked chevrons (cyan upper, white
+                        // lower), pointing up like the icon.
                         let painter = ui.painter();
                         let cy = logo_rect.center().y;
-                        // Two chevrons stacked pointing up,
-                        // matching the app icon orientation:
-                        // cyan upper, white lower.
-                        for (dy, col) in [(-5.0, CYAN),
-                            (4.0, egui::Color32::WHITE)] {
-                            let x = logo_rect.min.x;
+                        painter.text(
+                            egui::pos2(logo_rect.min.x, cy),
+                            egui::Align2::LEFT_CENTER, "L",
+                            title_font.clone(), egui::Color32::WHITE);
+                        let ax = logo_rect.min.x + l_w;
+                        for (dy, col) in [(-4.5, CYAN),
+                            (3.5, egui::Color32::WHITE)] {
                             painter.add(egui::Shape::line(vec![
-                                egui::pos2(x + 2.0, cy + dy + 5.0),
-                                egui::pos2(x + 11.0, cy + dy - 4.0),
-                                egui::pos2(x + 20.0, cy + dy + 5.0),
-                            ], egui::Stroke::new(3.2, col)));
+                                egui::pos2(ax + 1.0, cy + dy + 6.0),
+                                egui::pos2(ax + a_w / 2.0, cy + dy - 5.0),
+                                egui::pos2(ax + a_w - 1.0, cy + dy + 6.0),
+                            ], egui::Stroke::new(2.6, col)));
                         }
                         painter.text(
-                            egui::pos2(logo_rect.min.x + 28.0, cy),
+                            egui::pos2(ax + a_w, cy),
                             egui::Align2::LEFT_CENTER,
-                            "LAUNCHING REALITY", title_font,
+                            "UNCHING REALITY", title_font,
                             egui::Color32::WHITE);
                     }
                     self.reg_hit("logo", logo.rect);
