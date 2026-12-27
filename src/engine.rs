@@ -1304,7 +1304,15 @@ fn redetect_local(shared: &SharedState) {
     detect_all(&mut apps);
     for (a, b) in apps.iter_mut().zip(busy) {
         assess(a, &mut tracked);
-        a.busy = b;
+        // Stale deferred state must not survive a re-detect
+        // that says no update is needed anymore.
+        a.busy = if !a.update_needed
+            && b.starts_with("Update deferred") {
+            diag::log(format!(
+                "redetect {}: clearing stale deferred state",
+                a.name));
+            String::new()
+        } else { b };
     }
     save_tracked(&tracked);
     if let Ok(mut s) = shared.lock() { s.apps = apps; }
@@ -1463,24 +1471,94 @@ fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
     }
 }
 
-/// Terminate every process matching the app exe name (not us).
-/// Returns how many were signalled.
-fn close_processes(exe_path: &str) -> usize {
+/// Kill the app's whole process tree: roots matching the exe
+/// (name or full path), plus every descendant (tray/watchdog
+/// children respawn the parent otherwise). Children first,
+/// repeated rounds for respawns. Logs every pid. Returns true
+/// when no matching process remains and the exe is unlocked.
+fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
     let name = PathBuf::from(exe_path).file_name()
-        .map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if name.is_empty() { return 0; }
-    let mut sys = sysinfo::System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.is_empty() { return true; }
     let my_pid = std::process::id();
-    let mut n = 0;
-    for p in sys.processes().values() {
-        if p.pid().as_u32() != my_pid
-            && p.name().to_string_lossy().to_lowercase() == name
-            && p.kill() {
-            n += 1;
+    for round in 0..20 {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let procs: Vec<(u32, Option<u32>, String, String)> =
+            sys.processes().values().map(|p| (
+                p.pid().as_u32(),
+                p.parent().map(|x| x.as_u32()),
+                p.name().to_string_lossy().to_lowercase(),
+                p.exe().map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default(),
+            )).collect();
+        let mut targets: Vec<u32> = procs.iter()
+            .filter(|(pid, _, n, exe)| *pid != my_pid
+                && (*n == name
+                    || *exe == exe_path.to_lowercase()))
+            .map(|(pid, _, _, _)| *pid).collect();
+        // Descendants of roots, transitively.
+        let mut frontier = targets.clone();
+        while let Some(parent) = frontier.pop() {
+            for (pid, ppid, _, _) in &procs {
+                if *ppid == Some(parent) && *pid != my_pid
+                    && !targets.contains(pid) {
+                    targets.push(*pid);
+                    frontier.push(*pid);
+                }
+            }
+        }
+        if targets.is_empty() {
+            diag::log(format!(
+                "force update {app_name}: process tree gone \
+                 after {round} round(s)"));
+            break;
+        }
+        diag::log(format!(
+            "force update {app_name}: kill round {round} pids={targets:?}"));
+        // Children first so watchdogs die before parents.
+        targets.reverse();
+        for pid in &targets {
+            if let Some(p) = sys.process(sysinfo::Pid::from_u32(*pid)) {
+                let ok = p.kill();
+                diag::log(format!(
+                    "force update {app_name}: kill pid={pid} \
+                     name={} ok={ok}",
+                    p.name().to_string_lossy()));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    if process_running(exe_path) {
+        diag::log(format!(
+            "force update {app_name}: still running after kill tree"));
+        return false;
+    }
+    // Verify the exe is unlocked (installer can replace it):
+    // opening for write without truncating fails on Windows
+    // while a process holds the image.
+    for attempt in 0..25 {
+        match std::fs::OpenOptions::new().write(true)
+            .open(exe_path) {
+            Ok(_) => {
+                diag::log(format!(
+                    "force update {app_name}: exe unlocked \
+                     (attempt {attempt})"));
+                return true;
+            }
+            Err(e) => {
+                if attempt == 24 {
+                    diag::log(format!(
+                        "force update {app_name}: exe still \
+                         locked: {e}"));
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(200));
+            }
         }
     }
-    n
+    false
 }
 
 /// Force update a deferred (running) app: close it, install,
@@ -1493,14 +1571,7 @@ fn force_update(shared: &SharedState, repo: &str) {
     let was_running = process_running(&app.exe_path);
     if was_running {
         set_busy(shared, repo, "Closing…");
-        let n = close_processes(&app.exe_path);
-        diag::log(format!(
-            "force update {}: closed {n} process(es)", app.name));
-        for _ in 0..50 {
-            if !process_running(&app.exe_path) { break; }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if process_running(&app.exe_path) {
+        if !kill_process_tree(&app.exe_path, &app.name) {
             set_busy(shared, repo, "Update deferred (in use)");
             set_status(shared, format!(
                 "{} would not close — update still deferred",
@@ -1509,6 +1580,18 @@ fn force_update(shared: &SharedState, repo: &str) {
         }
     }
     manual_install(shared, repo, None);
+    // Clear any deferred state and re-detect so the card
+    // reflects the install, not the pre-force snapshot.
+    set_busy(shared, repo, "");
+    redetect_local(shared);
+    if let Some(a) = shared.lock().ok().and_then(|s|
+        s.apps.iter().find(|a| a.repo == repo).cloned()) {
+        diag::log(format!(
+            "force update {}: post-install installed={} \
+             version={} update_needed={} busy={:?}",
+            a.name, a.installed, a.installed_version,
+            a.update_needed, a.busy));
+    }
     if was_running {
         // Reopen with the fresh exe path after install.
         let fresh = shared.lock().ok().and_then(|s| {

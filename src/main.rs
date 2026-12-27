@@ -1198,6 +1198,98 @@ impl eframe::App for App {
     }
 }
 
+
+/// Minimal markdown for release notes: headings, **bold**,
+/// `code`, - bullets, [text](url). No raw ** in the UI.
+fn render_markdown(ui: &mut egui::Ui, text: &str) {
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() { ui.add_space(4.0); continue; }
+        let (size, strong, body) =
+            if let Some(h) = line.strip_prefix("### ") {
+                (13.0, true, h)
+            } else if let Some(h) = line.strip_prefix("## ") {
+                (14.0, true, h)
+            } else if let Some(h) = line.strip_prefix("# ") {
+                (15.0, true, h)
+            } else if let Some(b) = line.trim_start()
+                .strip_prefix("- ").or_else(||
+                    line.trim_start().strip_prefix("* ")) {
+                (12.0, false, b)
+            } else { (12.0, false, line.trim_start()) };
+        let bullet = line.trim_start().starts_with("- ")
+            || line.trim_start().starts_with("* ");
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = ui.available_width();
+        let fmt = |bold: bool, code: bool| egui::TextFormat {
+            font_id: egui::FontId::proportional(size),
+            color: if code { CYAN } else {
+                egui::Color32::from_rgb(0xc4, 0xcf, 0xdd) },
+            ..Default::default()
+        };
+        if bullet {
+            job.append("•  ", 0.0, fmt(false, false));
+        }
+        // Split **bold** and `code` segments.
+        let mut rest = body;
+        loop {
+            let bold_at = rest.find("**");
+            let code_at = rest.find('`');
+            let (at, marker, is_bold) = match (bold_at, code_at) {
+                (Some(b), Some(c)) if c < b => (c, "`", false),
+                (Some(b), _) => (b, "**", true),
+                (None, Some(c)) => (c, "`", false),
+                (None, None) => {
+                    job.append(&strip_links(rest), 0.0,
+                        fmt(strong, false));
+                    break;
+                }
+            };
+            if at > 0 {
+                job.append(&strip_links(&rest[..at]), 0.0,
+                    fmt(strong, false));
+            }
+            let after = &rest[at + marker.len()..];
+            if let Some(end) = after.find(marker) {
+                let seg = &after[..end];
+                let mut f = fmt(true, !is_bold);
+                if is_bold || strong {
+                    f.font_id = egui::FontId::proportional(size);
+                    // egui has no bold family by default here;
+                    // brighten + slightly larger reads as bold.
+                    f.color = egui::Color32::WHITE;
+                }
+                job.append(&strip_links(seg), 0.0, f);
+                rest = &after[end + marker.len()..];
+            } else {
+                job.append(&strip_links(after), 0.0,
+                    fmt(strong, false));
+                break;
+            }
+        }
+        ui.label(job);
+    }
+}
+
+fn strip_links(s: &str) -> String {
+    // [text](url) -> text
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        if let Some(close) = rest[open..].find("](") {
+            if let Some(end) = rest[open + close..].find(')') {
+                out.push_str(&rest[..open]);
+                out.push_str(&rest[open + 1..open + close]);
+                rest = &rest[open + close + end + 1..];
+                continue;
+            }
+        }
+        break;
+    }
+    out.push_str(rest);
+    out
+}
+
 impl App {
     fn save_pref<F: FnOnce(&mut engine::Prefs)>(&self, f: F) {
         if let Ok(mut s) = self.shared.lock() {
@@ -1620,8 +1712,11 @@ impl App {
                                 ui.add_space(4.0);
                                 ui.separator();
                                 ui.add_space(4.0);
+                                // Phone/web (QR) apps have no
+                                // local install to auto-update.
                                 let mut auto = prefs.auto_for(&app.repo);
-                                if ui.checkbox(&mut auto,
+                                if app.platform_asset().is_some()
+                                    && ui.checkbox(&mut auto,
                                     "Automatic updates").changed() {
                                     let repo = app.repo.clone();
                                     self.save_pref(|p| {
@@ -1906,7 +2001,9 @@ impl App {
                     engine::open_url(&app.html_url);
                 }
                 let mut auto = prefs.auto_for(&app.repo);
-                if ui.checkbox(&mut auto, "Automatic updates").changed() {
+                if app.platform_asset().is_some()
+                    && ui.checkbox(&mut auto,
+                        "Automatic updates").changed() {
                     if let Ok(mut s) = self.shared.lock() {
                         s.prefs.auto_update.insert(app.repo.clone(), auto);
                         engine::save_prefs(&s.prefs);
@@ -1938,8 +2035,7 @@ impl App {
                     .size(13.0).strong());
                 egui::ScrollArea::vertical().max_height(220.0)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(
-                            app.notes.trim()).size(12.0));
+                        render_markdown(ui, app.notes.trim());
                     });
             }
         });
