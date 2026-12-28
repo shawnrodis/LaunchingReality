@@ -203,6 +203,86 @@ fn clear_force_backoff(repo: &str) {
         }
     }
 }
+// ---- install attempt backoff (per fingerprint) ----
+// A failed landed verification (or installer error) on an
+// automatic pass must never reinstall the same fingerprint
+// every pass — field 2026-12-28 looped the same 4 apps
+// with UAC prompts pass after pass. The attempt is
+// persisted per repo+fingerprint: automatic passes skip
+// that exact fingerprint for 24h, a new fingerprint
+// retries at once, and manual/force/remote installs are
+// never gated (explicit intent), they just record/clear
+// the attempt by their own outcome.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InstallAttempt {
+    fingerprint: String,
+    attempts: u32,
+    last_epoch: u64,
+    until_epoch: u64,
+    reason: String,
+}
+const ATTEMPT_BACKOFF_SECS: u64 = 24 * 3600;
+fn install_attempts_path() -> PathBuf {
+    diag::app_dir().join("install-attempts.json")
+}
+fn load_install_attempts() -> HashMap<String, InstallAttempt> {
+    std::fs::read_to_string(install_attempts_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn save_install_attempts(m: &HashMap<String, InstallAttempt>) {
+    let _ = remote::write_json_atomic(
+        &install_attempts_path(), m);
+}
+/// Pure gate: same fingerprint inside its backoff window.
+fn attempt_backoff_active(entry: &InstallAttempt,
+                          fingerprint: &str, now: u64) -> bool {
+    entry.fingerprint == fingerprint && now < entry.until_epoch
+}
+/// Pure attempt accounting: same fingerprint increments,
+/// a new fingerprint starts at 1. Returns the entry to store.
+fn next_attempt(prev: Option<&InstallAttempt>,
+                fingerprint: &str, reason: &str, now: u64)
+    -> InstallAttempt {
+    let attempts = prev
+        .filter(|e| e.fingerprint == fingerprint)
+        .map(|e| e.attempts + 1).unwrap_or(1);
+    InstallAttempt {
+        fingerprint: fingerprint.to_string(),
+        attempts,
+        last_epoch: now,
+        until_epoch: now + ATTEMPT_BACKOFF_SECS,
+        reason: reason.to_string(),
+    }
+}
+fn record_install_attempt(repo: &str, fingerprint: &str,
+                          reason: &str) {
+    if fingerprint.is_empty() { return; }
+    let mut all = load_install_attempts();
+    let entry = next_attempt(all.get(repo), fingerprint,
+                             reason, now_epoch());
+    diag::log(format!(
+        "install attempt recorded repo={repo} attempts={} backoff_hours=24 until_epoch={} reason={reason} fingerprint={}",
+        entry.attempts, entry.until_epoch,
+        diag::fingerprint_short(fingerprint)));
+    all.insert(repo.to_string(), entry);
+    save_install_attempts(&all);
+}
+fn clear_install_attempt(repo: &str) {
+    let mut all = load_install_attempts();
+    if all.remove(repo).is_some() {
+        save_install_attempts(&all);
+        diag::log(format!(
+            "install attempt cleared repo={repo} (landed)"));
+    }
+}
+fn active_install_attempt(repo: &str, fingerprint: &str)
+    -> Option<InstallAttempt> {
+    load_install_attempts().get(repo).cloned()
+        .filter(|e| attempt_backoff_active(
+            e, fingerprint, now_epoch()))
+}
+
 // ---- last-updated record (tile timestamp) ----
 // repo -> epoch secs Launching Reality last verified an
 // install of that app landed on this machine. Written only
@@ -859,12 +939,60 @@ fn run_captured(context: &str, program: &str, args: &[String])
     Ok(out)
 }
 
+// ---- detection cache (within a pass) ----
+// One check pass re-detects after every install plus at
+// the end, and each detect_all used to spawn ~10 reg /
+// powershell processes per app (uninstall hives, per-app
+// Software keys, exe version resource, shortcut target).
+// Results are cached on this thread for 120s and
+// invalidated the moment an installer/uninstaller exits,
+// so post-install re-detection always reads fresh
+// registry state while repeat detects in the same pass
+// spawn nothing. Exe version-resource entries are keyed
+// by exe size+mtime, so a replaced exe misses naturally.
+thread_local! {
+    static DETECT_CACHE: std::cell::RefCell<
+        HashMap<String, (std::time::Instant, String)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+const DETECT_CACHE_TTL_SECS: u64 = 120;
+fn detect_cache_get(key: &str) -> Option<String> {
+    DETECT_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        match map.get(key) {
+            Some((at, v)) if at.elapsed().as_secs()
+                < DETECT_CACHE_TTL_SECS => Some(v.clone()),
+            Some(_) => { map.remove(key); None }
+            None => None,
+        }
+    })
+}
+fn detect_cache_put(key: &str, value: String) {
+    DETECT_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 512 { map.clear(); }
+        map.insert(key.to_string(),
+                   (std::time::Instant::now(), value));
+    });
+}
+/// Drop cached detection after anything that changes what
+/// detection would find (installer/uninstaller exit).
+fn invalidate_detect_cache() {
+    DETECT_CACHE.with(|c| c.borrow_mut().clear());
+}
+
 #[cfg(target_os = "windows")]
 fn reg_query(key: &str) -> String {
-    run_captured("detect:reg-query", "reg",
+    let cache_key = format!("reg:{key}");
+    if let Some(v) = detect_cache_get(&cache_key) {
+        return v;
+    }
+    let out = run_captured("detect:reg-query", "reg",
         &["query".into(), key.into(), "/s".into()])
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    detect_cache_put(&cache_key, out.clone());
+    out
 }
 
 /// Split one `reg query` value line into (name, value),
@@ -933,6 +1061,17 @@ fn strip_quotes_path(s: &str) -> String {
 /// Version from the exe's version resource, if it has one.
 #[cfg(target_os = "windows")]
 fn exe_file_version(exe: &str) -> String {
+    // Keyed by size+mtime: a replaced exe misses naturally.
+    let stamp = std::fs::metadata(exe).map(|m| format!(
+        "{}:{}", m.len(), m.modified().ok()
+            .and_then(|t| t.duration_since(
+                std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()).unwrap_or(0)))
+        .unwrap_or_default();
+    let cache_key = format!("exe-version:{exe}:{stamp}");
+    if let Some(v) = detect_cache_get(&cache_key) {
+        return v;
+    }
     let esc = exe.replace('\'', "''");
     let out = run_captured("detect:exe-version", "powershell",
         &["-NoProfile".into(), "-NonInteractive".into(),
@@ -944,8 +1083,11 @@ fn exe_file_version(exe: &str) -> String {
     let mut parts: Vec<&str> = v.split('.').collect();
     while parts.len() > 3 && parts.last() == Some(&"0") { parts.pop(); }
     let v = parts.join(".");
-    if v.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
-        && v.contains('.') { v } else { String::new() }
+    let v = if v.chars().next()
+        .map(|c| c.is_ascii_digit()).unwrap_or(false)
+        && v.contains('.') { v } else { String::new() };
+    detect_cache_put(&cache_key, v.clone());
+    v
 }
 
 /// Fill installed_version from version.txt next to the exe, the
@@ -1031,6 +1173,18 @@ fn registry_install_dir(app: &AppInfo) -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn shortcut_target(app: &AppInfo) -> Option<PathBuf> {
+    let cache_key = format!("shortcut:{}", app.repo);
+    if let Some(v) = detect_cache_get(&cache_key) {
+        return (!v.is_empty()).then(|| PathBuf::from(v));
+    }
+    let found = shortcut_target_uncached(app);
+    detect_cache_put(&cache_key, found.as_ref()
+        .map(|p| p.display().to_string()).unwrap_or_default());
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn shortcut_target_uncached(app: &AppInfo) -> Option<PathBuf> {
     let mut links = Vec::new();
     if let Some(d) = dirs::desktop_dir() {
         links.push(d.join(format!("{}.lnk", app.name)));
@@ -1086,7 +1240,11 @@ fn detect_installed_body_common(app: &mut AppInfo,
     app.installed = false;
     app.installed_version.clear();
     app.exe_path.clear();
+    app.detect_source = "none".into();
+    app.registry_display_version.clear();
+    app.registry_install_location.clear();
     if app.is_self() {
+        app.detect_source = "self".into();
         app.installed = true;
         app.installed_version = catalog::VERSION.into();
         app.exe_path = std::env::current_exe()
@@ -1100,7 +1258,9 @@ fn detect_installed_body_common(app: &mut AppInfo,
         // installed=false is correct for them (Toolbox etc.).
         if app.platform_asset().is_none()
             && (app.android.is_some() || !app.web_url.is_empty()) {
-            diag::log(format!(
+            app.detect_source = "phone-web-only".into();
+            diag::log_transition(
+                &format!("detect-source-{}", app.repo), format!(
                 "detect {}: phone/web only, no Windows install",
                 app.name));
             return;
@@ -1118,6 +1278,8 @@ fn detect_installed_body_common(app: &mut AppInfo,
                 app.installed = true;
                 source = "uninstall-registry";
                 app.installed_version = ver.clone();
+                app.registry_display_version = ver.clone();
+                app.registry_install_location = loc.clone();
                 // InstallLocation is often absent; DisplayIcon and
                 // UninstallString still point into the install dir.
                 let mut dirs: Vec<PathBuf> = Vec::new();
@@ -1163,6 +1325,8 @@ fn detect_installed_body_common(app: &mut AppInfo,
                     if p.exists() {
                         app.installed = true;
                         source = "registry-install-dir";
+                        app.registry_install_location =
+                            dir.display().to_string();
                         app.exe_path = p.display().to_string();
                         break;
                     }
@@ -1191,6 +1355,7 @@ fn detect_installed_body_common(app: &mut AppInfo,
                 app.exe_path = p.display().to_string();
             }
         }
+        app.detect_source = source.into();
         diag::log_transition(
             &format!("detect-source-{}", app.repo), format!(
             "detect {}: source={source} installed={} exe={} candidates={:?}",
@@ -1207,6 +1372,9 @@ fn detect_installed_body_common(app: &mut AppInfo,
             let bundle = PathBuf::from(root)
                 .join(format!("{}.app", app.name));
             if bundle.exists() {
+                app.detect_source = "app-bundle".into();
+                app.registry_install_location =
+                    bundle.display().to_string();
                 app.installed = true;
                 app.exe_path = bundle.display().to_string();
                 if let Ok(plist) = std::fs::read_to_string(
@@ -1436,6 +1604,30 @@ struct InstallSnapshot {
     /// When the snapshot was taken (pre-install: the proof
     /// window a fresh installer marker must fall in).
     taken_epoch: u64,
+    // Instrumentation traces at snapshot time.
+    detect_source: String,
+    registry_display_version: String,
+    registry_install_location: String,
+    exe_size: u64,
+    exe_mtime_secs: i64,
+    exe_version_resource: String,
+    /// Recorded fingerprint for this repo at snapshot time
+    /// (before: pre-install record; after: still the old
+    /// record, the new one is written only on proof).
+    tracked_fingerprint: String,
+    tracked_at_install: bool,
+}
+impl InstallSnapshot {
+    fn trace(&self) -> String {
+        format!(
+            "exe={:?} exe_size={} exe_mtime={} exe_version_resource={:?} version={:?} source={} registry_display_version={:?} registry_install_location={:?} tracked_fp={} tracked_at_install={} files={}",
+            self.exe_path, self.exe_size, self.exe_mtime_secs,
+            self.exe_version_resource, self.version,
+            self.detect_source, self.registry_display_version,
+            self.registry_install_location,
+            diag::fingerprint_short(&self.tracked_fingerprint),
+            self.tracked_at_install, self.files.len())
+    }
 }
 
 fn snapshot_dir_for(exe_path: &str) -> PathBuf {
@@ -1508,6 +1700,21 @@ fn capture_install_snapshot(app: &AppInfo) -> InstallSnapshot {
             }
         }
     }
+    let (exe_size, exe_mtime_secs) =
+        std::fs::metadata(&app.exe_path)
+            .map(|m| (m.len(), m.modified().ok()
+                .and_then(|t| t.duration_since(
+                    std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64).unwrap_or(0)))
+            .unwrap_or((0, 0));
+    #[cfg(target_os = "windows")]
+    let exe_version_resource = if app.exe_path
+        .to_lowercase().ends_with(".exe") {
+        exe_file_version(&app.exe_path)
+    } else { String::new() };
+    #[cfg(not(target_os = "windows"))]
+    let exe_version_resource = String::new();
+    let tracked = load_tracked().get(&app.repo).cloned();
     InstallSnapshot {
         installed: app.installed,
         version: app.installed_version.clone(),
@@ -1515,6 +1722,18 @@ fn capture_install_snapshot(app: &AppInfo) -> InstallSnapshot {
         dir: dir.display().to_string(),
         files,
         taken_epoch: now_epoch(),
+        detect_source: app.detect_source.clone(),
+        registry_display_version:
+            app.registry_display_version.clone(),
+        registry_install_location:
+            app.registry_install_location.clone(),
+        exe_size,
+        exe_mtime_secs,
+        exe_version_resource,
+        tracked_fingerprint: tracked.as_ref()
+            .map(|t| t.fingerprint.clone()).unwrap_or_default(),
+        tracked_at_install: tracked
+            .map(|t| t.at_install).unwrap_or(false),
     }
 }
 
@@ -1562,9 +1781,7 @@ fn landed_proof(before: &InstallSnapshot,
         before.version, after_version);
     if !after_installed || after_exe_path.is_empty() {
         return (false, format!(
-            "not installed after installer exit 0: \
-             installed={after_installed} exe={after_exe_path:?} \
-             {versions}"));
+            "not installed after installer exit 0: installed={after_installed} exe={after_exe_path:?} {versions} subchecks[installed_after=false]"));
     }
     let changed = changed_files(before, after);
     // Installer-written markers carry the install time, not
@@ -1586,30 +1803,30 @@ fn landed_proof(before: &InstallSnapshot,
             || !after.files.is_empty());
     let sample: Vec<&str> = changed.iter().take(5)
         .map(|s| s.as_str()).collect();
+    let subchecks = format!(
+        "subchecks[installed_after=true changed_files={} marker_fresh={} version_onto_target={version_landed} fresh_install={fresh_install}]",
+        changed.len(),
+        marker.map(|m| m.to_string())
+            .unwrap_or_else(|| "none".into()));
     if !changed.is_empty() {
         return (true, format!(
-            "files replaced ({} changed: {}) {versions} exe={}",
+            "files replaced ({} changed: {}) {versions} exe={} {subchecks}",
             changed.len(), sample.join(", "), after_exe_path));
     }
     if let Some(name) = marker {
         return (true, format!(
-            "installer marker {name} rewritten at install \
-             time {versions} exe={after_exe_path}"));
+            "installer marker {name} rewritten at install time {versions} exe={after_exe_path} {subchecks}"));
     }
     if version_landed {
         return (true, format!(
-            "detected version moved onto target {versions} \
-             exe={after_exe_path}"));
+            "detected version moved onto target {versions} exe={after_exe_path} {subchecks}"));
     }
     if fresh_install {
         return (true, format!(
-            "fresh install appeared {versions} \
-             exe={after_exe_path}"));
+            "fresh install appeared {versions} exe={after_exe_path} {subchecks}"));
     }
     (false, format!(
-        "installer exited 0 but nothing changed in {} \
-         ({} files, same size/mtime/hash) {versions} \
-         exe={after_exe_path}",
+        "installer exited 0 but nothing changed in {} ({} files, same size/mtime/hash) {versions} exe={after_exe_path} {subchecks}",
         if after.dir.is_empty() { "<no install dir>" }
         else { &after.dir },
         after.files.len()))
@@ -1633,9 +1850,11 @@ fn verify_landed(shared: &SharedState, repo: &str,
         &after_app.installed_version, &after_app.exe_path,
         &after, target_version);
     diag::log(format!(
-        "landed proof {repo}: landed={landed} {reason} \
-         before_exe={:?} before_files={} after_files={}",
-        before.exe_path, before.files.len(), after.files.len()));
+        "landed proof {repo}: landed={landed} {reason}"));
+    diag::log(format!(
+        "landed proof {repo} before: {}", before.trace()));
+    diag::log(format!(
+        "landed proof {repo} after: {}", after.trace()));
     (landed, reason)
 }
 
@@ -2016,15 +2235,29 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
 fn install_from_file(app: &AppInfo, shared: &SharedState,
                      asset: &Asset, file: &PathBuf,
                      version: &str) -> Result<InstallRun, String> {
+    let result = install_from_file_inner(
+        app, shared, asset, file, version);
+    // Whatever the installer did, cached registry/detection
+    // state from before it ran is no longer trustworthy.
+    invalidate_detect_cache();
+    result
+}
+
+fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
+                     asset: &Asset, file: &PathBuf,
+                     version: &str) -> Result<InstallRun, String> {
     diag::log(format!(
-        "install {}: running installer {} v{version} ({} bytes)",
-        app.name, asset.name, asset.size));
+        "install {}: running installer {} v{version} ({} bytes) path={} args=/S elevated_installer={} launcher_elevated={} fingerprint={}",
+        app.name, asset.name, asset.size, file.display(),
+        cfg!(target_os = "windows") && needs_elevation(app),
+        self_elevated(),
+        diag::fingerprint_short(&asset.fingerprint())));
     set_busy(shared, &app.repo, "Installing…");
     let before = capture_install_snapshot(app);
     diag::log(format!(
-        "install {}: pre-install snapshot exe={:?} version={:?} dir={:?} files={}",
-        app.name, before.exe_path, before.version, before.dir,
-        before.files.len()));
+        "install {}: pre-install snapshot {} running_pids={:?}",
+        app.name, before.trace(),
+        matching_pids(&app.exe_path)));
     let run = |self_restart: bool| InstallRun {
         self_restart, before: before.clone() };
     let _ = &run; // used by the Windows/macOS branches
@@ -2579,6 +2812,12 @@ fn set_card_note(shared: &SharedState, repo: &str, note: &str) {
 }
 
 fn uninstall_app(app: &AppInfo) -> Result<(), String> {
+    let result = uninstall_app_inner(app);
+    invalidate_detect_cache();
+    result
+}
+
+fn uninstall_app_inner(app: &AppInfo) -> Result<(), String> {
     diag::log(format!("uninstall {}", app.name));
     #[cfg(target_os = "windows")]
     {
@@ -3464,6 +3703,26 @@ fn check_and_update(shared: &SharedState, force: bool,
             deferred.push(app.name.clone());
             continue;
         }
+        // Failed-verification attempt backoff: never
+        // auto-reinstall the same fingerprint pass after
+        // pass (UAC loop). Manual/force/remote bypass this
+        // gate; a new fingerprint retries at once.
+        if let Some(attempt) =
+            active_install_attempt(&app.repo, &fingerprint) {
+            diag::log_transition(
+                &format!("attempt-backoff-{}", app.repo), format!(
+                "update {} v{} skipped: install attempt backoff attempts={} until_epoch={} reason={} fingerprint={} (manual update can retry)",
+                app.name, app.version, attempt.attempts,
+                attempt.until_epoch, attempt.reason,
+                diag::fingerprint_short(&fingerprint)));
+            set_busy(shared, &app.repo,
+                "Update deferred (install not verified)");
+            decide(&mut decisions, app,
+                "defer:attempt-backoff",
+                Some(attempt.until_epoch));
+            deferred.push(app.name.clone());
+            continue;
+        }
         if !app.is_self() && process_running(&app.exe_path) {
             let fingerprint = app.platform_asset()
                 .map(|a| a.fingerprint()).unwrap_or_default();
@@ -3621,6 +3880,7 @@ fn check_and_update(shared: &SharedState, force: bool,
                 }
                 if landed {
                     updated += 1;
+                    clear_install_attempt(&app.repo);
                     record_last_updated(&app.repo, true);
                     installcache::promote_pending(
                         &installcache::cache_root(), &app.repo);
@@ -3629,6 +3889,11 @@ fn check_and_update(shared: &SharedState, force: bool,
                 } else {
                     installcache::clear_pending(
                         &installcache::cache_root(), &app.repo);
+                    if let Some(asset) = app.platform_asset() {
+                        record_install_attempt(&app.repo,
+                            &asset.fingerprint(),
+                            "install-not-verified");
+                    }
                     failures.push(format!(
                         "{} (install not verified)", app.name));
                 }
@@ -3680,6 +3945,10 @@ fn check_and_update(shared: &SharedState, force: bool,
             }
             Err(e) => {
                 decide(&mut decisions, app, "install:failed", None);
+                if let Some(asset) = app.platform_asset() {
+                    record_install_attempt(&app.repo,
+                        &asset.fingerprint(), "installer-error");
+                }
                 installcache::clear_pending(
                     &installcache::cache_root(), &app.repo);
                 set_busy(shared, &app.repo, "");
@@ -3788,6 +4057,12 @@ fn manual_install(shared: &SharedState, repo: &str,
     set_action_state(shared, repo, "running",
                      &format!("installing v{chosen}"));
     if reopen_background { set_card_note(shared, repo, ""); }
+    let asset = match version {
+        Some(v) => app.releases.iter()
+            .find(|r| r.version == v)
+            .and_then(|r| r.platform_asset().cloned()),
+        None => app.platform_asset().cloned(),
+    };
     match install_app_version(&app, shared, version) {
         Ok(run) if run.self_restart => {
             mark_pending_self_update();
@@ -3814,12 +4089,6 @@ fn manual_install(shared: &SharedState, repo: &str,
             // already that version before the installer ran),
             // and exe-vs-asset mtime can never pass one.
             set_busy(shared, repo, "");
-            let asset = match version {
-                Some(v) => app.releases.iter()
-                    .find(|r| r.version == v)
-                    .and_then(|r| r.platform_asset().cloned()),
-                None => app.platform_asset().cloned(),
-            };
             let (mut verified, proof) = verify_landed(
                 shared, repo, &run.before, &chosen);
             if verified {
@@ -3834,6 +4103,7 @@ fn manual_install(shared: &SharedState, repo: &str,
                 }
             }
             if verified {
+                clear_install_attempt(repo);
                 record_last_updated(repo, true);
                 clear_force_backoff(repo);
                 clear_rollback_hold(repo);
@@ -3843,6 +4113,11 @@ fn manual_install(shared: &SharedState, repo: &str,
             } else {
                 installcache::clear_pending(
                     &installcache::cache_root(), repo);
+                if let Some(asset) = &asset {
+                    record_install_attempt(repo,
+                        &asset.fingerprint(),
+                        "install-not-verified");
+                }
                 diag::log(format!(
                     "install {} v{chosen} not verified by re-detection; fingerprint not recorded: {proof}",
                     app.name));
@@ -3907,6 +4182,10 @@ fn manual_install(shared: &SharedState, repo: &str,
             }
         }
         Err(e) => {
+            if let Some(asset) = &asset {
+                record_install_attempt(repo,
+                    &asset.fingerprint(), "installer-error");
+            }
             installcache::clear_pending(
                 &installcache::cache_root(), repo);
             set_busy(shared, repo, "");
@@ -5770,6 +6049,7 @@ mod tests {
                     mtime_nanos: 0, hash: hash.to_string() })
             }).collect(),
             taken_epoch: 1_798_500_000,
+            ..Default::default()
         }
     }
 
@@ -5910,6 +6190,55 @@ mod tests {
         // Transition: log immediately.
         assert!(heartbeat_log_due(Some((sig, 1000)),
             "apps=12 owed=0 stale=false", 1060));
+    }
+
+    #[test]
+    fn attempt_backoff_blocks_same_fingerprint_only() {
+        // Failed verification: automatic passes skip the
+        // same fingerprint for 24h (no UAC loop), a new
+        // fingerprint retries at once, expiry retries.
+        let now = 1_798_500_000;
+        let first = next_attempt(None, "fp1",
+                                 "install-not-verified", now);
+        assert_eq!(first.attempts, 1);
+        assert!(attempt_backoff_active(&first, "fp1", now + 60));
+        assert!(attempt_backoff_active(&first, "fp1",
+                                       now + 23 * 3600));
+        assert!(!attempt_backoff_active(&first, "fp2", now + 60),
+                "new fingerprint retries immediately");
+        assert!(!attempt_backoff_active(&first, "fp1",
+                                        now + 24 * 3600),
+                "expiry retries the same fingerprint");
+        // Repeat failure on the same fingerprint counts up;
+        // a different fingerprint resets the count.
+        let second = next_attempt(Some(&first), "fp1",
+                                  "install-not-verified",
+                                  now + 24 * 3600);
+        assert_eq!(second.attempts, 2);
+        let other = next_attempt(Some(&second), "fp2",
+                                 "installer-error", now);
+        assert_eq!(other.attempts, 1);
+        // Persistence roundtrip shape.
+        let mut map = HashMap::new();
+        map.insert("PaperTrail".to_string(), second);
+        let json = serde_json::to_string(&map).unwrap();
+        let back: HashMap<String, InstallAttempt> =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(back["PaperTrail"].attempts, 2);
+        assert_eq!(back["PaperTrail"].fingerprint, "fp1");
+    }
+
+    #[test]
+    fn detect_cache_hits_and_invalidates() {
+        invalidate_detect_cache();
+        assert_eq!(detect_cache_get("reg:HKCU\\Test"), None);
+        detect_cache_put("reg:HKCU\\Test", "body".into());
+        assert_eq!(detect_cache_get("reg:HKCU\\Test")
+            .as_deref(), Some("body"),
+            "repeat detects in a pass spawn nothing");
+        invalidate_detect_cache();
+        assert_eq!(detect_cache_get("reg:HKCU\\Test"), None,
+            "installer exit invalidates cached detection");
     }
 
     #[test]

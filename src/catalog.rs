@@ -93,6 +93,16 @@ pub struct AppInfo {
     // "Installed" instead of "Updated" on the tile.
     #[serde(skip)]
     pub last_updated_from_mtime: bool,
+    // How detection found this install (uninstall-registry,
+    // registry-install-dir, known-folder, shortcut,
+    // app-bundle, self, none) + the registry traces, for
+    // landed-proof instrumentation.
+    #[serde(skip)]
+    pub detect_source: String,
+    #[serde(skip)]
+    pub registry_display_version: String,
+    #[serde(skip)]
+    pub registry_install_location: String,
 }
 impl AppInfo {
     pub fn is_self(&self) -> bool { self.repo == "LaunchingReality" }

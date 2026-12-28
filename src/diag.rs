@@ -161,22 +161,39 @@ pub fn log_spawn(context: &str, pid: Option<u32>, program: &str,
         .map(|d| d.as_secs()).unwrap_or(0);
     let args: Vec<String> = args.iter()
         .map(|a| sanitize_spawn_arg(a)).collect();
-    log(format!(
-        "spawn: ts={secs} context={context} parent_pid={} \
-         pid={} exe={} args={args:?} flags={}",
+    let line = format!(
+        "spawn: ts={secs} context={context} parent_pid={} pid={} exe={} args={args:?} flags={}",
         std::process::id(),
         pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
         exe_basename(program),
         flags.map(|f| format!("0x{f:08x}"))
-            .unwrap_or_else(|| "none".into())));
+            .unwrap_or_else(|| "none".into()));
+    // Detection spawns (reg/powershell probes) repeat every
+    // pass per app; throttle those lines to one per kind
+    // per 5 minutes (suppressed count rides the next line).
+    // Install/helper spawns always log.
+    if context.starts_with("detect:") {
+        let kind = context.split_whitespace().next()
+            .unwrap_or(context);
+        log_throttled(&format!("spawn-{kind}"), line, 300);
+    } else {
+        log(line);
+    }
 }
 
 /// Matching exit line for spawns we wait on.
 pub fn log_spawn_exit(context: &str, pid: Option<u32>,
                       code: Option<i32>) {
-    log(format!(
+    let line = format!(
         "spawn-exit: context={context} pid={} code={code:?}",
-        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())));
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()));
+    if context.starts_with("detect:") {
+        let kind = context.split_whitespace().next()
+            .unwrap_or(context);
+        log_throttled(&format!("spawn-exit-{kind}"), line, 300);
+    } else {
+        log(line);
+    }
 }
 
 pub fn read_log() -> String {

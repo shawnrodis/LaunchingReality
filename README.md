@@ -27,7 +27,20 @@ rewritten version.txt, or the version moving onto the
 target proves it landed, and an installer that changes
 nothing still fails honestly with the reason named.
 History, the per-pass decision summary, the card, and
-the owed count all follow that one verdict. The catalog
+the owed count all follow that one verdict. If an
+install ever does fail that proof, automatic passes now
+back off that exact update for a day instead of
+reinstalling it (and re-prompting for administrator
+approval) every pass; updating manually still retries
+any time, and a newer patch retries on its own. Each
+install also logs its full proof — exe path, size,
+timestamp and version resource, registry version and
+install location, detection source, recorded
+fingerprint, installer path and elevation, running
+processes, and every sub-check — before and after, and
+detection results are cached within a pass instead of
+spawning registry and PowerShell probes per app per
+re-detect. The catalog
 "last successful check" also moves when a pass verifies
 fresh data even if another repo rate-limited (it read
 "never" while fresh updates were installing), and the
