@@ -2549,9 +2549,13 @@ impl App {
                                     }
                                 }
                                 if ui.button("Copy log").clicked() {
-                                    diag::log("action: copy log");
-                                    ctx.copy_text(diag::read_log());
-                                    self.status_note = "Log copied.".into();
+                                    let text = diag::copy_log_text();
+                                    diag::log(format!(
+                                        "action: copy log chars={} newest-lines",
+                                        text.len()));
+                                    ctx.copy_text(text);
+                                    self.status_note =
+                                        "Log copied (newest lines).".into();
                                 }
                             });
                             ui.label(egui::RichText::new(

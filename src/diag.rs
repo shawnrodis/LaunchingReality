@@ -58,6 +58,24 @@ pub fn read_log() -> String {
     std::fs::read_to_string(log_path()).unwrap_or_else(|_| "(no log yet)".into())
 }
 
+/// Newest ~24k chars for Copy log, whole lines, copied-at
+/// header. Whole-log copy put newest lines at the tail where
+/// paste targets truncate, showing only the oldest head.
+pub fn copy_log_text() -> String {
+    let all = read_log();
+    let lines: Vec<&str> = all.lines().collect();
+    let mut start = lines.len();
+    let mut chars = 0usize;
+    while start > 0 && chars + lines[start - 1].len() + 1 <= 24000 {
+        start -= 1;
+        chars += lines[start].len() + 1;
+    }
+    format!("Launching Reality diagnostics (copied {} UTC, \
+             newest {} of {} lines)\n{}",
+        crate::engine::chrono_stamp(), lines.len() - start,
+        lines.len(), lines[start..].join("\n"))
+}
+
 /// Real Downloads folder via the OS Known Folder API
 /// (SHGetKnownFolderPath FOLDERID_Downloads on Windows via
 /// `dirs`), so a relocated/OneDrive Downloads matches
