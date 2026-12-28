@@ -1295,6 +1295,11 @@ impl eframe::App for App {
                         .size(10.5).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(
                         egui::Align::Center), |ui| {
+                        if prefs.server_mode {
+                            ui.label(egui::RichText::new(
+                                "● SERVER MODE")
+                                .size(10.5).color(CYAN));
+                        }
                         if !last_check.is_empty() {
                             ui.label(egui::RichText::new(format!(
                                 "Last check {last_check}"))
