@@ -139,6 +139,7 @@ struct App {
     launch_opts: Option<(String, String)>, // repo, args being edited
     confirm: Option<(String, String, String)>, // repo, action, version
     show_settings: bool,
+    settings_tab: usize, // 0 General, 1 Updates, 2 Diagnostics
     status_note: String,
     quitting: bool,
     hidden: bool,
@@ -177,6 +178,7 @@ struct App {
     screenshot_arm: bool,
     screenshot_pending: Option<&'static str>,
     screenshot_main: Option<Arc<egui::ColorImage>>,
+    screenshot_panels: Vec<egui::ColorImage>,
     screenshot_wait: u32,
     settings_rect: Option<egui::Rect>,
     screenshot_ppp: f32,
@@ -477,7 +479,7 @@ impl App {
         Self {
             shared, cmd, filter: Filter::All,
             search: String::new(), search_focus: false, detail: None, launch_opts: None, confirm: None,
-            show_settings: false,
+            show_settings: false, settings_tab: 0,
             status_note: String::new(),
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), icon_stat_at: None,
@@ -489,7 +491,7 @@ impl App {
             geo_deferred: None, geo_settings_was_open: false,
             screenshot_arm: false,
             screenshot_pending: None, screenshot_main: None,
-            screenshot_wait: 0, settings_rect: None, screenshot_ppp: 1.0,
+            screenshot_wait: 0, screenshot_panels: Vec::new(), settings_rect: None, screenshot_ppp: 1.0,
             shot_rx, shot_tx,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             _tray: tray,
@@ -863,30 +865,48 @@ impl eframe::App for App {
                 Some("main") => {
                     self.screenshot_main = Some(image);
                     self.screenshot_pending = Some("settings");
+                    self.settings_tab = 0;
+                    self.screenshot_panels.clear();
                     self.show_settings = true;
                     self.screenshot_wait = 45;
                     diag::log("screenshot: main captured, opening settings");
                 }
                 Some("settings") => {
-                    self.screenshot_pending = None;
-                    if let Some(main) = self.screenshot_main.take() {
-                        let panel = self.settings_rect
-                            .and_then(|r| crop_image(&image, r,
-                                self.screenshot_ppp));
-                        let tall = match panel {
-                            Some(p) => concat_images(&main, &p),
-                            None => (*image).clone(),
-                        };
-                        let path = diag::downloads_dir()
-                            .join("launching-reality-screenshots.png");
-                        match save_png(&tall, &path) {
-                            Ok(p) => {
-                                self.status_note = format!(
-                                    "Screenshots saved to {}", p.display());
-                                diag::log(&self.status_note);
+                    // Capture every category, not just the
+                    // visible one: cycle tabs, crop each panel,
+                    // stitch main + all three.
+                    if let Some(r) = self.settings_rect {
+                        if let Some(panel) =
+                            crop_image(&image, r, self.screenshot_ppp) {
+                            self.screenshot_panels.push(panel);
+                        }
+                    }
+                    if self.settings_tab < 2 {
+                        self.settings_tab += 1;
+                        self.screenshot_wait = 20;
+                        diag::log(format!(
+                            "screenshot: settings tab {} captured, next",
+                            self.settings_tab - 1));
+                    } else {
+                        self.screenshot_pending = None;
+                        self.settings_tab = 0;
+                        if let Some(main) = self.screenshot_main.take() {
+                            let mut tall = (*main).clone();
+                            for panel in self.screenshot_panels.drain(..) {
+                                tall = concat_images(&tall, &panel);
                             }
-                            Err(e) => self.status_note =
-                                format!("Screenshot failed: {e}"),
+                            let path = diag::downloads_dir()
+                                .join("launching-reality-screenshots.png");
+                            match save_png(&tall, &path) {
+                                Ok(p) => {
+                                    self.status_note = format!(
+                                        "Screenshots saved to {}",
+                                        p.display());
+                                    diag::log(&self.status_note);
+                                }
+                                Err(e) => self.status_note =
+                                    format!("Screenshot failed: {e}"),
+                            }
                         }
                     }
                 }
@@ -2297,114 +2317,248 @@ impl App {
         let prefs = self.shared.lock().map(|s| s.prefs.clone())
             .unwrap_or_default();
         let mut new_prefs = prefs.clone();
+        #[cfg(target_os = "macos")]
+        let (start_label, start_desc, boot_label, boot_desc, hide_note) = (
+            "Start at login",
+            "Opens Launching Reality when you sign in.",
+            "Boot minimized to the menu bar",
+            "Starts hidden; open or quit it from the menu bar icon.",
+            "Closing the window hides to the menu bar. Updates keep \
+             installing in the background, this launcher included.");
+        #[cfg(not(target_os = "macos"))]
+        let (start_label, start_desc, boot_label, boot_desc, hide_note) = (
+            "Start with Windows",
+            "Opens Launching Reality when you sign in.",
+            "Boot minimized to the tray",
+            "Starts hidden; open or quit it from the tray icon.",
+            "Closing the window hides to the tray. Updates keep \
+             installing in the background, this launcher included.");
+        let tab = self.settings_tab.min(2);
+        let mut clicked_tab: Option<usize> = None;
         let resp = egui::Window::new("Settings")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .collapsible(false)
-            .resizable(false)
-            .default_width(460.0)
+            .resizable(true)
+            .default_width(920.0)
+            .default_height(520.0)
             .frame(egui::Frame::new()
-                .fill(egui::Color32::from_rgb(0x12, 0x1a, 0x2a))
+                .fill(egui::Color32::from_rgb(0x0a, 0x0e, 0x16))
                 .stroke(egui::Stroke::new(1.0, BORDER))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(14)))
             .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Check for updates").clicked() {
-                    diag::log("action: settings Check for updates -> CheckNow");
-                    let _ = self.cmd.send(Cmd::CheckNow);
-                }
-                if ui.button("Reinstall / patch").clicked() {
-                    diag::log("action: settings Reinstall / patch -> ReinstallSelf");
-                    let _ = self.cmd.send(Cmd::ReinstallSelf);
-                }
-                ui.label(egui::RichText::new(status)
-                    .size(11.5).color(MUTED));
-            });
-            ui.add_space(8.0);
-            #[cfg(target_os = "macos")]
-            let (start_label, boot_label, hide_note) = (
-                "Start at login",
-                "Boot minimized to the menu bar",
-                "Closing the window hides to the menu bar. Updates keep \
-                 installing in the background, this launcher included. \
-                 Quit lives on the menu bar icon's menu.");
-            #[cfg(not(target_os = "macos"))]
-            let (start_label, boot_label, hide_note) = (
-                "Start with Windows",
-                "Boot minimized to the tray",
-                "Closing the window hides to the tray. Updates keep \
-                 installing in the background, this launcher included. \
-                 Quit lives on the tray icon's right-click menu.");
-            ui.checkbox(&mut new_prefs.start_with_windows, start_label);
-            ui.checkbox(&mut new_prefs.boot_minimized, boot_label);
-            ui.checkbox(&mut new_prefs.server_mode,
-                "Server mode (quiet: checks every 30 minutes)");
-            ui.checkbox(&mut new_prefs.always_force_update,
-                "Always force update");
-            ui.label(egui::RichText::new(
-                "Apps in use are closed, updated, and reopened                  automatically instead of waiting. Per-app                  Automatic updates still applies.")
-                .size(11.0).color(MUTED));
-            ui.label(egui::RichText::new(hide_note)
-                .size(11.0).color(MUTED));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Capture screenshots").clicked() {
-                    diag::log("action: capture screenshots");
-                    self.show_settings = false;
-                    self.screenshot_arm = true;
-                    ctx.request_repaint();
-                }
-                ui.label(egui::RichText::new(
-                    "Saves main + settings as one tall PNG in Downloads.")
-                    .color(MUTED).size(11.0));
-            });
-            ui.add_space(6.0);
-            let mut diag_on = diag::enabled();
-            if ui.checkbox(&mut diag_on, "Diagnostics logging").changed() {
-                diag::set_enabled(diag_on);
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Send log").clicked() {
-                    diag::log("action: send log (settings)");
-                    engine::open_url_quiet(
-                        &logexport::send_own_log_url(),
-                        "send log LaunchingReality");
-                    self.status_note =
-                        "Opened a GitHub issue draft — review it and submit."
-                            .into();
-                }
-                if ui.button("Export all logs").clicked() {
-                    diag::log("action: export all logs");
-                    let apps = self.shared.lock()
-                        .map(|s| s.apps.clone()).unwrap_or_default();
-                    match logexport::export_logs(&apps, "all") {
-                        Ok(p) => self.status_note = format!(
-                            "Log zip saved: {}", p.display()),
-                        Err(e) => self.status_note = format!(
-                            "Log export failed: {e}"),
+            ui.horizontal_top(|ui| {
+                // ---- left nav
+                ui.vertical(|ui| {
+                    ui.set_width(150.0);
+                    for (i, name) in ["General", "Updates", "Diagnostics"]
+                        .iter().enumerate() {
+                        let selected = tab == i;
+                        let fill = if selected {
+                            egui::Color32::from_rgb(0x16, 0x20, 0x33)
+                        } else { egui::Color32::TRANSPARENT };
+                        let r = egui::Frame::new().fill(fill)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(130.0);
+                                ui.label(egui::RichText::new(*name)
+                                    .size(13.0).color(if selected {
+                                        egui::Color32::WHITE
+                                    } else { MUTED }));
+                            }).response
+                            .interact(egui::Sense::click());
+                        if selected {
+                            let rect = r.rect;
+                            ui.painter().line_segment(
+                                [egui::pos2(rect.left(), rect.bottom()),
+                                 egui::pos2(rect.right(), rect.bottom())],
+                                egui::Stroke::new(2.0, CYAN));
+                        }
+                        if r.clicked() { clicked_tab = Some(i); }
                     }
-                }
-                ui.label(egui::RichText::new(
-                    "Send log opens a prefilled GitHub issue (sanitized, newest lines). Export: one zip in Downloads, every installed app's log + crash log.")
-                    .color(MUTED).size(11.0));
+                });
+                ui.add_space(10.0);
+                // ---- main panel
+                ui.vertical(|ui| {
+                    ui.set_width(470.0);
+                    egui::Frame::new().fill(CARD)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                        ui.set_width(442.0);
+                        match tab {
+                        0 => {
+                            setting_row(ui, start_label, start_desc,
+                                &mut new_prefs.start_with_windows);
+                            ui.separator();
+                            setting_row(ui, boot_label, boot_desc,
+                                &mut new_prefs.boot_minimized);
+                            ui.separator();
+                            ui.label(egui::RichText::new(hide_note)
+                                .size(11.0).color(MUTED));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Capture screenshots")
+                                    .clicked() {
+                                    diag::log("action: capture screenshots");
+                                    self.show_settings = false;
+                                    self.screenshot_arm = true;
+                                    ctx.request_repaint();
+                                }
+                                ui.label(egui::RichText::new(
+                                    "Main + every settings category, \
+                                     one tall PNG in Downloads.")
+                                    .color(MUTED).size(11.0));
+                            });
+                        }
+                        1 => {
+                            ui.horizontal(|ui| {
+                                if ui.button("Check for updates")
+                                    .clicked() {
+                                    diag::log("action: settings Check for updates -> CheckNow");
+                                    let _ = self.cmd.send(Cmd::CheckNow);
+                                }
+                                if ui.button("Reinstall / patch")
+                                    .clicked() {
+                                    diag::log("action: settings Reinstall / patch -> ReinstallSelf");
+                                    let _ = self.cmd
+                                        .send(Cmd::ReinstallSelf);
+                                }
+                            });
+                            ui.label(egui::RichText::new(status)
+                                .size(11.5).color(MUTED));
+                            ui.add_space(6.0);
+                            ui.separator();
+                            setting_row(ui, "Always force update",
+                                "Apps in use are closed, updated, and \
+                                 reopened automatically instead of \
+                                 waiting. Per-app Automatic updates \
+                                 still applies.",
+                                &mut new_prefs.always_force_update);
+                            ui.separator();
+                            setting_row(ui, "Server mode",
+                                "Quiet: checks every 30 minutes \
+                                 instead of about every 5.",
+                                &mut new_prefs.server_mode);
+                        }
+                        _ => {
+                            let mut diag_on = diag::enabled();
+                            if setting_row(ui, "Diagnostics logging",
+                                "Records what the launcher does so \
+                                 problems can be diagnosed from the log.",
+                                &mut diag_on) {
+                                diag::set_enabled(diag_on);
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui.button("Send log").clicked() {
+                                    diag::log("action: send log (settings)");
+                                    engine::open_url_quiet(
+                                        &logexport::send_own_log_url(),
+                                        "send log LaunchingReality");
+                                    self.status_note =
+                                        "Opened a GitHub issue draft — review it and submit."
+                                            .into();
+                                }
+                                if ui.button("Export all logs").clicked() {
+                                    diag::log("action: export all logs");
+                                    let apps = self.shared.lock()
+                                        .map(|s| s.apps.clone())
+                                        .unwrap_or_default();
+                                    match logexport::export_logs(
+                                        &apps, "all") {
+                                        Ok(p) => self.status_note =
+                                            format!("Log zip saved: {}",
+                                                p.display()),
+                                        Err(e) => self.status_note =
+                                            format!("Log export failed: {e}"),
+                                    }
+                                }
+                                if ui.button("Copy log").clicked() {
+                                    diag::log("action: copy log");
+                                    ctx.copy_text(diag::read_log());
+                                    self.status_note = "Log copied.".into();
+                                }
+                            });
+                            ui.label(egui::RichText::new(
+                                "Send log opens a prefilled GitHub \
+                                 issue (sanitized, newest lines). \
+                                 Export: one zip in Downloads, every \
+                                 installed app's log + crash log.")
+                                .color(MUTED).size(11.0));
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(
+                                diag::log_path().display().to_string())
+                                .color(MUTED).size(11.0));
+                        }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(format!(
+                        "Launching Reality v{} — keeps Shawn's apps \
+                         installed and up to date.", catalog::VERSION))
+                        .color(MUTED).size(11.0));
+                });
+                ui.add_space(10.0);
+                // ---- runtime & folders
+                ui.vertical(|ui| {
+                    ui.set_width(220.0);
+                    egui::Frame::new().fill(CARD)
+                        .stroke(egui::Stroke::new(1.0, BORDER))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                        ui.set_width(192.0);
+                        ui.label(egui::RichText::new("Runtime & folders")
+                            .size(13.0).strong()
+                            .color(egui::Color32::WHITE));
+                        ui.add_space(8.0);
+                        status_row(ui, "Tray status", "Active");
+                        status_row(ui, start_label,
+                            if new_prefs.start_with_windows {
+                                "On" } else { "Off" });
+                        status_row(ui, "Always force update",
+                            if new_prefs.always_force_update {
+                                "On" } else { "Off" });
+                        ui.add_space(8.0);
+                        let program_dir = std::env::current_exe().ok()
+                            .and_then(|p| p.parent()
+                                .map(|d| d.to_path_buf()))
+                            .unwrap_or_default();
+                        ui.label(egui::RichText::new("Program folder")
+                            .size(11.5).strong());
+                        ui.label(egui::RichText::new(
+                            program_dir.display().to_string())
+                            .size(10.5).color(MUTED));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Config & logs")
+                            .size(11.5).strong());
+                        ui.label(egui::RichText::new(
+                            diag::app_dir().display().to_string())
+                            .size(10.5).color(MUTED));
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open config").clicked() {
+                                diag::log("action: settings Open config");
+                                engine::open_folder(&diag::app_dir(),
+                                    "config");
+                            }
+                            if ui.button("Open logs").clicked() {
+                                diag::log("action: settings Open logs");
+                                engine::open_folder(&diag::app_dir(),
+                                    "logs");
+                            }
+                        });
+                    });
+                });
             });
-            ui.horizontal(|ui| {
-                if ui.button("Copy log").clicked() {
-                    diag::log("action: copy log");
-                    ctx.copy_text(diag::read_log());
-                    self.status_note = "Log copied.".into();
-                }
-                ui.label(egui::RichText::new(
-                    diag::log_path().display().to_string())
-                    .color(MUTED).size(11.0));
             });
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(format!(
-                "Launching Reality v{} — keeps Shawn's apps installed \
-                 and up to date.", catalog::VERSION))
-                .color(MUTED).size(11.0));
-        });
+        if let Some(i) = clicked_tab {
+            if i != self.settings_tab {
+                diag::log(format!("action: settings tab -> {i}"));
+                self.settings_tab = i;
+            }
+        }
         if new_prefs.start_with_windows != prefs.start_with_windows
             || new_prefs.boot_minimized != prefs.boot_minimized
             || new_prefs.server_mode != prefs.server_mode
@@ -2428,6 +2582,62 @@ impl App {
         }
         if !open { self.show_settings = false; }
     }
+
+}
+
+/// One settings row: bold label + muted description left,
+/// toggle switch right. Returns true when toggled.
+fn setting_row(ui: &mut egui::Ui, label: &str, desc: &str,
+               value: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width() - 56.0);
+            ui.label(egui::RichText::new(label).size(13.0).strong()
+                .color(egui::Color32::WHITE));
+            ui.label(egui::RichText::new(desc).size(11.0)
+                .color(MUTED));
+        });
+        if toggle_switch(ui, value) {
+            diag::log(format!("action: settings toggle {label} -> {value}"));
+            changed = true;
+        }
+    });
+    ui.add_space(6.0);
+    changed
+}
+
+fn status_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.5).color(MUTED));
+        ui.with_layout(egui::Layout::right_to_left(
+            egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(value).size(11.5)
+                .color(egui::Color32::WHITE));
+        });
+    });
+    ui.add_space(4.0);
+}
+
+/// Pill toggle: blue track + white knob when on, dark track
+/// when off. Returns true on click (value already flipped).
+fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> bool {
+    let size = egui::vec2(44.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size,
+        egui::Sense::click());
+    if resp.clicked() { *value = !*value; }
+    let track = if *value {
+        egui::Color32::from_rgb(0x2f, 0x6f, 0xf2)
+    } else {
+        egui::Color32::from_rgb(0x2a, 0x33, 0x42)
+    };
+    ui.painter().rect_filled(rect, 3.0, track);
+    let knob_x = if *value { rect.right() - 11.0 }
+        else { rect.left() + 11.0 };
+    let knob = egui::Rect::from_center_size(
+        egui::pos2(knob_x, rect.center().y), egui::vec2(18.0, 18.0));
+    ui.painter().rect_filled(knob, 2.0, egui::Color32::WHITE);
+    resp.clicked()
 }
 
 fn draw_qr(ui: &mut egui::Ui, url: &str, size: f32) {

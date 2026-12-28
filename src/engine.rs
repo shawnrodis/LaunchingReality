@@ -1337,6 +1337,28 @@ pub fn open_app_with_args(app: &AppInfo, args: &str) {
     { let _ = parts; }
 }
 
+/// Open a folder in the OS file manager (Settings panel).
+pub fn open_folder(path: &std::path::Path, label: &str) {
+    diag::log(format!("open folder ({label})"));
+    #[cfg(target_os = "windows")]
+    let spawned = std::process::Command::new("explorer")
+        .arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open")
+        .arg(path).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let spawned: std::io::Result<std::process::Child> =
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+            "no file manager"));
+    match spawned {
+        Ok(c) => diag::log(format!(
+            "open folder ({label}) spawned pid={}", c.id())),
+        Err(e) => diag::log(format!(
+            "open folder ({label}) failed: {e} os_error={:?}",
+            e.raw_os_error())),
+    }
+}
+
 pub fn show_in_file_manager(app: &AppInfo) {
     diag::log(format!("show in file manager {}", app.name));
     if app.exe_path.is_empty() { return; }
