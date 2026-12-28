@@ -23,7 +23,13 @@ service-owned, and install fingerprints are recorded only
 after re-detection verifies the install landed. Each check
 pass now ends with one force-decisions summary line naming
 every owed app's decision, fingerprint, backoff expiry,
-launcher elevation, and service ownership.
+launcher elevation, and service ownership. When a force
+update does land (elevated path), Homestead's GUI is
+relaunched and verified by a new process appearing — the
+restarted service shares the exe name and used to satisfy
+the old any-process check while the GUI stayed closed;
+the deferred service-owned path leaves relaunch to
+Homestead's own updater, which relaunches itself.
 
 **Patched 2026-12-28 (v0.1.0):** Settings is now a
 full-window page inside the main window — back arrow and

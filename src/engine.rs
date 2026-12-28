@@ -2707,6 +2707,16 @@ fn service_control(repo: &str, app_name: &str, verb: &str)
 fn service_control(_repo: &str, _app_name: &str, _verb: &str)
     -> &'static str { "none" }
 
+/// Relaunch decision (pure): after a force update lands,
+/// reopen when it was running before, and always for
+/// service-owned apps (Homestead) — killing the tree took
+/// the GUI down with the service, and Shawn expects it back
+/// even if the pre-check raced a respawn.
+fn should_relaunch(was_running: bool, service_owned: bool,
+                   landed: bool) -> bool {
+    landed && (was_running || service_owned)
+}
+
 /// Force update a deferred (running) app: close it, install,
 /// then reopen it. Manual path confirms in the UI first; the
 /// always-force toggle calls this directly. Returns whether
@@ -2737,7 +2747,8 @@ fn force_update(shared: &SharedState, repo: &str) -> bool {
                 app.name));
             diag::log(format!(
                 "force update {}: deferred service-owned \
-                 (unelevated launcher), no sc/kill/UAC",
+                 (unelevated launcher), no sc/kill/UAC; \
+                 Homestead self-update relaunches itself",
                 app.name));
             return false;
         }
@@ -2787,40 +2798,55 @@ fn force_update(shared: &SharedState, repo: &str) -> bool {
             a.name, a.installed, a.installed_version,
             a.update_needed, a.busy));
     }
-    if was_running {
+    let landed_pre = shared.lock().ok().and_then(|s|
+        s.apps.iter().find(|a| a.repo == repo)
+            .map(|a| a.installed && !a.update_needed))
+        .unwrap_or(false);
+    if should_relaunch(was_running,
+                       app_service(repo).is_some(), landed_pre) {
         // Reopen with the fresh exe path after install.
+        // Verify a NEW pid appears: the restarted service
+        // shares the exe name, so any-pid matching verified
+        // falsely while the GUI never came back (field
+        // 2026-12-28: force-updated Homestead stayed closed).
         let fresh = shared.lock().ok().and_then(|s| {
             s.apps.iter().find(|a| a.repo == repo).cloned() });
         if let Some(fresh) = fresh {
             if fresh.installed && !fresh.exe_path.is_empty() {
-                diag::log(format!(
-                    "force update {}: reopening after install",
-                    fresh.name));
-                open_app(&fresh);
-                // Verify the reopen actually took.
+                let before = matching_pids(&fresh.exe_path);
                 let mut verified = false;
-                for attempt in 0..30 {
-                    let pids = matching_pids(&fresh.exe_path);
-                    if !pids.is_empty() {
-                        diag::log(format!(
-                            "force update {}: reopen verified \
-                             attempt={attempt} pids={pids:?}",
-                            fresh.name));
-                        verified = true;
-                        break;
+                for attempt in 0..2 {
+                    diag::log(format!(
+                        "force update {}: relaunching GUI after \
+                         install attempt={attempt} pids_before={before:?}",
+                        fresh.name));
+                    open_app(&fresh);
+                    for _ in 0..30 {
+                        let pids = matching_pids(&fresh.exe_path);
+                        if pids.iter().any(|p| !before.contains(p)) {
+                            diag::log(format!(
+                                "force update {}: relaunch verified \
+                                 new pids={pids:?}",
+                                fresh.name));
+                            verified = true;
+                            break;
+                        }
+                        std::thread::sleep(
+                            std::time::Duration::from_millis(200));
                     }
-                    std::thread::sleep(
-                        std::time::Duration::from_millis(200));
+                    if verified { break; }
                 }
                 if !verified {
                     diag::log(format!(
-                        "force update {}: reopen NOT verified \
-                         (no matching process after 6s)",
+                        "force update {}: relaunch NOT verified \
+                         (no new process after 2 attempts)",
                         fresh.name));
-                }
-                if !fresh.update_needed {
                     set_status(shared, format!(
-                        "{} updated and reopened", fresh.name));
+                        "{} updated but did not relaunch — \
+                         open it from its card", fresh.name));
+                } else if !fresh.update_needed {
+                    set_status(shared, format!(
+                        "{} updated and relaunched", fresh.name));
                 }
             }
         }
@@ -2878,6 +2904,14 @@ mod tests {
         assert!(line.contains("service_owned=false"));
     }
 
+    #[test]
+    fn relaunch_after_force_update_lands() {
+        assert!(should_relaunch(true, false, true));
+        // Homestead: service-owned always relaunches GUI.
+        assert!(should_relaunch(false, true, true));
+        assert!(!should_relaunch(false, false, true));
+        assert!(!should_relaunch(true, true, false));
+    }
     #[test]
     fn force_backoff_active_only_same_fingerprint_within_24h() {
         let e = ForceBackoff { fingerprint: "fp1".into(),
