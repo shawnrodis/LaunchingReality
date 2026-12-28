@@ -81,6 +81,72 @@ pub type SharedState = Arc<Mutex<Shared>>;
 fn prefs_path() -> PathBuf { diag::app_dir().join("prefs.json") }
 fn tracked_path() -> PathBuf { diag::app_dir().join("installed.json") }
 fn history_path() -> PathBuf { diag::app_dir().join("update-history.txt") }
+fn force_backoff_path() -> PathBuf {
+    diag::app_dir().join("force-backoff.json")
+}
+
+/// Persisted force-update backoff: repo -> entry. A service-owned
+/// or access-denied app is not force-killed again for the same
+/// fingerprint within 24h; a new fingerprint or expiry retries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ForceBackoff {
+    fingerprint: String,
+    until_epoch: u64,
+    reason: String,
+}
+const FORCE_BACKOFF_SECS: u64 = 24 * 3600;
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+fn force_backoff_active(entry: &ForceBackoff, fingerprint: &str,
+                        now: u64) -> bool {
+    entry.fingerprint == fingerprint && now < entry.until_epoch
+}
+fn load_force_backoff() -> HashMap<String, ForceBackoff> {
+    std::fs::read_to_string(force_backoff_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn record_force_backoff(repo: &str, fingerprint: &str,
+                        reason: &str) {
+    let mut all = load_force_backoff();
+    all.insert(repo.to_string(), ForceBackoff {
+        fingerprint: fingerprint.to_string(),
+        until_epoch: now_epoch() + FORCE_BACKOFF_SECS,
+        reason: reason.to_string() });
+    let _ = std::fs::create_dir_all(diag::app_dir());
+    if let Ok(json) = serde_json::to_string_pretty(&all) {
+        let _ = std::fs::write(force_backoff_path(), json);
+    }
+    diag::log(format!(
+        "force backoff recorded repo={repo} reason={reason} \
+         hours=24 fingerprint={}",
+        diag::fingerprint_short(fingerprint)));
+}
+fn clear_force_backoff(repo: &str) {
+    let mut all = load_force_backoff();
+    if all.remove(repo).is_some() {
+        if let Ok(json) = serde_json::to_string_pretty(&all) {
+            let _ = std::fs::write(force_backoff_path(), json);
+        }
+    }
+}
+/// True when this process itself runs elevated (the only case
+/// where stopping a SYSTEM service / killing its child is ours
+/// to do; otherwise no UAC kill loop).
+fn self_elevated() -> bool {
+    process_elevation(std::process::id()).contains("elevated=true")
+}
+/// An app whose desktop process is owned/respawned by a SYSTEM
+/// service: force-closing it from an unelevated launcher means
+/// UAC-killing a service child that respawns. Its own updater
+/// (Homestead hidden auto-update) handles same-version patches.
+fn service_owned_unelevated(repo: &str) -> bool {
+    cfg!(target_os = "windows")
+        && app_service(repo).is_some() && !self_elevated()
+}
 
 pub fn load_prefs() -> Prefs {
     std::fs::read_to_string(prefs_path()).ok()
@@ -1338,7 +1404,10 @@ fn run_elevated_job(job: &ElevatedJob) -> i32 {
 
 /// Elevate this exe in --elevated-run mode (GUI subsystem, no
 /// console) to run one allowlisted console tool hidden.
+/// Retained for the helper entry point; force update no longer
+/// escalates kills/service control through UAC.
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 fn run_elevated_console(job: &ElevatedJob, what: &str)
     -> Result<(), String> {
     let exe = std::env::current_exe().map_err(io_err)?;
@@ -2066,6 +2135,35 @@ fn check_and_update(shared: &SharedState, force: bool,
                     .map(|(fp, when)| fp == fingerprint
                         && when.elapsed().as_secs() < 3600)
                     .unwrap_or(false);
+                let persisted = load_force_backoff()
+                    .get(&app.repo).cloned()
+                    .filter(|e| force_backoff_active(
+                        e, &fingerprint, now_epoch()));
+                if let Some(entry) = persisted {
+                    set_busy(shared, &app.repo,
+                        "Update deferred (service-owned)");
+                    diag::log(format!(
+                        "auto-force {} skipped: persisted backoff \
+                         reason={} until_epoch={} fingerprint={}",
+                        app.name, entry.reason, entry.until_epoch,
+                        diag::fingerprint_short(&fingerprint)));
+                    deferred.push(app.name.clone());
+                    continue;
+                }
+                if service_owned_unelevated(&app.repo) {
+                    record_force_backoff(&app.repo, &fingerprint,
+                        "service-owned");
+                    set_busy(shared, &app.repo,
+                        "Update deferred (service-owned)");
+                    diag::log(format!(
+                        "auto-force {} deferred: desktop process \
+                         is service-owned and launcher is not \
+                         elevated; leaving it to the app's own \
+                         updater, no kill/UAC loop",
+                        app.name));
+                    deferred.push(app.name.clone());
+                    continue;
+                }
                 if cooling {
                     set_busy(shared, &app.repo,
                         "Update deferred (in use)");
@@ -2081,6 +2179,7 @@ fn check_and_update(shared: &SharedState, force: bool,
                     app.name,
                     diag::fingerprint_short(&fingerprint)));
                 if force_update(shared, &app.repo) {
+                    clear_force_backoff(&app.repo);
                     if let Ok(mut s) = shared.lock() {
                         s.auto_force_failed.remove(&app.repo);
                     }
@@ -2201,22 +2300,40 @@ fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
             std::process::exit(0);
         }
         Ok(false) => {
-            let mut tracked = load_tracked();
-            let asset = match version {
-                Some(v) => app.releases.iter().find(|r| r.version == v)
-                    .and_then(|r| r.platform_asset().cloned()),
-                None => app.platform_asset().cloned(),
-            };
-            if let Some(asset) = asset {
-                tracked.insert(app.repo.clone(), Tracked {
-                    version: chosen.clone(),
-                    fingerprint: asset.fingerprint() });
-                save_tracked(&tracked);
+            // Record the fingerprint only after the install is
+            // verified by re-detection (installed at the chosen
+            // version); an unverified install must not baseline
+            // a fingerprint it may not have landed.
+            set_busy(shared, repo, "");
+            redetect_local(shared);
+            let verified = shared.lock().ok().and_then(|s|
+                s.apps.iter().find(|a| a.repo == repo)
+                    .map(|a| a.installed
+                        && a.installed_version == chosen))
+                .unwrap_or(false);
+            if verified {
+                let mut tracked = load_tracked();
+                let asset = match version {
+                    Some(v) => app.releases.iter()
+                        .find(|r| r.version == v)
+                        .and_then(|r| r.platform_asset().cloned()),
+                    None => app.platform_asset().cloned(),
+                };
+                if let Some(asset) = asset {
+                    tracked.insert(app.repo.clone(), Tracked {
+                        version: chosen.clone(),
+                        fingerprint: asset.fingerprint() });
+                    save_tracked(&tracked);
+                }
+                clear_force_backoff(repo);
+            } else {
+                diag::log(format!(
+                    "install {} v{chosen} not verified by \
+                     re-detection; fingerprint not recorded",
+                    app.name));
             }
             record_history(shared, format!(
                 "{} installed v{chosen}", app.name));
-            set_busy(shared, repo, "");
-            redetect_local(shared);
             set_status(shared, format!("{} installed", app.name));
         }
         Err(e) => {
@@ -2327,11 +2444,11 @@ fn kill_pid(pid: u32) -> Result<(), String> {
     }
 }
 
-/// Fallback: taskkill /F /T, output logged. If that is denied
-/// too (elevated target), one elevated taskkill via UAC.
+/// Fallback: taskkill /F /T, output logged. Access denied is
+/// reported to the caller, never escalated via UAC: an elevated
+/// or service-owned target is backed off, not kill-looped.
 #[cfg(target_os = "windows")]
-fn taskkill_fallback(pid: u32, app_name: &str,
-                     elevated_tried: &mut std::collections::HashSet<u32>) {
+fn taskkill_fallback(pid: u32, app_name: &str) -> bool {
     let out = run_captured(
         &format!("force-update:{app_name}:taskkill"), "taskkill",
         &["/F".into(), "/T".into(), "/PID".into(),
@@ -2346,38 +2463,37 @@ fn taskkill_fallback(pid: u32, app_name: &str,
                 "force update {app_name}: taskkill pid={pid}                  status={} output={text}", o.status));
             let denied = text.to_lowercase().contains("access is denied")
                 || text.to_lowercase().contains("access denied");
-            if denied && elevated_tried.insert(pid) {
+            if denied {
                 diag::log(format!(
-                    "force update {app_name}: pid={pid} access                      denied — elevated taskkill via UAC"));
-                match run_elevated_console(
-                    &ElevatedJob::Taskkill(pid), app_name) {
-                    Ok(()) => diag::log(format!(
-                        "force update {app_name}: elevated                          taskkill pid={pid} ok")),
-                    Err(e) => diag::log(format!(
-                        "force update {app_name}: elevated                          taskkill pid={pid} failed: {e}")),
-                }
+                    "force update {app_name}: pid={pid} access \
+                     denied — not escalating via UAC; caller \
+                     backs off"));
             }
+            denied
         }
-        Err(e) => diag::log(format!(
-            "force update {app_name}: taskkill pid={pid}              spawn failed: {e}")),
+        Err(e) => { diag::log(format!(
+            "force update {app_name}: taskkill pid={pid} \
+             spawn failed: {e}")); false }
     }
 }
 #[cfg(not(target_os = "windows"))]
-fn taskkill_fallback(_pid: u32, _app_name: &str,
-                     _t: &mut std::collections::HashSet<u32>) {}
+fn taskkill_fallback(_pid: u32, _app_name: &str) -> bool { false }
 
 /// Kill the app's whole process tree: roots matching the exe
 /// (name or full path), plus every descendant (tray/watchdog
 /// children respawn the parent otherwise). Children first,
 /// repeated rounds for respawns. Logs every pid. Returns true
 /// when no matching process remains and the exe is unlocked.
-fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
+struct KillOutcome { closed: bool, access_denied: bool }
+fn kill_process_tree(exe_path: &str, app_name: &str)
+    -> KillOutcome {
     let name = PathBuf::from(exe_path).file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if name.is_empty() { return true; }
+    if name.is_empty() {
+        return KillOutcome { closed: true, access_denied: false };
+    }
     let my_pid = std::process::id();
-    let mut elevated_tried = std::collections::HashSet::new();
     for round in 0..20 {
         let mut sys = sysinfo::System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -2428,8 +2544,16 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
                         "force update {app_name}: kill pid={pid} \
                          name={pname} ok=false error={e} {}",
                         process_elevation(*pid)));
-                    taskkill_fallback(*pid, app_name,
-                                      &mut elevated_tried);
+                    let denied = e.contains("error 5")
+                        || taskkill_fallback(*pid, app_name);
+                    if denied {
+                        diag::log(format!(
+                            "force update {app_name}: access \
+                             denied pid={pid}; aborting kill \
+                             tree instead of looping"));
+                        return KillOutcome {
+                            closed: false, access_denied: true };
+                    }
                 }
             }
         }
@@ -2438,7 +2562,7 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
     if process_running(exe_path) {
         diag::log(format!(
             "force update {app_name}: still running after kill tree"));
-        return false;
+        return KillOutcome { closed: false, access_denied: false };
     }
     // Verify the exe is unlocked (installer can replace it):
     // opening for write without truncating fails on Windows
@@ -2450,7 +2574,8 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
                 diag::log(format!(
                     "force update {app_name}: exe unlocked \
                      (attempt {attempt})"));
-                return true;
+                return KillOutcome {
+                    closed: true, access_denied: false };
             }
             Err(e) => {
                 if attempt == 24 {
@@ -2463,7 +2588,7 @@ fn kill_process_tree(exe_path: &str, app_name: &str) -> bool {
             }
         }
     }
-    false
+    KillOutcome { closed: false, access_denied: false }
 }
 
 
@@ -2475,11 +2600,15 @@ fn app_service(repo: &str) -> Option<&'static str> {
     match repo { "Homestead" => Some("HomesteadService"), _ => None }
 }
 
-/// Stop/start that service around a force update. sc.exe first;
-/// access denied -> elevated sc.exe via UAC. All logged.
+/// Stop/start that service around a force update. No UAC
+/// escalation: 1052 (not stoppable) / access denied mean the
+/// service owns the process and the caller must back off.
+/// 1056 on start (already running) is benign. Returns
+/// "ok" | "not-stoppable" | "denied" | "failed" | "none".
 #[cfg(target_os = "windows")]
-fn service_control(repo: &str, app_name: &str, verb: &str) {
-    let Some(svc) = app_service(repo) else { return };
+fn service_control(repo: &str, app_name: &str, verb: &str)
+    -> &'static str {
+    let Some(svc) = app_service(repo) else { return "none" };
     let out = run_captured(
         &format!("force-update:{app_name}:sc"), "sc.exe",
         &[verb.into(), svc.into()]);
@@ -2492,28 +2621,39 @@ fn service_control(repo: &str, app_name: &str, verb: &str) {
                 "force update {app_name}: sc {verb} {svc}                  status={} output={}", o.status,
                 text.trim().replace('\n', " | ")
                     .chars().take(300).collect::<String>()));
-            let denied = text.to_lowercase().contains("access is denied")
+            if text.contains("FAILED 1052") {
+                diag::log(format!(
+                    "force update {app_name}: sc {verb} {svc} \
+                     not stoppable (1052); service-owned, \
+                     backing off"));
+                return "not-stoppable";
+            }
+            if text.contains("FAILED 1056") {
+                diag::log(format!(
+                    "force update {app_name}: sc {verb} {svc} \
+                     already running (1056), benign"));
+                return "ok";
+            }
+            let denied = text.to_lowercase()
+                .contains("access is denied")
                 || text.contains("FAILED 5");
             if denied {
                 diag::log(format!(
-                    "force update {app_name}: sc {verb} denied                      — elevated via UAC"));
-                match run_elevated_console(
-                    &ElevatedJob::Service {
-                        verb: verb.to_string(),
-                        name: svc.to_string() }, app_name) {
-                    Ok(()) => diag::log(format!(
-                        "force update {app_name}: elevated sc                          {verb} {svc} ok")),
-                    Err(e) => diag::log(format!(
-                        "force update {app_name}: elevated sc                          {verb} {svc} failed: {e}")),
-                }
+                    "force update {app_name}: sc {verb} denied; \
+                     not escalating via UAC, backing off"));
+                return "denied";
             }
+            if o.status.success() { "ok" } else { "failed" }
         }
-        Err(e) => diag::log(format!(
-            "force update {app_name}: sc {verb} {svc} spawn              failed: {e} (os error {:?})", e.raw_os_error())),
+        Err(e) => { diag::log(format!(
+            "force update {app_name}: sc {verb} {svc} spawn \
+             failed: {e} (os error {:?})", e.raw_os_error()));
+            "failed" }
     }
 }
 #[cfg(not(target_os = "windows"))]
-fn service_control(_repo: &str, _app_name: &str, _verb: &str) {}
+fn service_control(_repo: &str, _app_name: &str, _verb: &str)
+    -> &'static str { "none" }
 
 /// Force update a deferred (running) app: close it, install,
 /// then reopen it. Manual path confirms in the UI first; the
@@ -2532,13 +2672,46 @@ fn force_update(shared: &SharedState, repo: &str) -> bool {
         app.name, repo, app.installed_version, app.version,
         was_running, matching_pids(&app.exe_path)));
     if was_running {
+        let fingerprint = app.platform_asset()
+            .map(|a| a.fingerprint()).unwrap_or_default();
+        if service_owned_unelevated(repo) {
+            record_force_backoff(repo, &fingerprint,
+                "service-owned");
+            set_busy(shared, repo,
+                "Update deferred (service-owned)");
+            set_status(shared, format!(
+                "{} is service-owned — its own updater will \
+                 apply the patch; not force-closing it",
+                app.name));
+            diag::log(format!(
+                "force update {}: deferred service-owned \
+                 (unelevated launcher), no sc/kill/UAC",
+                app.name));
+            return false;
+        }
         set_busy(shared, repo, "Closing…");
-        // Stop a respawning SYSTEM service first, or the
-        // desktop kill fails / the service relaunches it.
-        service_control(repo, &app.name, "stop");
-        if !kill_process_tree(&app.exe_path, &app.name) {
+        // Stop a respawning SYSTEM service first (only reached
+        // when elevated ourselves or no service exists).
+        let svc = service_control(repo, &app.name, "stop");
+        if svc == "not-stoppable" || svc == "denied" {
+            record_force_backoff(repo, &fingerprint, svc);
+            set_busy(shared, repo,
+                "Update deferred (service-owned)");
+            set_status(shared, format!(
+                "{} service cannot be stopped — update \
+                 deferred to its own updater", app.name));
+            return false;
+        }
+        let outcome = kill_process_tree(&app.exe_path, &app.name);
+        if !outcome.closed {
+            if outcome.access_denied {
+                record_force_backoff(repo, &fingerprint,
+                    "access-denied");
+            }
             service_control(repo, &app.name, "start");
-            set_busy(shared, repo, "Update deferred (in use)");
+            set_busy(shared, repo, if outcome.access_denied {
+                "Update deferred (access denied)"
+            } else { "Update deferred (in use)" });
             set_status(shared, format!(
                 "{} would not close — update still deferred",
                 app.name));
@@ -2637,6 +2810,26 @@ fn manual_uninstall(shared: &SharedState, repo: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn force_backoff_active_only_same_fingerprint_within_24h() {
+        let e = ForceBackoff { fingerprint: "fp1".into(),
+            until_epoch: 200_000, reason: "service-owned".into() };
+        assert!(force_backoff_active(&e, "fp1", 199_999));
+        // New fingerprint retries at once.
+        assert!(!force_backoff_active(&e, "fp2", 199_999));
+        // Expiry retries even for the same fingerprint.
+        assert!(!force_backoff_active(&e, "fp1", 200_000));
+        assert_eq!(FORCE_BACKOFF_SECS, 24 * 3600);
+    }
+    #[test]
+    fn service_owned_gate_only_for_known_service() {
+        assert_eq!(app_service("Homestead"),
+                   Some("HomesteadService"));
+        assert_eq!(app_service("PaperTrail"), None);
+        // Non-Windows / elevated: never gated by this check in
+        // tests (cfg), and unknown repos are never gated.
+        assert!(!service_owned_unelevated("PaperTrail"));
+    }
     #[test]
     fn always_force_defaults_off_and_old_prefs_parse() {
         assert!(!Prefs::default().always_force_update);

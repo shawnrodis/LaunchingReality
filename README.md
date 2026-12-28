@@ -11,6 +11,17 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-28 (v0.1.0):** force update no longer
+kill-loops service-owned apps. Homestead's desktop process
+belongs to its SYSTEM service, so an unelevated launcher now
+defers to Homestead's own updater instead of stopping the
+service, UAC-killing its child, and fighting respawns every
+pass. Access-denied or not-stoppable (1052) outcomes record a
+persisted 24-hour backoff for that fingerprint (a new
+fingerprint retries), the card says the update is deferred
+service-owned, and install fingerprints are recorded only
+after re-detection verifies the install landed.
+
 **Patched 2026-12-28 (v0.1.0):** Settings is now a
 full-window page inside the main window — back arrow and
 heading in the top bar, same General / Updates / Storage /
