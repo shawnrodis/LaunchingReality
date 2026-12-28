@@ -79,6 +79,60 @@ pub struct Shared {
     // into state.json for Companion/Homestead.
     pub catalog_meta: catalog::CatalogMeta,
     pub next_check_at: u64,
+    // Per-app action lifecycle for card locking:
+    // queued/running lock the button, landed/failed are
+    // terminal and unlock with the reason shown.
+    pub action_states: HashMap<String, ActionState>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActionState {
+    pub state: String, // queued|running|landed|failed
+    pub detail: String,
+    pub at_epoch: u64,
+}
+impl ActionState {
+    pub fn terminal(&self) -> bool {
+        matches!(self.state.as_str(), "landed" | "failed")
+    }
+    pub fn active(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "running")
+    }
+}
+
+/// Double-press gate: first press acquires, repeats are
+/// refused until the action reaches a terminal state and
+/// releases. Used by the card UI so a double-click cannot
+/// queue a second update.
+#[derive(Default)]
+pub struct UpdateGate {
+    active: std::collections::HashSet<String>,
+}
+impl UpdateGate {
+    pub fn try_press(&mut self, repo: &str) -> bool {
+        self.active.insert(repo.to_string())
+    }
+    pub fn finish(&mut self, repo: &str) {
+        self.active.remove(repo);
+    }
+    pub fn locked(&self, repo: &str) -> bool {
+        self.active.contains(repo)
+    }
+}
+
+fn set_action_state(shared: &SharedState, repo: &str,
+                    state: &str, detail: &str) {
+    if let Ok(mut s) = shared.lock() {
+        s.action_states.insert(repo.to_string(), ActionState {
+            state: state.to_string(),
+            detail: detail.to_string(),
+            at_epoch: now_epoch(),
+        });
+    }
+    diag::log_transition(
+        &format!("action-state-{repo}"), format!(
+        "action {repo}: state={state} detail={detail}"));
+    publish_state(shared, "action-state");
 }
 
 pub enum Cmd {
@@ -369,10 +423,34 @@ fn load_tracked() -> HashMap<String, Tracked> {
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 fn save_tracked(m: &HashMap<String, Tracked>) {
-    let _ = std::fs::create_dir_all(diag::app_dir());
-    if let Ok(s) = serde_json::to_string_pretty(m) {
-        let _ = std::fs::write(tracked_path(), s);
+    // Atomic: a torn installed.json read by another helper
+    // process parsed as empty and lost every recorded
+    // fingerprint, so landed updates read owed again.
+    if let Err(e) = remote::write_json_atomic(&tracked_path(), m) {
+        diag::log(format!("tracked fingerprints save failed: {e}"));
     }
+}
+/// Record a landed install's fingerprint and read it back:
+/// landed is only claimed when the record is on disk and
+/// assess will see it. Returns false (logged) otherwise.
+fn record_tracked_landed(repo: &str, version: &str,
+                         fingerprint: &str) -> bool {
+    let mut tracked = load_tracked();
+    tracked.insert(repo.to_string(), Tracked {
+        version: version.to_string(),
+        fingerprint: fingerprint.to_string(),
+        at_install: true,
+    });
+    save_tracked(&tracked);
+    let back = load_tracked();
+    let ok = back.get(repo).map(|t|
+        t.version == version && t.fingerprint == fingerprint
+            && t.at_install).unwrap_or(false);
+    diag::log(format!(
+        "tracked fingerprint {} repo={repo} version={version}          fingerprint={}",
+        if ok { "persisted+verified" } else { "PERSIST FAILED" },
+        diag::fingerprint_short(fingerprint)));
+    ok
 }
 pub fn load_history() -> Vec<String> {
     std::fs::read_to_string(history_path()).map(|s|
@@ -642,6 +720,80 @@ fn exe_candidates(app: &AppInfo) -> Vec<String> {
     v
 }
 
+/// Every plausible exe path under the given roots: folder
+/// variants (display name, repo, name without spaces) x exe
+/// candidates. Utility Closet lives at
+/// Program Files (x86)\UtilityCloset\
+/// utility_closet_flutter.exe and read installed=true with
+/// exe= empty when resolution missed it.
+fn exe_candidate_paths(app: &AppInfo, roots: &[PathBuf])
+    -> Vec<PathBuf> {
+    let mut folders = vec![app.name.clone(), app.repo.clone(),
+                           app.name.replace(' ', "")];
+    folders.sort();
+    folders.dedup();
+    let mut out = Vec::new();
+    for root in roots {
+        for folder in &folders {
+            for exe in exe_candidates(app) {
+                out.push(root.join(folder).join(exe));
+            }
+        }
+        // Directly under a root that is itself the install dir.
+        for exe in exe_candidates(app) {
+            out.push(root.join(exe));
+        }
+    }
+    out
+}
+fn windows_install_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(p) = std::env::var("LOCALAPPDATA") {
+        roots.push(PathBuf::from(&p).join("Programs"));
+        roots.push(PathBuf::from(&p));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)",
+                "ProgramW6432"] {
+        if let Ok(p) = std::env::var(var) {
+            roots.push(PathBuf::from(p));
+        }
+    }
+    // Literal fallbacks: a stripped environment must not
+    // make Program Files (x86) installs invisible.
+    for literal in [r"C:\Program Files",
+                    r"C:\Program Files (x86)"] {
+        let p = PathBuf::from(literal);
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+/// Find a candidate exe in a dir or one level below it
+/// (registry hints sometimes point at a parent folder).
+fn find_exe_under(app: &AppInfo, dir: &PathBuf)
+    -> Option<PathBuf> {
+    for exe in exe_candidates(app) {
+        let p = dir.join(&exe);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                for exe in exe_candidates(app) {
+                    let p = e.path().join(&exe);
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Run a console tool capturing output, CREATE_NO_WINDOW on
 /// Windows, with spawn + exit lines in the log (child pid,
 /// sanitized args, flags) so any stray console can be
@@ -831,7 +983,7 @@ fn registry_install_dir(app: &AppInfo) -> Option<PathBuf> {
             for line in reg_query(&key).lines() {
                 let (k, v) = reg_value(line);
                 if k == "InstallDir" && !v.is_empty() {
-                    return Some(PathBuf::from(v));
+                    return Some(PathBuf::from(strip_quotes_path(&v)));
                 }
             }
         }
@@ -946,13 +1098,18 @@ fn detect_installed_body_common(app: &mut AppInfo,
                     if let Some(d) = p.parent() { dirs.push(d.to_path_buf()); }
                 }
                 if app.exe_path.is_empty() {
-                    'outer: for dir in dirs {
-                        for exe in exe_candidates(app) {
-                            let p = dir.join(&exe);
-                            if p.exists() {
-                                app.exe_path = p.display().to_string();
-                                break 'outer;
-                            }
+                    for dir in &dirs {
+                        // Hints may be quoted or point at a
+                        // parent; search the dir and one
+                        // level below for the real exe.
+                        let clean = PathBuf::from(
+                            strip_quotes_path(
+                                &dir.to_string_lossy()));
+                        if let Some(p) =
+                            find_exe_under(app, &clean) {
+                            app.exe_path =
+                                p.display().to_string();
+                            break;
                         }
                     }
                 }
@@ -974,30 +1131,16 @@ fn detect_installed_body_common(app: &mut AppInfo,
                 }
             }
         }
-        // 3) Known install folders.
+        // 3) Known install folders (incl. literal Program
+        // Files (x86) fallback and folder-name variants).
         if app.exe_path.is_empty() {
-            let mut roots = Vec::new();
-            if let Ok(p) = std::env::var("LOCALAPPDATA") {
-                roots.push(PathBuf::from(&p).join("Programs"));
-                roots.push(PathBuf::from(&p));
-            }
-            if let Ok(p) = std::env::var("ProgramFiles") {
-                roots.push(PathBuf::from(p));
-            }
-            if let Ok(p) = std::env::var("ProgramFiles(x86)") {
-                roots.push(PathBuf::from(p));
-            }
-            'folders: for root in roots {
-                for folder in [app.name.clone(), app.repo.clone()] {
-                    for exe in exe_candidates(app) {
-                        let p = root.join(&folder).join(&exe);
-                        if p.exists() {
-                            app.installed = true;
-                            source = "known-folder";
-                            app.exe_path = p.display().to_string();
-                            break 'folders;
-                        }
-                    }
+            for p in exe_candidate_paths(
+                app, &windows_install_roots()) {
+                if p.exists() {
+                    app.installed = true;
+                    source = "known-folder";
+                    app.exe_path = p.display().to_string();
+                    break;
                 }
             }
         }
@@ -1097,6 +1240,22 @@ fn assess_inner(app: &mut AppInfo,
     let tracked_match = tracked.get(&app.repo)
         .map(|t| t.version == app.version && t.fingerprint == fp)
         .unwrap_or(false);
+    // A fingerprint recorded at a verified install that
+    // matches the latest asset is proof current, even when
+    // version detection lags (an installer that does not
+    // refresh DisplayVersion left FileNamerAI reading owed
+    // and reinstalling the same asset after landed=true).
+    if tracked_match && tracked.get(&app.repo)
+        .map(|t| t.at_install).unwrap_or(false) {
+        if app.installed_version != app.version {
+            diag::log_transition(
+                &format!("assess-landed-{}", app.repo), format!(
+                "assess {}: landed fingerprint matches latest                  v{} (detected version {:?} lags), current",
+                app.name, app.version, app.installed_version));
+            app.installed_version = app.version.clone();
+        }
+        return;
+    }
     if app.is_self() {
         let cur = catalog::version_tuple(catalog::VERSION);
         let new = catalog::version_tuple(&app.version);
@@ -2064,7 +2223,61 @@ fn set_busy(shared: &SharedState, repo: &str, busy: &str) {
 /// until the app owes another update or a new attempt starts,
 /// so "relaunch confirmed" is still on the card when Shawn
 /// looks, not just a footer that the next pass overwrites.
+fn card_notes_path() -> PathBuf {
+    diag::app_dir().join("card-notes.json")
+}
+fn load_card_notes() -> HashMap<String, String> {
+    std::fs::read_to_string(card_notes_path()).ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+fn persist_card_note(repo: &str, note: &str) {
+    // Only terminal confirmations persist across restarts;
+    // transient "reopening…" does not.
+    let terminal = note.starts_with("Updated")
+        || note.starts_with("Update failed")
+        || note.starts_with("Rolled back");
+    let mut all = load_card_notes();
+    if terminal {
+        all.insert(repo.to_string(), note.to_string());
+    } else if note.is_empty() {
+        all.remove(repo);
+    } else {
+        return;
+    }
+    let _ = remote::write_json_atomic(&card_notes_path(), &all);
+}
+/// Persistent visible confirmation after an update lands:
+/// version, patch time, updated time, relaunch verdict.
+/// Never a silent disappearance of the Update button.
+fn confirmation_note(version: &str, patch_epoch: u64,
+                     updated_epoch: u64,
+                     relaunch: RelaunchOutcome) -> String {
+    let mut parts = vec![format!("Updated to v{version}")];
+    let patch = catalog::patch_label(patch_epoch);
+    if !patch.is_empty() {
+        parts.push(patch);
+    }
+    let updated = catalog::updated_label(updated_epoch, false);
+    if !updated.is_empty() {
+        parts.push(updated);
+    }
+    parts.push(match relaunch {
+        RelaunchOutcome::Confirmed =>
+            "relaunch confirmed".to_string(),
+        RelaunchOutcome::Failed =>
+            "relaunch failed — open it from its card".to_string(),
+        RelaunchOutcome::NotRequired =>
+            "was not running, left closed".to_string(),
+    });
+    parts.join(" · ")
+}
+fn failure_note(detail: &str) -> String {
+    format!("Update failed: {detail}")
+}
+
 fn set_card_note(shared: &SharedState, repo: &str, note: &str) {
+    persist_card_note(repo, note);
     if let Ok(mut s) = shared.lock() {
         if let Some(a) = s.apps.iter_mut().find(|a| a.repo == repo) {
             if a.note != note {
@@ -2827,10 +3040,16 @@ fn refresh_apps(shared: &SharedState, force: bool)
         // Carry card outcome notes across the catalog swap
         // (fresh AppInfo has none); a newly owed update
         // clears the old outcome.
+        let persisted_notes = load_card_notes();
         for a in &mut apps {
             if !a.update_needed {
                 if let Some(o) = s.apps.iter().find(|o| o.repo == a.repo) {
                     a.note = o.note.clone();
+                }
+                if a.note.is_empty() {
+                    if let Some(n) = persisted_notes.get(&a.repo) {
+                        a.note = n.clone();
+                    }
                 }
             }
         }
@@ -3065,6 +3284,8 @@ fn check_and_update(shared: &SharedState, force: bool,
         // doesn't depend on which route its update took.
         let was_running = process_running(&app.exe_path);
         set_card_note(shared, &app.repo, "");
+        set_action_state(shared, &app.repo, "running",
+                         &format!("installing v{}", app.version));
         match install_app(app, shared) {
             Ok(true) => {
                 mark_pending_self_update();
@@ -3109,13 +3330,9 @@ fn check_and_update(shared: &SharedState, force: bool,
                 // Fingerprint + tile timestamp only once the
                 // install is verified landed by re-detection.
                 if landed {
-                    let mut tracked = load_tracked();
                     if let Some(asset) = app.platform_asset() {
-                        tracked.insert(app.repo.clone(), Tracked {
-                            version: app.version.clone(),
-                            fingerprint: asset.fingerprint(),
-                            at_install: true });
-                        save_tracked(&tracked);
+                        record_tracked_landed(&app.repo,
+                            &app.version, &asset.fingerprint());
                     }
                     record_last_updated(&app.repo, true);
                     installcache::promote_pending(
@@ -3141,6 +3358,26 @@ fn check_and_update(shared: &SharedState, force: bool,
                             ", relaunch FAILED",
                         RelaunchOutcome::NotRequired => "",
                     }));
+                if landed {
+                    let (patch_epoch, updated_epoch) =
+                        shared.lock().ok().and_then(|s|
+                            s.apps.iter()
+                                .find(|a| a.repo == app.repo)
+                                .map(|a| (a.patch_epoch,
+                                          a.last_updated_epoch)))
+                            .unwrap_or((0, now_epoch()));
+                    set_card_note(shared, &app.repo,
+                        &confirmation_note(&app.version,
+                            patch_epoch, updated_epoch, relaunch));
+                    set_action_state(shared, &app.repo, "landed",
+                        &format!("installed v{}", app.version));
+                } else {
+                    set_card_note(shared, &app.repo,
+                        &failure_note(
+                            "install not verified by re-detection"));
+                    set_action_state(shared, &app.repo, "failed",
+                        "install not verified by re-detection");
+                }
             }
             Err(e) => {
                 decide(&mut decisions, app, "install:failed", None);
@@ -3148,6 +3385,9 @@ fn check_and_update(shared: &SharedState, force: bool,
                     &installcache::cache_root(), &app.repo);
                 set_busy(shared, &app.repo, "");
                 failures.push(format!("{} ({e})", app.name));
+                set_card_note(shared, &app.repo,
+                              &failure_note(&e));
+                set_action_state(shared, &app.repo, "failed", &e);
                 record_history(shared, format!(
                     "{} update failed: {e}", app.name));
             }
@@ -3236,6 +3476,7 @@ fn manual_install(shared: &SharedState, repo: &str,
         let detail = format!(
             "{} is running — close it to install the update",
             app.name);
+        set_action_state(shared, repo, "failed", &detail);
         set_status(shared, detail.clone());
         return ManualOutcome::failed(detail);
     }
@@ -3245,6 +3486,8 @@ fn manual_install(shared: &SharedState, repo: &str,
     diag::log(format!(
         "install {}: lifecycle start repo={repo}          installed_version={} target={chosen} was_installed={was_installed}",
         app.name, app.installed_version));
+    set_action_state(shared, repo, "running",
+                     &format!("installing v{chosen}"));
     if reopen_background { set_card_note(shared, repo, ""); }
     match install_app_version(&app, shared, version) {
         Ok(true) => {
@@ -3281,7 +3524,7 @@ fn manual_install(shared: &SharedState, repo: &str,
                     .and_then(|r| r.platform_asset().cloned()),
                 None => app.platform_asset().cloned(),
             };
-            let verified = shared.lock().ok().and_then(|s|
+            let mut verified = shared.lock().ok().and_then(|s|
                 s.apps.iter().find(|a| a.repo == repo)
                     .map(|a| a.installed
                         && (a.installed_version == chosen
@@ -3294,12 +3537,14 @@ fn manual_install(shared: &SharedState, repo: &str,
             if verified {
                 let mut tracked = load_tracked();
                 if let Some(asset) = &asset {
-                    tracked.insert(app.repo.clone(), Tracked {
-                        version: chosen.clone(),
-                        fingerprint: asset.fingerprint(),
-                        at_install: true });
-                    save_tracked(&tracked);
+                    if !record_tracked_landed(&app.repo, &chosen,
+                                              &asset.fingerprint()) {
+                        diag::log(format!(
+                            "install {}: fingerprint did not                              persist; not claiming landed",
+                            app.name));
+                    }
                 }
+                let _ = &tracked;
                 record_last_updated(repo, true);
                 clear_force_backoff(repo);
                 clear_rollback_hold(repo);
@@ -3342,6 +3587,8 @@ fn manual_install(shared: &SharedState, repo: &str,
             set_busy(shared, repo, "");
             let detail = format!("{} install failed: {e}",
                                  app.name);
+            set_card_note(shared, repo, &failure_note(&e));
+            set_action_state(shared, repo, "failed", &e);
             set_status(shared, detail.clone());
             diag::log(format!(
                 "install {}: lifecycle end {:.1}s result=failed                  detail={e}",
@@ -4108,6 +4355,7 @@ fn force_update(shared: &SharedState, repo: &str,
         };
     }
     set_card_note(shared, repo, "");
+    set_action_state(shared, repo, "running", "force updating");
     let force_start = std::time::Instant::now();
     let was_running = process_running(&app.exe_path);
     diag::log(format!(
@@ -4209,6 +4457,22 @@ fn force_update(shared: &SharedState, repo: &str,
         "force update {}: lifecycle end {:.1}s result={} relaunch={:?}",
         app.name, force_start.elapsed().as_secs_f32(),
         if landed { "updated" } else { "not-landed" }, relaunch));
+    if landed {
+        let (patch_epoch, updated_epoch) = shared.lock().ok()
+            .and_then(|s| s.apps.iter()
+                .find(|a| a.repo == repo)
+                .map(|a| (a.patch_epoch, a.last_updated_epoch)))
+            .unwrap_or((0, now_epoch()));
+        set_card_note(shared, repo, &confirmation_note(
+            &app.version, patch_epoch, updated_epoch, relaunch));
+        set_action_state(shared, repo, "landed",
+            &format!("force-updated to v{}", app.version));
+    } else {
+        set_card_note(shared, repo,
+            &failure_note("force update did not land"));
+        set_action_state(shared, repo, "failed",
+            "force update did not land");
+    }
     ForceOutcome { landed, relaunch, self_restart: false }
 }
 
@@ -4699,6 +4963,20 @@ fn remote_rollback(shared: &SharedState, app: &AppInfo)
             redetect_local(shared);
             let relaunch = confirm_relaunch(
                 shared, &app.repo, was_running, true);
+            set_card_note(shared, &app.repo, &format!(
+                "Rolled back to v{} · {} · {}",
+                previous.version,
+                catalog::updated_label(now_epoch(), false),
+                match relaunch {
+                    RelaunchOutcome::Confirmed =>
+                        "relaunch confirmed",
+                    RelaunchOutcome::Failed =>
+                        "relaunch failed — open it from its card",
+                    RelaunchOutcome::NotRequired =>
+                        "was not running, left closed",
+                }));
+            set_action_state(shared, &app.repo, "landed",
+                &format!("rolled back to v{}", previous.version));
             record_history(shared, format!(
                 "{} rolled back to v{}", app.name,
                 previous.version));
@@ -4741,8 +5019,11 @@ fn manual_uninstall(shared: &SharedState, repo: &str)
         set_status(shared, detail.clone());
         return ManualOutcome::failed(detail);
     }
+    set_action_state(shared, repo, "running", "uninstalling");
     match uninstall_app(&app) {
         Ok(()) => {
+            set_action_state(shared, repo, "landed",
+                             "uninstalled");
             let mut tracked = load_tracked();
             tracked.remove(repo);
             save_tracked(&tracked);
@@ -4759,6 +5040,7 @@ fn manual_uninstall(shared: &SharedState, repo: &str)
             }
         }
         Err(e) => {
+            set_action_state(shared, repo, "failed", &e);
             let detail = format!("{} uninstall failed: {e}",
                                  app.name);
             set_status(shared, detail.clone());
@@ -5195,6 +5477,103 @@ mod tests {
         prefs.auto_update.insert("Picket".into(), false);
         assert!(rollback_excluded("Picket", &prefs),
                 "updater-excluded apps never roll back");
+    }
+    #[test]
+    fn landed_fingerprint_clears_owed_despite_version_lag() {
+        // Field 2026-12-28: FileNamerAI v1.4.13 landed=true
+        // twice yet the card still owed and Update
+        // reinstalled the same asset. A landed fingerprint
+        // matching the latest asset is current even when
+        // detected version lags behind.
+        let asset = Asset {
+            name: "FileNamerAI-Setup-v1.4.13.exe".into(),
+            url: "u".into(), size: 11627391,
+            updated_at: "2026-12-28T21:22:16Z".into(),
+            digest: "sha256:0b9c7bdaabef".into() };
+        let mut app = AppInfo { repo: "FileNamerAI".into(),
+            name: "File Namer AI".into(),
+            version: "1.4.13".into(), installed: true,
+            installed_version: "1.4.12".into(),
+            macos: Some(asset.clone()), windows: Some(asset),
+            ..Default::default() };
+        let mut tracked = HashMap::new();
+        assess(&mut app, &mut tracked);
+        assert!(app.update_needed, "owed before landing");
+        tracked.insert("FileNamerAI".into(), Tracked {
+            version: "1.4.13".into(),
+            fingerprint: app.platform_asset().unwrap()
+                .fingerprint(),
+            at_install: true });
+        assess(&mut app, &mut tracked);
+        assert!(!app.update_needed,
+                "landed => current, pending drops");
+        assert!(!app.update_unknown);
+        assert_eq!(app.installed_version, "1.4.13");
+        // A later same-version swap is owed again.
+        app.windows.as_mut().unwrap().digest =
+            "sha256:ffff".into();
+        app.macos.as_mut().unwrap().digest =
+            "sha256:ffff".into();
+        assess(&mut app, &mut tracked);
+        assert!(app.update_needed);
+    }
+    #[test]
+    fn double_press_cannot_retrigger_until_terminal() {
+        let mut gate = UpdateGate::default();
+        assert!(gate.try_press("FileNamerAI"));
+        assert!(gate.locked("FileNamerAI"));
+        // Double-click / repeat press: refused.
+        assert!(!gate.try_press("FileNamerAI"));
+        assert!(!gate.try_press("FileNamerAI"));
+        // Other apps are unaffected.
+        assert!(gate.try_press("Picket"));
+        // Unlock only on terminal finish.
+        gate.finish("FileNamerAI");
+        assert!(!gate.locked("FileNamerAI"));
+        assert!(gate.try_press("FileNamerAI"),
+                "retry after terminal is allowed");
+        // Action states: queued/running active, landed/
+        // failed terminal.
+        for (state, active, terminal) in [
+            ("queued", true, false), ("running", true, false),
+            ("landed", false, true), ("failed", false, true)] {
+            let a = ActionState { state: state.into(),
+                detail: String::new(), at_epoch: 1 };
+            assert_eq!(a.active(), active, "{state}");
+            assert_eq!(a.terminal(), terminal, "{state}");
+        }
+    }
+    #[test]
+    fn utility_closet_exe_candidate_paths() {
+        let app = AppInfo { repo: "UtilityCloset".into(),
+            name: "Utility Closet".into(),
+            ..Default::default() };
+        let roots = vec![
+            PathBuf::from(r"C:\Program Files (x86)"),
+            PathBuf::from(r"C:\Program Files"),
+        ];
+        let paths = exe_candidate_paths(&app, &roots);
+        let shown: Vec<String> = paths.iter()
+            .map(|p| p.display().to_string()
+                .replace('/', "\\")).collect();
+        assert!(shown.iter().any(|p| p.contains(
+            r"Program Files (x86)\UtilityCloset\utility_closet_flutter.exe")),
+            "{shown:?}");
+        assert!(shown.iter().any(|p| p.contains(
+            r"Program Files\UtilityCloset\utility_closet_flutter.exe")));
+    }
+    #[test]
+    fn confirmation_note_names_version_times_relaunch() {
+        let note = confirmation_note("1.4.13", 1798492936,
+            1798493370, RelaunchOutcome::Confirmed);
+        assert!(note.starts_with("Updated to v1.4.13"), "{note}");
+        assert!(note.contains("patch "), "{note}");
+        assert!(note.contains("Updated "), "{note}");
+        assert!(note.contains("relaunch confirmed"), "{note}");
+        let note = confirmation_note("1.4.13", 0, 0,
+            RelaunchOutcome::NotRequired);
+        assert!(note.contains("was not running"), "{note}");
+        assert_eq!(failure_note("boom"), "Update failed: boom");
     }
     #[test]
     fn stamp_roundtrip() {

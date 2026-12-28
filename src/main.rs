@@ -143,6 +143,11 @@ struct App {
     settings_tab: usize, // 0 General, 1 Updates, 2 Storage, 3 Diagnostics
     storage_sizes: std::collections::HashMap<String, u64>,
     status_note: String,
+    // Update-button lock: pressed once, disabled with
+    // progress until the engine reports landed/failed.
+    update_gate: engine::UpdateGate,
+    press_at: HashMap<String, u64>,
+    action_states: HashMap<String, engine::ActionState>,
     quitting: bool,
     hidden: bool,
     // repo -> (raw icon mtime, thumbnail px, texture).
@@ -499,6 +504,9 @@ impl App {
             search: String::new(), search_focus: false, detail: None, launch_opts: None, confirm: None,
             show_settings: false, settings_tab: 0, storage_sizes: Default::default(),
             status_note: String::new(),
+            update_gate: engine::UpdateGate::default(),
+            press_at: HashMap::new(),
+            action_states: HashMap::new(),
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), icon_stat_at: None,
             icon_cache_hits: 0, icon_cache_misses: 0,
@@ -560,16 +568,41 @@ impl App {
         { let _ = (ui, ctx); }
     }
 
+    /// First press locks; double-press is refused and
+    /// logged, never queued as a second update.
+    fn press_action(&mut self, repo: &str, action: &str) -> bool {
+        if self.action_states.get(repo)
+            .map(|s| s.active()).unwrap_or(false)
+            || !self.update_gate.try_press(repo) {
+            diag::log(format!(
+                "action: {action} {repo} ignored, already                  updating (button locked)"));
+            return false;
+        }
+        self.press_at.insert(repo.to_string(),
+                             remote::now_epoch());
+        diag::log(format!(
+            "action: {action} {repo} pressed, button locked              until landed/failed"));
+        true
+    }
+    fn action_locked(&self, repo: &str) -> bool {
+        self.update_gate.locked(repo)
+            || self.action_states.get(repo)
+                .map(|s| s.active()).unwrap_or(false)
+    }
+
     fn snapshot(&self) -> (Vec<AppInfo>, String, String, bool, Vec<String>,
-                           engine::Prefs, catalog::CatalogMeta, u64) {
+                           engine::Prefs, catalog::CatalogMeta, u64,
+                           HashMap<String, engine::ActionState>) {
         match self.shared.lock() {
             Ok(s) => (s.apps.clone(), s.status.clone(),
                       s.last_check.clone(), s.checking,
                       s.history.clone(), s.prefs.clone(),
-                      s.catalog_meta.clone(), s.next_check_at),
+                      s.catalog_meta.clone(), s.next_check_at,
+                      s.action_states.clone()),
             Err(_) => (vec![], String::new(), String::new(), false,
                        vec![], engine::Prefs::default(),
-                       catalog::CatalogMeta::default(), 0),
+                       catalog::CatalogMeta::default(), 0,
+                       HashMap::new()),
         }
     }
 
@@ -999,8 +1032,25 @@ impl eframe::App for App {
             ctx.request_screenshot(move |image| { let _ = tx.send(image); });
         }
 
-        let (apps, status, last_check, checking, _history, prefs, catalog_meta, next_check_at) =
+        let (apps, status, last_check, checking, _history, prefs, catalog_meta, next_check_at, action_states) =
             self.snapshot();
+        self.action_states = action_states;
+        // Unlock only on a terminal landed/failed state
+        // newer than the press, with its reason on the card.
+        let mut finished = Vec::new();
+        for (repo, at) in &self.press_at {
+            if let Some(state) = self.action_states.get(repo) {
+                if state.terminal() && state.at_epoch >= *at {
+                    finished.push(repo.clone());
+                }
+            }
+        }
+        for repo in finished {
+            self.update_gate.finish(&repo);
+            self.press_at.remove(&repo);
+            diag::log(format!(
+                "action: card {repo} button unlocked (terminal)"));
+        }
         // Gentle refresh while visible so busy/status land;
         // nothing while hidden (near-zero idle, no GPU work).
         if !self.hidden {
@@ -1754,18 +1804,21 @@ impl App {
                             .corner_radius(2.0)
                             .min_size(egui::vec2(160.0, 32.0)))
                             .clicked() {
-                            if action == "force" {
-                                diag::log(format!(
-                                    "action: force update {repo} confirmed"));
-                                let _ = self.cmd.send(
-                                    Cmd::ForceUpdate(repo.clone()));
-                            } else if action == "uninstall" {
-                                let _ = self.cmd.send(
-                                    Cmd::Uninstall(repo.clone()));
-                            } else {
-                                let _ = self.cmd.send(
-                                    Cmd::InstallVersion(
-                                        repo.clone(), version.clone()));
+                            if self.press_action(&repo, &action) {
+                                if action == "force" {
+                                    diag::log(format!(
+                                        "action: force update {repo} confirmed"));
+                                    let _ = self.cmd.send(
+                                        Cmd::ForceUpdate(repo.clone()));
+                                } else if action == "uninstall" {
+                                    let _ = self.cmd.send(
+                                        Cmd::Uninstall(repo.clone()));
+                                } else {
+                                    let _ = self.cmd.send(
+                                        Cmd::InstallVersion(
+                                            repo.clone(),
+                                            version.clone()));
+                                }
                             }
                             self.confirm = None;
                         }
@@ -2036,7 +2089,8 @@ impl App {
                                                     app.repo.clone(),
                                                     "downgrade".into(),
                                                     rel.version.clone()));
-                                            } else {
+                                            } else if self.press_action(
+                                                &app.repo, "install") {
                                                 let _ = self.cmd.send(
                                                     Cmd::InstallVersion(
                                                         app.repo.clone(),
@@ -2101,7 +2155,12 @@ impl App {
                                     });
                                 }
                                 if app.platform_asset().is_some()
-                                    && ui.button("Reinstall").clicked() {
+                                    && ui.add_enabled(
+                                        !self.action_locked(&app.repo),
+                                        egui::Button::new("Reinstall"))
+                                        .clicked()
+                                    && self.press_action(
+                                        &app.repo, "reinstall") {
                                     let _ = self.cmd.send(
                                         Cmd::Install(app.repo.clone()));
                                     ui.close();
@@ -2236,7 +2295,21 @@ impl App {
             // Bottom action row: download size left of the button
             // (installs only), button fills the rest of the card
             // width exactly — no inset.
-            if !app.busy.is_empty() {
+            let locked = self.action_locked(&app.repo);
+            if locked && app.busy.is_empty() {
+                // Pressed, engine has not reported progress
+                // yet: disabled button with progress, no
+                // second press possible.
+                ui.horizontal_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.add_enabled(false, egui::Button::new(
+                        egui::RichText::new("Updating…")
+                            .size(13.0).color(CYAN))
+                        .corner_radius(2.0)
+                        .min_size(egui::vec2(inner - 40.0, 38.0)));
+                });
+            } else if !app.busy.is_empty() {
                 ui.horizontal_centered(|ui| {
                     if app.busy.starts_with("Update deferred") {
                         let deferred_label = ui.label(
@@ -2280,7 +2353,10 @@ impl App {
             } else {
                 let (label, fill, show_size) =
                     if app.platform_asset().is_some() {
-                        if app.update_needed {
+                        if app.update_needed
+                            && app.note.starts_with("Update failed") {
+                            ("Retry update", egui::Color32::from_rgb(0x1d, 0x4e, 0x89), true)
+                        } else if app.update_needed {
                             ("Update", egui::Color32::from_rgb(0x1d, 0x4e, 0x89), true)
                         } else if app.installed {
                             ("Open", egui::Color32::from_rgb(0x12, 0x1a, 0x2a), false)
@@ -2343,7 +2419,8 @@ impl App {
                                 } else {
                                     self.open_counted(app, prefs);
                                 }
-                            } else {
+                            } else if self.press_action(
+                                &app.repo, label) {
                                 let _ = self.cmd.send(
                                     Cmd::Install(app.repo.clone()));
                             }
@@ -2402,14 +2479,22 @@ impl App {
                         && ui.button("Open").clicked() {
                         self.open_counted(app, prefs);
                     }
-                    let label = if app.update_needed { "Update now" }
+                    let locked = self.action_locked(&app.repo);
+                    let label = if locked { "Updating…" }
+                        else if app.note.starts_with("Update failed") {
+                            "Retry update"
+                        } else if app.update_needed { "Update now" }
                         else if app.installed { "Reinstall / patch" }
                         else { "Install" };
-                    if ui.button(label).clicked() {
+                    if ui.add_enabled(!locked,
+                        egui::Button::new(label)).clicked()
+                        && self.press_action(&app.repo, label) {
                         let _ = self.cmd.send(Cmd::Install(app.repo.clone()));
                     }
                     if app.installed && !app.is_self()
-                        && ui.button("Uninstall").clicked() {
+                        && ui.add_enabled(!locked,
+                            egui::Button::new("Uninstall")).clicked()
+                        && self.press_action(&app.repo, "uninstall") {
                         let _ = self.cmd.send(
                             Cmd::Uninstall(app.repo.clone()));
                     }

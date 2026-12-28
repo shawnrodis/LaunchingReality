@@ -1649,6 +1649,62 @@ mod tests {
         assert_eq!(backoff_until_for(200, 99, 2000, 1000), 0);
     }
     #[test]
+    fn phone_web_catalog_flags() {
+        // Field-verified shapes 2026-12-28: PhotoCraft is
+        // Android-only, Toolbox Android+web, Lumpiacraft
+        // web-only. None may claim a Windows installer.
+        let repos = serde_json::json!([
+            {"name":"PhotoCraftExpress","description":"",
+             "homepage":"","html_url":"",
+             "topics":["shawnrodis-app"]},
+            {"name":"Toolbox","description":"",
+             "homepage":"https://shawnrodis.github.io/Toolbox/",
+             "html_url":"","topics":["shawnrodis-app"]},
+            {"name":"Lumpiacraft","description":"",
+             "homepage":"https://shawnrodis.github.io/Lumpiacraft/",
+             "html_url":"","topics":["shawnrodis-app"]}
+        ]);
+        let mut releases = HashMap::new();
+        releases.insert("PhotoCraftExpress".into(),
+            serde_json::json!([{"tag_name":"v0.2.11",
+                "draft":false,"prerelease":false,"assets":[
+                {"name":"PhotoCraftExpress_v0.2.11.apk",
+                 "browser_download_url":"u","size":1,
+                 "updated_at":"t","digest":""}]}]));
+        releases.insert("Toolbox".into(),
+            serde_json::json!([{"tag_name":"v1.3.22",
+                "draft":false,"prerelease":false,"assets":[
+                {"name":"Toolbox_v1.3.22.apk",
+                 "browser_download_url":"u","size":1,
+                 "updated_at":"t","digest":""},
+                {"name":"Toolbox_v1.3.22.html",
+                 "browser_download_url":"u2","size":1,
+                 "updated_at":"t","digest":""}]}]));
+        releases.insert("Lumpiacraft".into(),
+            serde_json::json!([{"tag_name":"v1.2.0",
+                "draft":false,"prerelease":false,"assets":[
+                {"name":"Lumpiacraft-v1.2.0.html",
+                 "browser_download_url":"u","size":1,
+                 "updated_at":"t","digest":""}]}]));
+        let apps = build_catalog(&repos, &releases);
+        let get = |repo: &str| apps.iter()
+            .find(|a| a.repo == repo).unwrap();
+        let photo = get("PhotoCraftExpress");
+        assert!(photo.windows.is_none() && photo.macos.is_none());
+        assert!(photo.android.is_some());
+        assert!(photo.web_url.is_empty());
+        let toolbox = get("Toolbox");
+        assert!(toolbox.windows.is_none()
+            && toolbox.macos.is_none());
+        assert!(toolbox.android.is_some());
+        assert!(!toolbox.web_url.is_empty());
+        let lumpia = get("Lumpiacraft");
+        assert!(lumpia.windows.is_none()
+            && lumpia.macos.is_none()
+            && lumpia.android.is_none());
+        assert!(!lumpia.web_url.is_empty());
+    }
+    #[test]
     fn tile_timestamp_formats_local_cleanly() {
         // 2026-12-28T20:29:00Z at UTC-5 = Dec 28, 3:29 PM.
         let epoch = 1798489740u64;

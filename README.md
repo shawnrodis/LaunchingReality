@@ -48,7 +48,18 @@ first sighting and a newer exe no longer baseline over a
 same-version patch, explicit refresh is never deduped
 away, log rotation deletes the old log first, and the
 log exporter descends into Flutter's com.example folders.
-Same v0.1.0, rebuilt in place.
+Update buttons lock once pressed or once updating starts
+(disabled with progress, double-clicks cannot retrigger,
+unlocking only when the update lands or fails with its
+reason on the card); afterwards there is no Update button,
+just Open and a persistent confirmation naming the
+version, patch time, updated time, and relaunch verdict,
+or the failure reason with a Retry button. A landed
+install's fingerprint is persisted atomically and read
+back before I claim it landed, and it clears the owed
+state even when version detection lags, so the same asset
+is not reinstalled. Utility Closet's exe under Program
+Files (x86) resolves again. Same v0.1.0, rebuilt in place.
 
 **Patched 2026-12-28 (v0.1.0):** Force means force.
 Homestead's desktop process belongs to its SYSTEM service,
