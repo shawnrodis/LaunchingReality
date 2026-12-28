@@ -75,6 +75,19 @@ pub struct AppInfo {
     pub busy: String, // "", "Downloading…", "Installing…", "Deferred (in use)"
     #[serde(skip)]
     pub note: String, // last update outcome, e.g. "Updated · relaunch confirmed"
+    // Epoch secs the installed patch asset was published
+    // (fingerprint asset updated_at); 0 = unknown, never guessed.
+    #[serde(skip)]
+    pub patch_epoch: u64,
+    // Epoch secs Launching Reality last verified an install of
+    // this app landed here; 0 = never / unknown.
+    #[serde(skip)]
+    pub last_updated_epoch: u64,
+    // True when last_updated_epoch is the exe/bundle mtime
+    // fallback (never updated through the launcher), labeled
+    // "Installed" instead of "Updated" on the tile.
+    #[serde(skip)]
+    pub last_updated_from_mtime: bool,
 }
 impl AppInfo {
     pub fn is_self(&self) -> bool { self.repo == "LaunchingReality" }
@@ -104,6 +117,53 @@ pub fn fmt_size(bytes: u64) -> String {
     if bytes >= 1_000_000 { format!("{:.1} MB", bytes as f64 / 1_000_000.0) }
     else if bytes >= 1_000 { format!("{:.0} KB", bytes as f64 / 1_000.0) }
     else { format!("{bytes} B") }
+}
+
+/// "Dec 28, 3:21 PM" in local time (year added when it is
+/// not the current local year). Pure core takes an explicit
+/// offset so tests pin DST-side conversions exactly.
+pub fn fmt_local_epoch(epoch: u64) -> String {
+    use chrono::{Local, TimeZone};
+    let Some(dt) = Local.timestamp_opt(epoch as i64, 0).single()
+        else { return String::new() };
+    let now_year = Local::now().format("%Y").to_string();
+    if dt.format("%Y").to_string() == now_year {
+        dt.format("%b %-d, %-I:%M %p").to_string()
+    } else {
+        dt.format("%b %-d %Y, %-I:%M %p").to_string()
+    }
+}
+pub fn fmt_epoch_with_offset(epoch: u64, offset_secs: i32,
+                             now_epoch: u64) -> String {
+    use chrono::{FixedOffset, TimeZone};
+    let Some(off) = FixedOffset::east_opt(offset_secs) else {
+        return String::new() };
+    let Some(dt) = off.timestamp_opt(epoch as i64, 0).single()
+        else { return String::new() };
+    let now_year = off.timestamp_opt(now_epoch as i64, 0).single()
+        .map(|d| d.format("%Y").to_string()).unwrap_or_default();
+    if dt.format("%Y").to_string() == now_year {
+        dt.format("%b %-d, %-I:%M %p").to_string()
+    } else {
+        dt.format("%b %-d %Y, %-I:%M %p").to_string()
+    }
+}
+/// Tile line for when this copy was last updated here.
+/// Empty when unknown — the tile keeps its byline instead of
+/// inventing a time.
+pub fn updated_label(epoch: u64, from_mtime: bool) -> String {
+    if epoch == 0 { return String::new(); }
+    let when = fmt_local_epoch(epoch);
+    if when.is_empty() { return String::new(); }
+    format!("{} {when}", if from_mtime { "Installed" } else { "Updated" })
+}
+/// "patch Dec 28, 3:21 PM" for the installed asset's publish
+/// time; empty when the installed fingerprint is unknown.
+pub fn patch_label(epoch: u64) -> String {
+    if epoch == 0 { return String::new(); }
+    let when = fmt_local_epoch(epoch);
+    if when.is_empty() { String::new() }
+    else { format!("patch {when}") }
 }
 
 pub fn version_tuple(v: &str) -> (u64, u64, u64) {
@@ -1190,5 +1250,22 @@ mod tests {
         prune_dir(&dir, u64::MAX, 1, None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tile_timestamp_formats_local_cleanly() {
+        // 2026-12-28T20:29:00Z at UTC-5 = Dec 28, 3:29 PM.
+        let epoch = 1798489740u64;
+        assert_eq!(fmt_epoch_with_offset(epoch, -5 * 3600, epoch),
+                   "Dec 28, 3:29 PM");
+        // Same instant at UTC+14 crosses into Dec 29.
+        assert_eq!(fmt_epoch_with_offset(epoch, 14 * 3600, epoch),
+                   "Dec 29, 10:29 AM");
+        // A different year is shown, not hidden.
+        let old = epoch - 400 * 86400;
+        assert!(fmt_epoch_with_offset(old, -5 * 3600, epoch)
+            .contains("2025"));
+        // Unknown never fabricates a label.
+        assert_eq!(updated_label(0, false), "");
+        assert_eq!(patch_label(0), "");
     }
 }

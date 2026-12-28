@@ -2124,11 +2124,31 @@ impl App {
                         short_desc(&app.description))
                         .size(13.0).color(MUTED)).truncate());
                     ui.add_space(8.0);
+                    // One clean row, no extra card height:
+                    // left = when this copy was last updated
+                    // here ("Updated Dec 28, 3:29 PM", or
+                    // "Installed …" for the exe-mtime fallback;
+                    // byline when unknown), right = version
+                    // with the installed patch's publish time
+                    // ("v2.9.0 · patch Dec 28, 3:21 PM").
+                    // Both truncate instead of overlapping.
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("By Shawn Rodis")
-                            .size(12.0).color(MUTED));
+                        let updated = catalog::updated_label(
+                            app.last_updated_epoch,
+                            app.last_updated_from_mtime);
+                        let left = if updated.is_empty() {
+                            "By Shawn Rodis".to_string()
+                        } else { updated };
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(left)
+                                .size(11.5).color(MUTED)).truncate());
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
+                            let patch = catalog::patch_label(
+                                app.patch_epoch);
+                            let patch = if patch.is_empty() {
+                                String::new()
+                            } else { format!(" · {patch}") };
                             let (label, color) = if app.update_needed {
                                 // No bare "?": some installers
                                 // record no version anywhere.
@@ -2136,22 +2156,24 @@ impl App {
                                     format!("Update available · {}",
                                         app.version)
                                 } else {
-                                    format!("Update · {} → {}",
+                                    format!("Update · {}{patch} → {}",
                                         app.installed_version, app.version)
                                 },
                                  egui::Color32::from_rgb(0xf0, 0xb4, 0x29))
                             } else if app.installed {
-                                (format!("Current Version · {}",
+                                (format!("v{}{patch}",
                                     if app.installed_version.is_empty() {
                                         app.version.clone()
                                     } else { app.installed_version.clone() }),
                                  CYAN)
                             } else if !app.version.is_empty() {
-                                (format!("Available Version · {}",
+                                (format!("Available · {}",
                                     app.version), MUTED)
                             } else { ("No release yet".into(), MUTED) };
-                            ui.label(egui::RichText::new(label)
-                                .size(12.0).color(color));
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(label)
+                                    .size(11.5).color(color))
+                                .truncate());
                         });
                     });
                 });

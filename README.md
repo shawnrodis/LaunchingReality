@@ -54,8 +54,18 @@ turns off restart-on-failure so Windows can't respawn it
 mid-install, terminates the service process tree, waits
 for the service to report stopped, then installs,
 restarts the service, restores restart-on-failure, and
-the reopen is confirmed as above. Same v0.1.0, rebuilt
-in place.
+the reopen is confirmed as above. Each tile now also
+shows its times in the version row, local time: the
+installed version with its patch's publish time
+("v2.9.0 · patch Dec 28, 3:21 PM") and when that copy was
+last updated on this machine ("Updated Dec 28, 3:29 PM").
+The updated time is recorded only after an install is
+verified landed — auto, manual, force, elevated helper,
+and self-update confirmed on the next launch — and
+persists across restarts; apps never updated through the
+launcher show their exe/bundle time labeled "Installed"
+instead, and an unknown patch time is left off rather
+than guessed. Same v0.1.0, rebuilt in place.
 
 **Patched 2026-12-28 (v0.1.0):** Settings is now a
 full-window page inside the main window — back arrow and

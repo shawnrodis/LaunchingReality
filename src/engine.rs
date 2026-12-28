@@ -50,7 +50,16 @@ impl Prefs {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Tracked { version: String, fingerprint: String }
+struct Tracked {
+    version: String,
+    fingerprint: String,
+    // True only when the fingerprint was recorded after a
+    // verified landed install. A first-sighting baseline
+    // (false) must not dress the latest asset's publish time
+    // up as the installed patch time on the tile.
+    #[serde(default)]
+    at_install: bool,
+}
 
 #[derive(Default)]
 pub struct Shared {
@@ -133,6 +142,137 @@ fn clear_force_backoff(repo: &str) {
         }
     }
 }
+// ---- last-updated record (tile timestamp) ----
+// repo -> epoch secs Launching Reality last verified an
+// install of that app landed on this machine. Written only
+// on verified landed installs (auto, manual, force,
+// elevated helper, self-update confirmed on next launch) —
+// never on a check, download, or failure. Persisted so the
+// tile line survives restarts. Apps never updated through
+// the launcher fall back to the exe/bundle mtime, labeled
+// "Installed" on the tile, never "Updated".
+fn last_updated_path() -> PathBuf {
+    diag::app_dir().join("last-updated.json")
+}
+fn load_last_updated() -> HashMap<String, u64> {
+    std::fs::read_to_string(last_updated_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn save_last_updated(m: &HashMap<String, u64>) {
+    let _ = std::fs::create_dir_all(diag::app_dir());
+    if let Ok(json) = serde_json::to_string_pretty(m) {
+        let _ = std::fs::write(last_updated_path(), json);
+    }
+}
+/// Pure gate: the timestamp moves only for a verified
+/// landed install. Returns true when the map changed.
+fn apply_last_updated(map: &mut HashMap<String, u64>,
+                      repo: &str, epoch: u64, landed: bool) -> bool {
+    if !landed || epoch == 0 { return false; }
+    map.insert(repo.to_string(), epoch);
+    true
+}
+fn record_last_updated(repo: &str, landed: bool) {
+    let epoch = now_epoch();
+    let mut map = load_last_updated();
+    if apply_last_updated(&mut map, repo, epoch, landed) {
+        save_last_updated(&map);
+        diag::log(format!(
+            "last-updated recorded repo={repo} epoch={epoch}"));
+    }
+}
+fn clear_last_updated(repo: &str) {
+    let mut map = load_last_updated();
+    if map.remove(repo).is_some() { save_last_updated(&map); }
+}
+fn exe_mtime_epoch(exe_path: &str) -> u64 {
+    if exe_path.is_empty() { return 0; }
+    std::fs::metadata(exe_path).ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+/// Fill the tile timestamp fields from the persisted record,
+/// falling back to exe/bundle mtime (labeled Installed).
+/// Not-installed apps show nothing.
+fn fill_last_updated(app: &mut AppInfo,
+                     map: &HashMap<String, u64>) {
+    app.last_updated_epoch = 0;
+    app.last_updated_from_mtime = false;
+    if !app.installed { return; }
+    if let Some(epoch) = map.get(&app.repo).copied().filter(|e| *e > 0) {
+        app.last_updated_epoch = epoch;
+        return;
+    }
+    let mtime = exe_mtime_epoch(&app.exe_path);
+    if mtime > 0 {
+        app.last_updated_epoch = mtime;
+        app.last_updated_from_mtime = true;
+    }
+}
+/// Installed patch publish time from a recorded fingerprint
+/// (name|size|updated_at|digest). Only a fingerprint recorded
+/// at a verified install, or one the exe on disk is at least
+/// as new as, proves the tile's patch time; a first-sighting
+/// baseline alone does not.
+fn patch_epoch_from(tracked: Option<&Tracked>, exe_path: &str) -> u64 {
+    let Some(t) = tracked else { return 0 };
+    let Some(updated) = t.fingerprint.split('|').nth(2) else {
+        return 0 };
+    let Some(epoch) = parse_rfc3339(updated)
+        .filter(|e| *e > 0) else { return 0 };
+    if t.at_install || exe_mtime_epoch(exe_path) >= epoch as u64 {
+        epoch as u64
+    } else { 0 }
+}
+
+// Self-update lands after this process exits (helper swaps
+// the exe), so it cannot be verified before exit. A pending
+// marker written pre-exit is confirmed on next launch by a
+// changed build stamp; same stamp after an hour means the
+// helper never landed and the marker is dropped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingSelfUpdate { build_stamp: String, epoch: u64 }
+fn pending_self_path() -> PathBuf {
+    diag::app_dir().join("pending-self-update.json")
+}
+fn mark_pending_self_update() {
+    let pending = PendingSelfUpdate {
+        build_stamp: diag::BUILD_STAMP.to_string(),
+        epoch: now_epoch() };
+    let _ = std::fs::create_dir_all(diag::app_dir());
+    if let Ok(json) = serde_json::to_string_pretty(&pending) {
+        let _ = std::fs::write(pending_self_path(), json);
+    }
+    diag::log(format!(
+        "self-update pending marker written stamp={}",
+        pending.build_stamp));
+}
+fn confirm_pending_self_update() {
+    let Ok(text) = std::fs::read_to_string(pending_self_path())
+        else { return };
+    let Ok(pending) = serde_json::from_str::<PendingSelfUpdate>(&text)
+        else { let _ = std::fs::remove_file(pending_self_path());
+               return };
+    if pending.build_stamp != diag::BUILD_STAMP {
+        record_last_updated("LaunchingReality", true);
+        let mut tracked = load_tracked();
+        if let Some(t) = tracked.get_mut("LaunchingReality") {
+            t.at_install = true;
+            save_tracked(&tracked);
+        }
+        diag::log(format!(
+            "self-update landed confirmed stamp {} -> {}",
+            pending.build_stamp, diag::BUILD_STAMP));
+        let _ = std::fs::remove_file(pending_self_path());
+    } else if now_epoch().saturating_sub(pending.epoch) > 3600 {
+        diag::log(
+            "self-update pending marker expired unlanded; dropped");
+        let _ = std::fs::remove_file(pending_self_path());
+    }
+}
+
 /// True when this process itself runs elevated (the only case
 /// where stopping a SYSTEM service / killing its child is ours
 /// to do; otherwise no UAC kill loop).
@@ -718,6 +858,17 @@ fn process_running(exe_path: &str) -> bool {
 /// installed version is unknown, an exe older than the release
 /// asset means the copy predates it.
 fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
+    assess_inner(app, tracked);
+    // Tile timestamps, filled on every pass so a just-landed
+    // install shows its time after the post-install re-detect.
+    fill_last_updated(app, &load_last_updated());
+    app.patch_epoch = if app.installed {
+        patch_epoch_from(tracked.get(&app.repo), &app.exe_path)
+    } else { 0 };
+}
+
+fn assess_inner(app: &mut AppInfo,
+                tracked: &mut HashMap<String, Tracked>) {
     app.update_needed = false;
     let Some(asset) = app.platform_asset().cloned() else { return };
     if !app.installed || app.version.is_empty() { return; }
@@ -731,7 +882,7 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
             Some(t) if t.version == app.version =>
                 app.update_needed = t.fingerprint != fp,
             _ => { tracked.insert(app.repo.clone(),
-                Tracked { version: app.version.clone(), fingerprint: fp }); }
+                Tracked { version: app.version.clone(), fingerprint: fp, at_install: false }); }
         }
         return;
     }
@@ -750,12 +901,13 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
                      install, re-baselining fingerprint={}", app.name,
                     diag::fingerprint_short(&fp)));
                 tracked.insert(app.repo.clone(), Tracked {
-                    version: app.version.clone(), fingerprint: fp });
+                    version: app.version.clone(), fingerprint: fp,
+                    at_install: false });
             }
             Some(t) if t.version == app.version =>
                 app.update_needed = t.fingerprint != fp,
             _ => { tracked.insert(app.repo.clone(),
-                Tracked { version: app.version.clone(), fingerprint: fp }); }
+                Tracked { version: app.version.clone(), fingerprint: fp, at_install: false }); }
         }
         return;
     }
@@ -777,7 +929,8 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
             // changes the fingerprint and then counts.
             app.installed_version = app.version.clone();
             tracked.insert(app.repo.clone(), Tracked {
-                version: app.version.clone(), fingerprint: fp });
+                version: app.version.clone(), fingerprint: fp,
+                at_install: false });
         }
     }
 }
@@ -2015,6 +2168,7 @@ pub fn spawn_engine(shared: SharedState) -> Sender<Cmd> {
 }
 
 fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
+    confirm_pending_self_update();
     // Instant open from cache, then a real check.
     {
         let mut apps = catalog::cached_catalog();
@@ -2102,6 +2256,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 if let Some(app) = app {
                     match install_app(&app, &shared) {
                         Ok(true) => {
+                            mark_pending_self_update();
                             record_history(&shared,
                                 "Launching Reality reinstalled / patched".into());
                             diag::log("session end: reason=reinstall-self");
@@ -2393,6 +2548,7 @@ fn check_and_update(shared: &SharedState, force: bool,
         set_card_note(shared, &app.repo, "");
         match install_app(app, shared) {
             Ok(true) => {
+                mark_pending_self_update();
                 decide(&mut decisions, app, "install:self", None);
                 diag::log(format!(
                     "force decisions: {}", decisions.join(" | ")));
@@ -2403,7 +2559,8 @@ fn check_and_update(shared: &SharedState, force: bool,
                 if let Some(asset) = app.platform_asset() {
                     tracked.insert(app.repo.clone(), Tracked {
                         version: app.version.clone(),
-                        fingerprint: asset.fingerprint() });
+                        fingerprint: asset.fingerprint(),
+                        at_install: false });
                     save_tracked(&tracked);
                 }
                 diag::log("session end: reason=self-update-restart");
@@ -2411,19 +2568,38 @@ fn check_and_update(shared: &SharedState, force: bool,
             }
             Ok(false) => {
                 updated += 1;
-                let mut tracked = load_tracked();
-                if let Some(asset) = app.platform_asset() {
-                    tracked.insert(app.repo.clone(), Tracked {
-                        version: app.version.clone(),
-                        fingerprint: asset.fingerprint() });
-                    save_tracked(&tracked);
-                }
                 set_busy(shared, &app.repo, "");
                 redetect_local(shared);
+                // Landed proof before the new fingerprint is
+                // recorded: re-detect still compares against
+                // the old fingerprint, so update_needed alone
+                // would read false-negative on a same-version
+                // patch. The exe on disk being at least as new
+                // as the asset just installed is the proof.
                 let landed = shared.lock().ok().and_then(|s|
                     s.apps.iter().find(|a| a.repo == app.repo)
-                        .map(|a| a.installed && !a.update_needed))
+                        .map(|a| a.installed
+                            && (!a.update_needed
+                                || app.platform_asset().map(|asset|
+                                    exe_newer_than_asset(
+                                        &a.exe_path,
+                                        &asset.updated_at))
+                                    .unwrap_or(false))))
                     .unwrap_or(false);
+                // Fingerprint + tile timestamp only once the
+                // install is verified landed by re-detection.
+                if landed {
+                    let mut tracked = load_tracked();
+                    if let Some(asset) = app.platform_asset() {
+                        tracked.insert(app.repo.clone(), Tracked {
+                            version: app.version.clone(),
+                            fingerprint: asset.fingerprint(),
+                            at_install: true });
+                        save_tracked(&tracked);
+                    }
+                    record_last_updated(&app.repo, true);
+                    redetect_local(shared);
+                }
                 let relaunch = confirm_relaunch(
                     shared, &app.repo, was_running, landed);
                 decide(&mut decisions, app,
@@ -2508,6 +2684,7 @@ fn manual_install(shared: &SharedState, repo: &str,
     if reopen_background { set_card_note(shared, repo, ""); }
     match install_app_version(&app, shared, version) {
         Ok(true) => {
+            mark_pending_self_update();
             record_history(shared, format!(
                 "{} installed v{chosen} (self)", app.name));
             diag::log("session end: reason=self-install-restart");
@@ -2536,9 +2713,11 @@ fn manual_install(shared: &SharedState, repo: &str,
                 if let Some(asset) = asset {
                     tracked.insert(app.repo.clone(), Tracked {
                         version: chosen.clone(),
-                        fingerprint: asset.fingerprint() });
+                        fingerprint: asset.fingerprint(),
+                        at_install: true });
                     save_tracked(&tracked);
                 }
+                record_last_updated(repo, true);
                 clear_force_backoff(repo);
             } else {
                 diag::log(format!(
@@ -3229,6 +3408,8 @@ fn force_via_elevated_helper(shared: &SharedState,
             diag::log(format!(
                 "force update {}: elevated helper done \
                  landed={landed}", app.name));
+            record_last_updated(&app.repo, landed);
+            if landed { redetect_local(shared); }
             // Helper is only invoked when the app was running,
             // so reopening is owed; confirm it here, unelevated.
             let relaunch = if landed {
@@ -3382,6 +3563,8 @@ fn force_update(shared: &SharedState, repo: &str,
         s.apps.iter().find(|a| a.repo == repo)
             .map(|a| a.installed && !a.update_needed))
         .unwrap_or(false);
+    record_last_updated(repo, landed);
+    if landed { redetect_local(shared); }
     diag::log(format!(
         "force update {}: lifecycle end {:.1}s result={} relaunch={:?}",
         app.name, force_start.elapsed().as_secs_f32(),
@@ -3403,6 +3586,7 @@ fn manual_uninstall(shared: &SharedState, repo: &str) {
             let mut tracked = load_tracked();
             tracked.remove(repo);
             save_tracked(&tracked);
+            clear_last_updated(repo);
             record_history(shared, format!("{} uninstalled", app.name));
             redetect_local(shared);
             set_status(shared, format!("{} uninstalled", app.name));
@@ -3724,5 +3908,64 @@ mod tests {
     #[test]
     fn stamp_roundtrip() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+    #[test]
+    fn last_updated_moves_only_on_landed() {
+        let mut map = HashMap::new();
+        // Check/download/failure (landed=false): no timestamp.
+        assert!(!apply_last_updated(&mut map, "Homestead",
+                                    1798489740, false));
+        assert!(map.is_empty());
+        assert!(apply_last_updated(&mut map, "Homestead",
+                                   1798489740, true));
+        assert_eq!(map["Homestead"], 1798489740);
+        // A later failure does not move it.
+        assert!(!apply_last_updated(&mut map, "Homestead",
+                                    1798490000, false));
+        assert_eq!(map["Homestead"], 1798489740);
+        // Persistence roundtrip shape.
+        let json = serde_json::to_string(&map).unwrap();
+        let back: HashMap<String, u64> =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(back, map);
+    }
+
+    #[test]
+    fn patch_time_needs_proof_not_baseline() {
+        // Fingerprint asset updated 2026-12-28T20:21:33Z.
+        let fp = "Homestead-Setup-v2.9.0.exe|33246454|\
+                  2026-12-28T20:21:33Z|sha256:abc";
+        let baseline = Tracked { version: "2.9.0".into(),
+            fingerprint: fp.into(), at_install: false };
+        // Baseline + no exe proof: unknown, not fabricated.
+        assert_eq!(patch_epoch_from(Some(&baseline),
+                                    "/nonexistent"), 0);
+        // Recorded at a verified install: exact patch time.
+        let landed = Tracked { at_install: true, ..baseline };
+        assert_eq!(patch_epoch_from(Some(&landed),
+                                    "/nonexistent"), 1798489293);
+        assert_eq!(patch_epoch_from(None, "/nonexistent"), 0);
+    }
+
+    #[test]
+    fn last_updated_fallback_is_exe_mtime_labeled() {
+        let mut app = AppInfo { repo: "Picket".into(),
+            installed: true,
+            exe_path: std::env::current_exe().unwrap()
+                .display().to_string(),
+            ..Default::default() };
+        fill_last_updated(&mut app, &HashMap::new());
+        assert!(app.last_updated_epoch > 0);
+        assert!(app.last_updated_from_mtime);
+        // Persisted record wins over mtime, labeled Updated.
+        let mut map = HashMap::new();
+        map.insert("Picket".to_string(), 1798489740u64);
+        fill_last_updated(&mut app, &map);
+        assert_eq!(app.last_updated_epoch, 1798489740);
+        assert!(!app.last_updated_from_mtime);
+        // Not installed: nothing shown.
+        app.installed = false;
+        fill_last_updated(&mut app, &map);
+        assert_eq!(app.last_updated_epoch, 0);
     }
 }
