@@ -3029,6 +3029,11 @@ fn main() -> eframe::Result<()> {
     if engine::run_elevated_helper_if_requested() {
         return Ok(());
     }
+    // Elevated force-update helper likewise: no GUI, no
+    // single-instance mutex; it exits with the landed verdict.
+    if engine::run_force_update_helper_if_requested() {
+        return Ok(());
+    }
     diag::install_crash_hook();
     if !single_instance() { return Ok(()); }
     let started = std::time::Instant::now();

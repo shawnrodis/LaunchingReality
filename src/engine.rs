@@ -148,6 +148,46 @@ fn service_owned_unelevated(repo: &str) -> bool {
         && app_service(repo).is_some() && !self_elevated()
 }
 
+/// Who asked for a force update. Shawn, 2026-12-28: Force
+/// means force — the manual button AND the always-force
+/// toggle both push service-owned apps through, elevating
+/// once. The toggle differs only in UAC manners: one prompt
+/// per fingerprint, then a persisted backoff on decline or
+/// failure so tray passes never spam prompts. A manual click
+/// is explicit intent and overrides that backoff.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ForceOrigin { Manual, Auto }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ForceGate { Proceed, ElevateOnce, DeferBackoff }
+
+fn force_gate(service_owned_unelevated: bool,
+              origin: ForceOrigin,
+              blocking_backoff_active: bool) -> ForceGate {
+    if !service_owned_unelevated {
+        return ForceGate::Proceed;
+    }
+    match origin {
+        ForceOrigin::Manual => ForceGate::ElevateOnce,
+        ForceOrigin::Auto if blocking_backoff_active =>
+            ForceGate::DeferBackoff,
+        ForceOrigin::Auto => ForceGate::ElevateOnce,
+    }
+}
+
+/// Backoff reasons that stop the toggle asking again for a
+/// fingerprint. The legacy "service-owned" entry was a
+/// deferral, not a failed attempt — it must not block the
+/// first real force (that was the screenshot state).
+fn backoff_blocks_auto(reason: &str) -> bool {
+    matches!(reason, "uac-declined" | "elevated-failed"
+        | "not-stoppable" | "denied" | "access-denied")
+}
+
+fn uac_declined(err: &str) -> bool {
+    err.contains("administrator approval was declined")
+}
+
 /// One force-update decision for the per-pass summary log
 /// (2026-12-28 instrumentation): decision, fingerprint,
 /// backoff expiry, and the two facts that gate forcing —
@@ -1325,6 +1365,62 @@ pub fn run_elevated_helper_if_requested() -> bool {
     }
 }
 
+pub const FORCE_UPDATE_ELEVATED_FLAG: &str =
+    "--force-update-elevated";
+
+/// `--force-update-elevated <repo>`: this exe relaunched
+/// through one UAC prompt to force-update a service-owned
+/// app end to end (stop service, close tree, install,
+/// restart service) with no second prompt. Repo name is
+/// allowlist-shaped; nothing arbitrary runs elevated.
+/// GUI relaunch is left to the unelevated parent so the app
+/// does not come back running as administrator.
+fn parse_force_update_elevated(args: &[String])
+    -> Option<Result<String, String>> {
+    if args.first().map(|a| a.as_str())
+        != Some(FORCE_UPDATE_ELEVATED_FLAG) {
+        return None;
+    }
+    let repo = args.get(1).cloned().unwrap_or_default();
+    if args.len() == 2 && !repo.is_empty() && repo.len() <= 64
+        && repo.chars().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.')) {
+        Some(Ok(repo))
+    } else {
+        Some(Err(format!(
+            "usage: {FORCE_UPDATE_ELEVATED_FLAG} <repo>")))
+    }
+}
+
+pub fn run_force_update_helper_if_requested() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_force_update_elevated(&args) {
+        None => false,
+        Some(Err(e)) => {
+            diag::log(format!("force-update helper: {e}"));
+            std::process::exit(2);
+        }
+        Some(Ok(repo)) => {
+            diag::log(format!(
+                "force-update helper start: pid={} repo={repo} {}",
+                std::process::id(),
+                process_elevation(std::process::id())));
+            let shared: SharedState = Arc::new(Mutex::new(Shared {
+                prefs: load_prefs(), ..Default::default() }));
+            if let Err(e) = refresh_apps(&shared, false) {
+                diag::log(format!(
+                    "force-update helper: catalog failed: {e}"));
+                std::process::exit(2);
+            }
+            let landed = force_update(
+                &shared, &repo, ForceOrigin::Manual, false);
+            diag::log(format!(
+                "force-update helper end: repo={repo} landed={landed}"));
+            std::process::exit(if landed { 0 } else { 1 });
+        }
+    }
+}
+
 fn run_elevated_job(job: &ElevatedJob) -> i32 {
     let (tool, tool_args): (&str, Vec<String>) = match job {
         ElevatedJob::Taskkill(pid) => ("taskkill.exe",
@@ -1978,7 +2074,9 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 manual_install(&shared, &repo, Some(&v));
             }
             Ok(Cmd::Uninstall(repo)) => { manual_uninstall(&shared, &repo); }
-            Ok(Cmd::ForceUpdate(repo)) => { force_update(&shared, &repo); }
+            Ok(Cmd::ForceUpdate(repo)) => {
+                force_update(&shared, &repo, ForceOrigin::Manual, true);
+            }
             Ok(Cmd::ReinstallSelf) => {
                 let app = shared.lock().ok()
                     .and_then(|s| s.apps.iter().find(|a| a.is_self()).cloned());
@@ -2168,10 +2266,13 @@ fn check_and_update(shared: &SharedState, force: bool,
                 let persisted = load_force_backoff()
                     .get(&app.repo).cloned()
                     .filter(|e| force_backoff_active(
-                        e, &fingerprint, now_epoch()));
+                        e, &fingerprint, now_epoch())
+                        && backoff_blocks_auto(&e.reason));
                 if let Some(entry) = persisted {
-                    set_busy(shared, &app.repo,
-                        "Update deferred (service-owned)");
+                    set_busy(shared, &app.repo, if entry.reason
+                        == "uac-declined" {
+                        "Update deferred (approval declined)"
+                    } else { "Update deferred (service-owned)" });
                     diag::log(format!(
                         "auto-force {} skipped: persisted backoff \
                          reason={} until_epoch={} fingerprint={}",
@@ -2183,23 +2284,10 @@ fn check_and_update(shared: &SharedState, force: bool,
                     deferred.push(app.name.clone());
                     continue;
                 }
-                if service_owned_unelevated(&app.repo) {
-                    record_force_backoff(&app.repo, &fingerprint,
-                        "service-owned");
-                    set_busy(shared, &app.repo,
-                        "Update deferred (service-owned)");
-                    diag::log(format!(
-                        "auto-force {} deferred: desktop process \
-                         is service-owned and launcher is not \
-                         elevated; leaving it to the app's own \
-                         updater, no kill/UAC loop",
-                        app.name));
-                    decide(&mut decisions, app,
-                        "defer:service-owned",
-                        Some(now_epoch() + FORCE_BACKOFF_SECS));
-                    deferred.push(app.name.clone());
-                    continue;
-                }
+                // Service-owned is not a deferral anymore:
+                // the toggle forces it through one UAC prompt
+                // per fingerprint (force_update elevates;
+                // decline/failure records the backoff above).
                 if cooling {
                     set_busy(shared, &app.repo,
                         "Update deferred (in use)");
@@ -2216,7 +2304,8 @@ fn check_and_update(shared: &SharedState, force: bool,
                     "auto-force {}: always-force on, app running,                      closing to update fingerprint={}                      window_hidden={window_hidden}",
                     app.name,
                     diag::fingerprint_short(&fingerprint)));
-                let forced = force_update(shared, &app.repo);
+                let forced = force_update(shared, &app.repo,
+                    ForceOrigin::Auto, true);
                 decide(&mut decisions, app,
                     if forced { "force:updated" }
                     else { "force:failed-backoff-1h" }, None);
@@ -2707,21 +2796,174 @@ fn service_control(repo: &str, app_name: &str, verb: &str)
 fn service_control(_repo: &str, _app_name: &str, _verb: &str)
     -> &'static str { "none" }
 
+/// Per-app background capability metadata (Shawn,
+/// 2026-12-28): apps with a run-in-background/tray mode are
+/// meant to be resident, so a force update reopens them
+/// even if they were not visibly running. Foreground-only
+/// apps reopen only if they were running before — never
+/// cold-launch one just because it updated.
+fn runs_in_background(repo: &str) -> bool {
+    matches!(repo,
+        // Tray-resident, minimize/hide-on-close always on.
+        "Homestead"
+        // Resident desktop flyout/roll-up panels.
+        | "Picket"
+        // Resident tray mode.
+        | "UtilityCloset"
+        // This launcher itself lives in the tray.
+        | "LaunchingReality")
+}
+
 /// Relaunch decision (pure): after a force update lands,
 /// reopen when it was running before, and always for
-/// service-owned apps (Homestead) — killing the tree took
-/// the GUI down with the service, and Shawn expects it back
-/// even if the pre-check raced a respawn.
-fn should_relaunch(was_running: bool, service_owned: bool,
+/// background/tray apps — killing the tree took the
+/// resident process down, and Shawn expects it back even
+/// if the pre-check raced a respawn or it was tray-hidden.
+fn should_relaunch(was_running: bool, background_capable: bool,
                    landed: bool) -> bool {
-    landed && (was_running || service_owned)
+    landed && (was_running || background_capable)
 }
 
 /// Force update a deferred (running) app: close it, install,
 /// then reopen it. Manual path confirms in the UI first; the
 /// always-force toggle calls this directly. Returns whether
 /// the update landed (installed, no longer owed).
-fn force_update(shared: &SharedState, repo: &str) -> bool {
+/// Relaunch the GUI after a landed force update and verify
+/// a NEW pid appears: the restarted service shares the exe
+/// name, so any-pid matching verified falsely while the GUI
+/// never came back (field 2026-12-28). Runs unelevated in
+/// the parent even when the install ran in the helper.
+fn relaunch_gui(shared: &SharedState, repo: &str) -> bool {
+    let fresh = shared.lock().ok().and_then(|s| {
+        s.apps.iter().find(|a| a.repo == repo).cloned() });
+    let Some(fresh) = fresh else { return false };
+    if !fresh.installed || fresh.exe_path.is_empty() {
+        return false;
+    }
+    let before = matching_pids(&fresh.exe_path);
+    for attempt in 0..2 {
+        diag::log(format!(
+            "force update {}: relaunching GUI after install \
+             attempt={attempt} pids_before={before:?}",
+            fresh.name));
+        open_app(&fresh);
+        for _ in 0..30 {
+            let pids = matching_pids(&fresh.exe_path);
+            if pids.iter().any(|p| !before.contains(p)) {
+                diag::log(format!(
+                    "force update {}: relaunch verified \
+                     new pids={pids:?}", fresh.name));
+                return true;
+            }
+            std::thread::sleep(
+                std::time::Duration::from_millis(200));
+        }
+    }
+    diag::log(format!(
+        "force update {}: relaunch NOT verified (no new \
+         process after 2 attempts)", fresh.name));
+    false
+}
+
+/// Service-owned + unelevated: one UAC prompt relaunches
+/// this exe elevated to do the whole force update (stop
+/// service properly, close tree, install, restart service).
+/// Decline/failure records the persisted backoff so the
+/// toggle asks once per fingerprint; success clears it and
+/// the GUI is relaunched here, unelevated, verified by pid.
+#[cfg(target_os = "windows")]
+fn force_via_elevated_helper(shared: &SharedState,
+                             app: &AppInfo,
+                             origin: ForceOrigin,
+                             fingerprint: &str) -> bool {
+    set_busy(shared, &app.repo,
+        "Force updating (administrator)…");
+    set_status(shared, format!(
+        "Force updating {} — administrator approval needed",
+        app.name));
+    diag::log(format!(
+        "force update {}: service-owned, elevating once via \
+         UAC origin={origin:?} fingerprint={}",
+        app.name, diag::fingerprint_short(fingerprint)));
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            diag::log(format!(
+                "force update {}: current_exe failed: {e}",
+                app.name));
+            return false;
+        }
+    };
+    let args = format!(
+        "{FORCE_UPDATE_ELEVATED_FLAG} {}", app.repo);
+    match run_elevated_show(&exe, &args,
+                            &format!("force-update:{}", app.name),
+                            0, true, None) {
+        Ok(()) => {
+            clear_force_backoff(&app.repo);
+            set_busy(shared, &app.repo, "");
+            redetect_local(shared);
+            let landed = shared.lock().ok().and_then(|s|
+                s.apps.iter().find(|a| a.repo == app.repo)
+                    .map(|a| a.installed && !a.update_needed))
+                .unwrap_or(false);
+            diag::log(format!(
+                "force update {}: elevated helper done \
+                 landed={landed}", app.name));
+            if landed && should_relaunch(true,
+                    runs_in_background(&app.repo), landed) {
+                if relaunch_gui(shared, &app.repo) {
+                    set_status(shared, format!(
+                        "{} updated and relaunched", app.name));
+                } else {
+                    set_status(shared, format!(
+                        "{} updated but did not relaunch — \
+                         open it from its card", app.name));
+                }
+            } else {
+                set_status(shared, format!(
+                    "{} force update did not land", app.name));
+            }
+            landed
+        }
+        Err(e) if uac_declined(&e) => {
+            record_force_backoff(&app.repo, fingerprint,
+                "uac-declined");
+            set_busy(shared, &app.repo,
+                "Update deferred (approval declined)");
+            set_status(shared, format!(
+                "{} force update cancelled — administrator \
+                 approval was declined", app.name));
+            diag::log(format!(
+                "force update {}: UAC declined origin={origin:?}; \
+                 backoff recorded for this fingerprint, \
+                 manual Force can retry", app.name));
+            false
+        }
+        Err(e) => {
+            record_force_backoff(&app.repo, fingerprint,
+                "elevated-failed");
+            set_busy(shared, &app.repo,
+                "Update deferred (service-owned)");
+            set_status(shared, format!(
+                "{} force update failed: {e}", app.name));
+            diag::log(format!(
+                "force update {}: elevated helper failed: {e}; \
+                 backoff recorded for this fingerprint",
+                app.name));
+            false
+        }
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn force_via_elevated_helper(_shared: &SharedState,
+                             _app: &AppInfo,
+                             _origin: ForceOrigin,
+                             _fingerprint: &str) -> bool { false }
+
+fn force_update(shared: &SharedState, repo: &str,
+                origin: ForceOrigin,
+                allow_relaunch: bool) -> bool {
     let app = shared.lock().ok()
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
     let Some(app) = app else { return false };
@@ -2736,21 +2978,27 @@ fn force_update(shared: &SharedState, repo: &str) -> bool {
     if was_running {
         let fingerprint = app.platform_asset()
             .map(|a| a.fingerprint()).unwrap_or_default();
-        if service_owned_unelevated(repo) {
-            record_force_backoff(repo, &fingerprint,
-                "service-owned");
-            set_busy(shared, repo,
-                "Update deferred (service-owned)");
-            set_status(shared, format!(
-                "{} is service-owned — its own updater will \
-                 apply the patch; not force-closing it",
-                app.name));
-            diag::log(format!(
-                "force update {}: deferred service-owned \
-                 (unelevated launcher), no sc/kill/UAC; \
-                 Homestead self-update relaunches itself",
-                app.name));
-            return false;
+        let blocking = load_force_backoff().get(repo)
+            .map(|e| force_backoff_active(
+                e, &fingerprint, now_epoch())
+                && backoff_blocks_auto(&e.reason))
+            .unwrap_or(false);
+        match force_gate(service_owned_unelevated(repo),
+                         origin, blocking) {
+            ForceGate::ElevateOnce => {
+                return force_via_elevated_helper(
+                    shared, &app, origin, &fingerprint);
+            }
+            ForceGate::DeferBackoff => {
+                set_busy(shared, repo,
+                    "Update deferred (approval declined)");
+                diag::log(format!(
+                    "force update {}: auto-force backed off \
+                     for this fingerprint after decline/failure; \
+                     manual Force can retry", app.name));
+                return false;
+            }
+            ForceGate::Proceed => {}
         }
         set_busy(shared, repo, "Closing…");
         // Stop a respawning SYSTEM service first (only reached
@@ -2802,53 +3050,15 @@ fn force_update(shared: &SharedState, repo: &str) -> bool {
         s.apps.iter().find(|a| a.repo == repo)
             .map(|a| a.installed && !a.update_needed))
         .unwrap_or(false);
-    if should_relaunch(was_running,
-                       app_service(repo).is_some(), landed_pre) {
-        // Reopen with the fresh exe path after install.
-        // Verify a NEW pid appears: the restarted service
-        // shares the exe name, so any-pid matching verified
-        // falsely while the GUI never came back (field
-        // 2026-12-28: force-updated Homestead stayed closed).
-        let fresh = shared.lock().ok().and_then(|s| {
-            s.apps.iter().find(|a| a.repo == repo).cloned() });
-        if let Some(fresh) = fresh {
-            if fresh.installed && !fresh.exe_path.is_empty() {
-                let before = matching_pids(&fresh.exe_path);
-                let mut verified = false;
-                for attempt in 0..2 {
-                    diag::log(format!(
-                        "force update {}: relaunching GUI after \
-                         install attempt={attempt} pids_before={before:?}",
-                        fresh.name));
-                    open_app(&fresh);
-                    for _ in 0..30 {
-                        let pids = matching_pids(&fresh.exe_path);
-                        if pids.iter().any(|p| !before.contains(p)) {
-                            diag::log(format!(
-                                "force update {}: relaunch verified \
-                                 new pids={pids:?}",
-                                fresh.name));
-                            verified = true;
-                            break;
-                        }
-                        std::thread::sleep(
-                            std::time::Duration::from_millis(200));
-                    }
-                    if verified { break; }
-                }
-                if !verified {
-                    diag::log(format!(
-                        "force update {}: relaunch NOT verified \
-                         (no new process after 2 attempts)",
-                        fresh.name));
-                    set_status(shared, format!(
-                        "{} updated but did not relaunch — \
-                         open it from its card", fresh.name));
-                } else if !fresh.update_needed {
-                    set_status(shared, format!(
-                        "{} updated and relaunched", fresh.name));
-                }
-            }
+    if allow_relaunch && should_relaunch(was_running,
+                       runs_in_background(repo), landed_pre) {
+        if relaunch_gui(shared, repo) {
+            set_status(shared, format!(
+                "{} updated and relaunched", app.name));
+        } else {
+            set_status(shared, format!(
+                "{} updated but did not relaunch — \
+                 open it from its card", app.name));
         }
     }
     let landed = shared.lock().ok().and_then(|s|
@@ -2905,12 +3115,83 @@ mod tests {
     }
 
     #[test]
+    fn force_gate_manual_and_toggle_both_force_service_owned() {
+        // Manual click: always elevate, even after a decline.
+        assert_eq!(force_gate(true, ForceOrigin::Manual, false),
+                   ForceGate::ElevateOnce);
+        assert_eq!(force_gate(true, ForceOrigin::Manual, true),
+                   ForceGate::ElevateOnce);
+        // Toggle: elevate once per fingerprint...
+        assert_eq!(force_gate(true, ForceOrigin::Auto, false),
+                   ForceGate::ElevateOnce);
+        // ...then back off after decline/failure (no UAC spam).
+        assert_eq!(force_gate(true, ForceOrigin::Auto, true),
+                   ForceGate::DeferBackoff);
+        // Not service-owned/unelevated: plain path.
+        assert_eq!(force_gate(false, ForceOrigin::Auto, true),
+                   ForceGate::Proceed);
+        assert_eq!(force_gate(false, ForceOrigin::Manual, true),
+                   ForceGate::Proceed);
+    }
+
+    #[test]
+    fn legacy_service_owned_backoff_does_not_block_first_force() {
+        assert!(!backoff_blocks_auto("service-owned"));
+        assert!(backoff_blocks_auto("uac-declined"));
+        assert!(backoff_blocks_auto("elevated-failed"));
+        assert!(backoff_blocks_auto("not-stoppable"));
+        assert!(uac_declined(
+            "administrator approval was declined"));
+        assert!(!uac_declined("elevated run exited with code 1"));
+    }
+
+    #[test]
+    fn force_update_helper_args_allowlisted() {
+        let ok = vec![FORCE_UPDATE_ELEVATED_FLAG.to_string(),
+                      "Homestead".to_string()];
+        assert_eq!(parse_force_update_elevated(&ok),
+                   Some(Ok("Homestead".to_string())));
+        for bad in [
+            vec![FORCE_UPDATE_ELEVATED_FLAG.to_string()],
+            vec![FORCE_UPDATE_ELEVATED_FLAG.to_string(),
+                 "Homestead".to_string(), "extra".to_string()],
+            vec![FORCE_UPDATE_ELEVATED_FLAG.to_string(),
+                 "a/b".to_string()],
+            vec![FORCE_UPDATE_ELEVATED_FLAG.to_string(),
+                 "a b".to_string()],
+        ] {
+            assert!(matches!(parse_force_update_elevated(&bad),
+                             Some(Err(_))), "{bad:?}");
+        }
+        assert_eq!(parse_force_update_elevated(
+            &["--minimized".to_string()]), None);
+    }
+
+    #[test]
     fn relaunch_after_force_update_lands() {
+        // Was running: reopen whatever it is.
         assert!(should_relaunch(true, false, true));
-        // Homestead: service-owned always relaunches GUI.
+        // Background/tray app not visibly running: reopen.
         assert!(should_relaunch(false, true, true));
+        // Foreground-only app that was closed: stay closed.
         assert!(!should_relaunch(false, false, true));
+        // Nothing landed: never launch.
         assert!(!should_relaunch(true, true, false));
+        assert!(!should_relaunch(false, true, false));
+    }
+
+    #[test]
+    fn background_capability_metadata() {
+        for repo in ["Homestead", "Picket", "UtilityCloset",
+                     "LaunchingReality"] {
+            assert!(runs_in_background(repo), "{repo}");
+        }
+        for repo in ["PaperTrail", "PhotoCraftExpress",
+                     "FileNamerAI", "MasteringReality",
+                     "LevelingReality", "Toolbox",
+                     "Lumpiacraft", "HomesteadCompanion"] {
+            assert!(!runs_in_background(repo), "{repo}");
+        }
     }
     #[test]
     fn force_backoff_active_only_same_fingerprint_within_24h() {

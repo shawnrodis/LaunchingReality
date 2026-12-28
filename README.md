@@ -11,25 +11,31 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
-**Patched 2026-12-28 (v0.1.0):** force update no longer
-kill-loops service-owned apps. Homestead's desktop process
-belongs to its SYSTEM service, so an unelevated launcher now
-defers to Homestead's own updater instead of stopping the
-service, UAC-killing its child, and fighting respawns every
-pass. Access-denied or not-stoppable (1052) outcomes record a
-persisted 24-hour backoff for that fingerprint (a new
-fingerprint retries), the card says the update is deferred
-service-owned, and install fingerprints are recorded only
-after re-detection verifies the install landed. Each check
-pass now ends with one force-decisions summary line naming
-every owed app's decision, fingerprint, backoff expiry,
-launcher elevation, and service ownership. When a force
-update does land (elevated path), Homestead's GUI is
-relaunched and verified by a new process appearing — the
-restarted service shares the exe name and used to satisfy
-the old any-process check while the GUI stayed closed;
-the deferred service-owned path leaves relaunch to
-Homestead's own updater, which relaunches itself.
+**Patched 2026-12-28 (v0.1.0):** Force means force.
+Homestead's desktop process belongs to its SYSTEM service,
+and force update used to defer to Homestead's own updater
+instead of actually forcing — the card said "Update
+deferred (service-owned)" next to a Force update button.
+Now both the Force update button and the always-force
+toggle push service-owned apps through: one administrator
+prompt relaunches the launcher elevated to stop the
+service properly, close the app, install, and restart the
+service, with no kill/respawn loop and no second prompt.
+The toggle asks once per update — if I decline the prompt
+or the elevated run fails, that update backs off for
+24 hours instead of prompting every pass, and the card
+says why; clicking Force update myself always retries.
+After a force update lands, apps with a
+run-in-background/tray mode (Homestead, Picket, Utility
+Closet) reopen even if they weren't visibly running,
+verified by a new process appearing; other apps reopen
+only if they were running before, never cold-launched
+just because they updated. Install fingerprints are
+recorded only after re-detection verifies the install
+landed, and each check pass ends with one force-decisions
+summary line naming every owed app's decision,
+fingerprint, backoff expiry, launcher elevation, and
+service ownership. Same v0.1.0, rebuilt in place.
 
 **Patched 2026-12-28 (v0.1.0):** Settings is now a
 full-window page inside the main window — back arrow and
