@@ -139,7 +139,8 @@ struct App {
     launch_opts: Option<(String, String)>, // repo, args being edited
     confirm: Option<(String, String, String)>, // repo, action, version
     show_settings: bool,
-    settings_tab: usize, // 0 General, 1 Updates, 2 Diagnostics
+    settings_tab: usize, // 0 General, 1 Updates, 2 Storage, 3 Diagnostics
+    storage_sizes: std::collections::HashMap<String, u64>,
     status_note: String,
     quitting: bool,
     hidden: bool,
@@ -479,7 +480,7 @@ impl App {
         Self {
             shared, cmd, filter: Filter::All,
             search: String::new(), search_focus: false, detail: None, launch_opts: None, confirm: None,
-            show_settings: false, settings_tab: 0,
+            show_settings: false, settings_tab: 0, storage_sizes: Default::default(),
             status_note: String::new(),
             quitting: false, hidden: start_hidden,
             textures: HashMap::new(), icon_stat_at: None,
@@ -881,7 +882,7 @@ impl eframe::App for App {
                             self.screenshot_panels.push(panel);
                         }
                     }
-                    if self.settings_tab < 2 {
+                    if self.settings_tab < 3 {
                         self.settings_tab += 1;
                         self.screenshot_wait = 20;
                         diag::log(format!(
@@ -1123,6 +1124,7 @@ impl eframe::App for App {
                     self.reg_hit("settings-gear", gear.rect);
                     if gear.clicked() {
                         self.show_settings = !self.show_settings;
+                                    if self.show_settings { self.storage_sizes.clear(); }
                         diag::log(format!(
                             "action: settings gear -> show_settings={}",
                             self.show_settings));
@@ -2333,7 +2335,37 @@ impl App {
             "Starts hidden; open or quit it from the tray icon.",
             "Closing the window hides to the tray. Updates keep \
              installing in the background, this launcher included.");
-        let tab = self.settings_tab.min(2);
+        let tab = self.settings_tab.min(3);
+        // Storage tab: measure installed app folders once per
+        // settings open (recursive, capped walk).
+        if tab == 2 && self.storage_sizes.is_empty() {
+            let apps = self.shared.lock()
+                .map(|s| s.apps.clone()).unwrap_or_default();
+            for app in apps.iter().filter(|a| a.installed
+                && !a.exe_path.is_empty()) {
+                if let Some(dir) = std::path::Path::new(&app.exe_path)
+                    .parent() {
+                    self.storage_sizes.insert(app.repo.clone(),
+                        dir_size_capped(dir, 20000));
+                }
+            }
+            diag::log(format!("settings storage: measured {} apps",
+                self.storage_sizes.len()));
+        }
+        let storage_apps: Vec<(String, String, u64)> = if tab == 2 {
+            let mut v: Vec<_> = self.shared.lock()
+                .map(|s| s.apps.iter().filter(|a| a.installed)
+                    .map(|a| (a.name.clone(),
+                        a.installed_version.clone(),
+                        *self.storage_sizes.get(&a.repo)
+                            .unwrap_or(&0))).collect())
+                .unwrap_or_default();
+            v.sort_by(|a, b| b.2.cmp(&a.2));
+            v
+        } else { Vec::new() };
+        let whats_new: String = self.shared.lock().ok()
+            .and_then(|s| s.apps.iter().find(|a| a.is_self())
+                .map(|a| a.notes.clone())).unwrap_or_default();
         let mut clicked_tab: Option<usize> = None;
         let resp = egui::Window::new("Settings")
             .open(&mut open)
@@ -2352,7 +2384,7 @@ impl App {
                 // ---- left nav
                 ui.vertical(|ui| {
                     ui.set_width(150.0);
-                    for (i, name) in ["General", "Updates", "Diagnostics"]
+                    for (i, name) in ["General", "Updates", "Storage", "Diagnostics"]
                         .iter().enumerate() {
                         let selected = tab == i;
                         let fill = if selected {
@@ -2442,6 +2474,47 @@ impl App {
                                  instead of about every 5.",
                                 &mut new_prefs.server_mode);
                         }
+                        2 => {
+                            let total: u64 = storage_apps.iter()
+                                .map(|a| a.2).sum();
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!(
+                                    "{} in total", fmt_bytes(total)))
+                                    .size(13.0).strong()
+                                    .color(egui::Color32::WHITE));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(
+                                        egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(
+                                        format!("{} installed",
+                                            storage_apps.len()))
+                                        .size(11.0).color(MUTED));
+                                });
+                            });
+                            ui.add_space(6.0);
+                            for (name, version, size) in &storage_apps {
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(
+                                        if version.is_empty() {
+                                            name.clone()
+                                        } else {
+                                            format!("{name}  {version}")
+                                        }).size(12.5));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(
+                                            egui::Align::Center), |ui| {
+                                        ui.label(egui::RichText::new(
+                                            fmt_bytes(*size))
+                                            .size(11.5).color(MUTED));
+                                    });
+                                });
+                            }
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(
+                                "Measured from each app's install                                  folder.")
+                                .size(11.0).color(MUTED));
+                        }
                         _ => {
                             let mut diag_on = diag::enabled();
                             if setting_row(ui, "Diagnostics logging",
@@ -2509,6 +2582,28 @@ impl App {
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
                         ui.set_width(192.0);
+                        if tab == 1 {
+                            ui.label(egui::RichText::new(format!(
+                                "What's new in {}", catalog::VERSION))
+                                .size(13.0).strong()
+                                .color(egui::Color32::WHITE));
+                            ui.add_space(8.0);
+                            let notes: String = whats_new.chars()
+                                .take(700).collect();
+                            ui.label(egui::RichText::new(
+                                if notes.trim().is_empty() {
+                                    "Release notes load with the catalog."
+                                        .to_string()
+                                } else { notes })
+                                .size(11.0).color(MUTED));
+                            ui.add_space(10.0);
+                            if ui.button("Full release notes").clicked() {
+                                diag::log("action: settings Full release notes");
+                                engine::open_url_quiet(
+                                    "https://github.com/shawnrodis/LaunchingReality/releases",
+                                    "release notes");
+                            }
+                        } else {
                         ui.label(egui::RichText::new("Runtime & folders")
                             .size(13.0).strong()
                             .color(egui::Color32::WHITE));
@@ -2549,6 +2644,7 @@ impl App {
                                     "logs");
                             }
                         });
+                        }
                     });
                 });
             });
@@ -2638,6 +2734,30 @@ fn toggle_switch(ui: &mut egui::Ui, value: &mut bool) -> bool {
         egui::pos2(knob_x, rect.center().y), egui::vec2(18.0, 18.0));
     ui.painter().rect_filled(knob, 2.0, egui::Color32::WHITE);
     resp.clicked()
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1_000_000_000 { format!("{:.1} GB", n as f64 / 1e9) }
+    else if n >= 1_000_000 { format!("{:.0} MB", n as f64 / 1e6) }
+    else if n >= 1_000 { format!("{:.0} KB", n as f64 / 1e3) }
+    else { format!("{n} B") }
+}
+
+fn dir_size_capped(dir: &std::path::Path, cap: usize) -> u64 {
+    let mut total = 0u64;
+    let mut seen = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > cap { return total; }
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() { stack.push(e.path()); }
+            else { total += md.len(); }
+        }
+    }
+    total
 }
 
 fn draw_qr(ui: &mut egui::Ui, url: &str, size: f32) {
