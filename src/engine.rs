@@ -148,6 +148,21 @@ fn service_owned_unelevated(repo: &str) -> bool {
         && app_service(repo).is_some() && !self_elevated()
 }
 
+/// One force-update decision for the per-pass summary log
+/// (2026-12-28 instrumentation): decision, fingerprint,
+/// backoff expiry, and the two facts that gate forcing —
+/// launcher elevation and service ownership. Pure,
+/// unit-tested; the pass logs one summary line total.
+fn force_decision_line(name: &str, decision: &str,
+                       fingerprint: &str, until_epoch: Option<u64>,
+                       elevated: bool, service_owned: bool)
+    -> String {
+    format!("{name}={decision} fp={} until={} elevated={elevated} service_owned={service_owned}",
+        diag::fingerprint_short(fingerprint),
+        until_epoch.map(|u| u.to_string())
+            .unwrap_or_else(|| "-".into()))
+}
+
 pub fn load_prefs() -> Prefs {
     std::fs::read_to_string(prefs_path()).ok()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -2106,6 +2121,20 @@ fn check_and_update(shared: &SharedState, force: bool,
     let mut updated = 0;
     let mut failures: Vec<String> = Vec::new();
     let mut deferred: Vec<String> = Vec::new();
+    // Per-pass decision summary (one log line, not spam):
+    // every owed app's force/install decision with the
+    // gating facts, so a field log explains itself.
+    let elevated = self_elevated();
+    let mut decisions: Vec<String> = Vec::new();
+    let mut decide = |decisions: &mut Vec<String>, app: &AppInfo,
+                      decision: &str, until: Option<u64>| {
+        let fp = app.platform_asset()
+            .map(|a| a.fingerprint()).unwrap_or_default();
+        decisions.push(force_decision_line(&app.name, decision,
+            &fp, until, elevated,
+            cfg!(target_os = "windows")
+                && app_service(&app.repo).is_some()));
+    };
     for app in ordered {
         if !app.installed || !app.update_needed { continue; }
         diag::log(format!(
@@ -2120,6 +2149,7 @@ fn check_and_update(shared: &SharedState, force: bool,
         if !prefs.auto_for(&app.repo) {
             diag::log(format!("update {} v{} available, auto-update off",
                 app.name, app.version));
+            decide(&mut decisions, app, "defer:auto-off", None);
             deferred.push(app.name.clone());
             continue;
         }
@@ -2147,6 +2177,9 @@ fn check_and_update(shared: &SharedState, force: bool,
                          reason={} until_epoch={} fingerprint={}",
                         app.name, entry.reason, entry.until_epoch,
                         diag::fingerprint_short(&fingerprint)));
+                    decide(&mut decisions, app,
+                        &format!("defer:backoff-{}", entry.reason),
+                        Some(entry.until_epoch));
                     deferred.push(app.name.clone());
                     continue;
                 }
@@ -2161,6 +2194,9 @@ fn check_and_update(shared: &SharedState, force: bool,
                          elevated; leaving it to the app's own \
                          updater, no kill/UAC loop",
                         app.name));
+                    decide(&mut decisions, app,
+                        "defer:service-owned",
+                        Some(now_epoch() + FORCE_BACKOFF_SECS));
                     deferred.push(app.name.clone());
                     continue;
                 }
@@ -2171,6 +2207,8 @@ fn check_and_update(shared: &SharedState, force: bool,
                         "auto-force {} skipped: cooling down after                          failed attempt fingerprint={}",
                         app.name,
                         diag::fingerprint_short(&fingerprint)));
+                    decide(&mut decisions, app,
+                        "defer:cooling-1h", None);
                     deferred.push(app.name.clone());
                     continue;
                 }
@@ -2178,7 +2216,11 @@ fn check_and_update(shared: &SharedState, force: bool,
                     "auto-force {}: always-force on, app running,                      closing to update fingerprint={}                      window_hidden={window_hidden}",
                     app.name,
                     diag::fingerprint_short(&fingerprint)));
-                if force_update(shared, &app.repo) {
+                let forced = force_update(shared, &app.repo);
+                decide(&mut decisions, app,
+                    if forced { "force:updated" }
+                    else { "force:failed-backoff-1h" }, None);
+                if forced {
                     clear_force_backoff(&app.repo);
                     if let Ok(mut s) = shared.lock() {
                         s.auto_force_failed.remove(&app.repo);
@@ -2201,6 +2243,7 @@ fn check_and_update(shared: &SharedState, force: bool,
             set_busy(shared, &app.repo, "Update deferred (in use)");
             diag::log(format!("update {} deferred: app is running",
                 app.name));
+            decide(&mut decisions, app, "defer:running", None);
             deferred.push(app.name.clone());
             continue;
         }
@@ -2213,6 +2256,9 @@ fn check_and_update(shared: &SharedState, force: bool,
         } else { app.installed_version.clone() };
         match install_app(app, shared) {
             Ok(true) => {
+                decide(&mut decisions, app, "install:self", None);
+                diag::log(format!(
+                    "force decisions: {}", decisions.join(" | ")));
                 record_history(shared, format!(
                     "{} updated {from} -> {} (self, from tray)",
                     app.name, app.version));
@@ -2227,6 +2273,7 @@ fn check_and_update(shared: &SharedState, force: bool,
                 std::process::exit(0);
             }
             Ok(false) => {
+                decide(&mut decisions, app, "install:updated", None);
                 updated += 1;
                 let mut tracked = load_tracked();
                 if let Some(asset) = app.platform_asset() {
@@ -2240,12 +2287,17 @@ fn check_and_update(shared: &SharedState, force: bool,
                 set_busy(shared, &app.repo, "");
             }
             Err(e) => {
+                decide(&mut decisions, app, "install:failed", None);
                 set_busy(shared, &app.repo, "");
                 failures.push(format!("{} ({e})", app.name));
                 record_history(shared, format!(
                     "{} update failed: {e}", app.name));
             }
         }
+    }
+    if !decisions.is_empty() {
+        diag::log(format!(
+            "force decisions: {}", decisions.join(" | ")));
     }
     // Re-detect after installs so cards show fresh versions.
     redetect_local(shared);
@@ -2810,6 +2862,22 @@ fn manual_uninstall(shared: &SharedState, repo: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[test]
+    fn force_decision_line_names_gating_facts() {
+        let line = force_decision_line("Homestead",
+            "defer:backoff-service-owned", "abcdef0123456789",
+            Some(1798600000), false, true);
+        assert!(line.contains("Homestead=defer:backoff-service-owned"));
+        assert!(line.contains("until=1798600000"));
+        assert!(line.contains("elevated=false"));
+        assert!(line.contains("service_owned=true"));
+        let line = force_decision_line("Picket",
+            "install:updated", "", None, true, false);
+        assert!(line.contains("until=-"));
+        assert!(line.contains("service_owned=false"));
+    }
+
     #[test]
     fn force_backoff_active_only_same_fingerprint_within_24h() {
         let e = ForceBackoff { fingerprint: "fp1".into(),

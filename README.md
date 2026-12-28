@@ -20,7 +20,10 @@ pass. Access-denied or not-stoppable (1052) outcomes record a
 persisted 24-hour backoff for that fingerprint (a new
 fingerprint retries), the card says the update is deferred
 service-owned, and install fingerprints are recorded only
-after re-detection verifies the install landed.
+after re-detection verifies the install landed. Each check
+pass now ends with one force-decisions summary line naming
+every owed app's decision, fingerprint, backoff expiry,
+launcher elevation, and service ownership.
 
 **Patched 2026-12-28 (v0.1.0):** Settings is now a
 full-window page inside the main window — back arrow and
