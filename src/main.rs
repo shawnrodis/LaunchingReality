@@ -2595,6 +2595,12 @@ fn single_instance() -> bool {
 fn single_instance() -> bool { true }
 
 fn main() -> eframe::Result<()> {
+    // Self-update helper mode first: no GUI, no single-instance
+    // mutex (the relaunched copy must be able to take it).
+    diag::init();
+    if engine::run_apply_update_helper_if_requested() {
+        return Ok(());
+    }
     diag::install_crash_hook();
     if !single_instance() { return Ok(()); }
     let started = std::time::Instant::now();
