@@ -47,7 +47,14 @@ closed. The reopen is verified by a new process appearing
 confirmed" line until the next update is owed — or says
 "relaunch failed" plainly if no new process appeared —
 and the log records "relaunch confirmed new_pid=…" or
-"relaunch failed" with the reason. Same v0.1.0, rebuilt
+"relaunch failed" with the reason. If the elevated helper
+still gets "sc stop FAILED 1052" (service not accepting
+stop), it no longer defers: it looks up the service pid,
+turns off restart-on-failure so Windows can't respawn it
+mid-install, terminates the service process tree, waits
+for the service to report stopped, then installs,
+restarts the service, restores restart-on-failure, and
+the reopen is confirmed as above. Same v0.1.0, rebuilt
 in place.
 
 **Patched 2026-12-28 (v0.1.0):** Settings is now a

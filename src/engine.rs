@@ -2817,15 +2817,157 @@ fn app_service(repo: &str) -> Option<&'static str> {
     match repo { "Homestead" => Some("HomesteadService"), _ => None }
 }
 
-/// Stop/start that service around a force update. No UAC
-/// escalation: 1052 (not stoppable) / access denied mean the
-/// service owns the process and the caller must back off.
-/// 1056 on start (already running) is benign. Returns
+/// Parse `sc queryex` output (pure): service pid + state word.
+/// Field 2026-12-28: elevated `sc stop HomesteadService`
+/// still FAILED 1052 (NOT_STOPPABLE — the running service
+/// process was not accepting STOP), so force needs the pid.
+fn parse_queryex(text: &str) -> (Option<u32>, Option<String>) {
+    let mut pid = None;
+    let mut state = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("PID") {
+            if let Some(v) = rest.trim_start_matches([' ', ':']).split_whitespace().next() {
+                pid = v.parse::<u32>().ok();
+            }
+        }
+        if let Some(rest) = t.strip_prefix("STATE") {
+            // "STATE              : 4  RUNNING"
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            if let Some(w) = words.iter().find(|w| w.chars().all(|c| c.is_ascii_alphabetic() || c == '_')) {
+                state = Some(w.to_string());
+            }
+        }
+    }
+    (pid, state)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ServiceStopFallback { KillServiceProcess, Defer }
+
+/// 1052 decision (pure): elevated means Force actually
+/// forces — terminate the service process tree ourselves.
+/// Unelevated never reaches here for service-owned apps
+/// (the gate elevates once first); defer rather than
+/// UAC-kill-loop if it somehow does.
+fn service_stop_fallback(elevated: bool, sc_result: &str)
+    -> ServiceStopFallback {
+    if elevated && sc_result == "not-stoppable" {
+        ServiceStopFallback::KillServiceProcess
+    } else {
+        ServiceStopFallback::Defer
+    }
+}
+
+/// Set when we cleared the service's restart-on-failure
+/// actions so SCM cannot respawn it mid-install (Homestead
+/// installs restart/5000/...); restored on the start path
+/// in this same process (the elevated helper does the
+/// whole stop -> install -> start sequence).
+static SERVICE_FAILURE_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn sc_text(app_name: &str, args: &[String]) -> String {
+    match run_captured(&format!("force-update:{app_name}:sc"),
+                       "sc.exe", args) {
+        Ok(o) => format!("{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)),
+        Err(e) => { diag::log(format!(
+            "force update {app_name}: sc {args:?} spawn failed: {e}"));
+            String::new() }
+    }
+}
+
+/// Elevated 1052 fallback: queryex for the service pid,
+/// disable restart-on-failure, taskkill /F /T the service
+/// process tree as administrator, wait until SCM reports
+/// STOPPED (pid 0). True only when actually stopped.
+#[cfg(target_os = "windows")]
+fn kill_service_process(svc: &str, app_name: &str) -> bool {
+    for round in 0..3 {
+        let text = sc_text(app_name,
+            &["queryex".into(), svc.into()]);
+        let (pid, state) = parse_queryex(&text);
+        diag::log(format!(
+            "force update {app_name}: queryex {svc} round={round} pid={pid:?} state={state:?}"));
+        if state.as_deref() == Some("STOPPED") || pid == Some(0) {
+            diag::log(format!(
+                "force update {app_name}: {svc} stopped"));
+            return true;
+        }
+        let Some(pid) = pid.filter(|p| *p != 0) else {
+            diag::log(format!(
+                "force update {app_name}: queryex gave no pid; cannot kill {svc}"));
+            return false;
+        };
+        if round == 0 {
+            // Stop SCM respawning it 5s after the kill,
+            // mid-install. Restored in service_control start.
+            let out = sc_text(app_name, &["failure".into(),
+                svc.into(), "reset=".into(), "86400".into(),
+                "actions=".into(), "".into()]);
+            let out2 = sc_text(app_name, &["failureflag".into(),
+                svc.into(), "0".into()]);
+            SERVICE_FAILURE_DISABLED.store(true,
+                std::sync::atomic::Ordering::SeqCst);
+            diag::log(format!(
+                "force update {app_name}: restart-on-failure disabled for {svc} during install: {} | {}",
+                out.trim().replace('\n', " | "),
+                out2.trim().replace('\n', " | ")));
+        }
+        diag::log(format!(
+            "force update {app_name}: sc stop {svc} was 1052 NOT_STOPPABLE even elevated; terminating service process tree pid={pid}"));
+        let denied = taskkill_fallback(pid, app_name);
+        if denied {
+            diag::log(format!(
+                "force update {app_name}: taskkill of service pid={pid} access denied despite elevation"));
+            return false;
+        }
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let (p2, st2) = parse_queryex(&sc_text(app_name,
+                &["queryex".into(), svc.into()]));
+            if st2.as_deref() == Some("STOPPED") || p2 == Some(0) {
+                diag::log(format!(
+                    "force update {app_name}: {svc} stopped after service-process kill pid={pid}"));
+                return true;
+            }
+        }
+        diag::log(format!(
+            "force update {app_name}: {svc} not stopped 15s after kill round={round}; re-checking"));
+    }
+    false
+}
+
+/// Restore restart-on-failure cleared by kill_service_process
+/// (Homestead's installed config: restart 5s/5s/30s).
+#[cfg(target_os = "windows")]
+fn restore_service_failure(svc: &str, app_name: &str) {
+    if !SERVICE_FAILURE_DISABLED.swap(false,
+            std::sync::atomic::Ordering::SeqCst) { return; }
+    let out = sc_text(app_name, &["failure".into(), svc.into(),
+        "reset=".into(), "86400".into(), "actions=".into(),
+        "restart/5000/restart/5000/restart/30000".into()]);
+    let out2 = sc_text(app_name, &["failureflag".into(),
+        svc.into(), "1".into()]);
+    diag::log(format!(
+        "force update {app_name}: restart-on-failure restored for {svc}: {} | {}",
+        out.trim().replace('\n', " | "),
+        out2.trim().replace('\n', " | ")));
+}
+
+/// Stop/start that service around a force update. 1056 on
+/// start (already running) is benign. Elevated + 1052
+/// (NOT_STOPPABLE) kills the service process tree instead
+/// of deferring — Force means force. Returns
 /// "ok" | "not-stoppable" | "denied" | "failed" | "none".
 #[cfg(target_os = "windows")]
 fn service_control(repo: &str, app_name: &str, verb: &str)
     -> &'static str {
     let Some(svc) = app_service(repo) else { return "none" };
+    if verb == "start" { restore_service_failure(svc, app_name); }
     let out = run_captured(
         &format!("force-update:{app_name}:sc"), "sc.exe",
         &[verb.into(), svc.into()]);
@@ -2839,11 +2981,22 @@ fn service_control(repo: &str, app_name: &str, verb: &str)
                 text.trim().replace('\n', " | ")
                     .chars().take(300).collect::<String>()));
             if text.contains("FAILED 1052") {
-                diag::log(format!(
-                    "force update {app_name}: sc {verb} {svc} \
-                     not stoppable (1052); service-owned, \
-                     backing off"));
-                return "not-stoppable";
+                match service_stop_fallback(self_elevated(),
+                                            "not-stoppable") {
+                    ServiceStopFallback::KillServiceProcess
+                        if verb == "stop" => {
+                        if kill_service_process(svc, app_name) {
+                            return "ok";
+                        }
+                        return "not-stoppable";
+                    }
+                    _ => {
+                        diag::log(format!(
+                            "force update {app_name}: sc {verb} {svc} \
+                             not stoppable (1052) unelevated; backing off"));
+                        return "not-stoppable";
+                    }
+                }
             }
             if text.contains("FAILED 1056") {
                 diag::log(format!(
@@ -3296,6 +3449,32 @@ mod tests {
                    ForceGate::Proceed);
         assert_eq!(force_gate(false, ForceOrigin::Manual, true),
                    ForceGate::Proceed);
+    }
+
+    #[test]
+    fn elevated_1052_kills_service_process_not_defer() {
+        // Field 2026-12-28: elevated helper, sc stop FAILED
+        // 1052 NOT_STOPPABLE, force deferred. Elevated must
+        // terminate the service process tree instead.
+        assert_eq!(service_stop_fallback(true, "not-stoppable"),
+                   ServiceStopFallback::KillServiceProcess);
+        assert_eq!(service_stop_fallback(false, "not-stoppable"),
+                   ServiceStopFallback::Defer);
+        assert_eq!(service_stop_fallback(true, "denied"),
+                   ServiceStopFallback::Defer);
+        assert_eq!(service_stop_fallback(true, "ok"),
+                   ServiceStopFallback::Defer);
+    }
+
+    #[test]
+    fn parse_queryex_pid_and_state() {
+        let running = "SERVICE_NAME: HomesteadService\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : 4  RUNNING\n                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n        CHECKPOINT         : 0x0\n        WAIT_HINT          : 0x0\n        PID                : 1636\n        FLAGS              :\n";
+        assert_eq!(parse_queryex(running),
+                   (Some(1636), Some("RUNNING".to_string())));
+        let stopped = "        STATE              : 1  STOPPED\n        PID                : 0\n";
+        assert_eq!(parse_queryex(stopped),
+                   (Some(0), Some("STOPPED".to_string())));
+        assert_eq!(parse_queryex("garbage"), (None, None));
     }
 
     #[test]
