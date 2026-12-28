@@ -331,17 +331,20 @@ fn hover_glow(ui: &mut egui::Ui, base: egui::Color32) {
     v.active.bg_stroke = egui::Stroke::new(1.0, cyan);
 }
 
-/// 36x28 toolbar icon button with a drawn 16px glyph (refresh /
-/// grid / list / gear) instead of a small unicode glyph.
+/// Toolbar icon button with a drawn glyph (refresh / grid /
+/// list / gear / back) instead of a small unicode glyph.
 fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
     -> egui::Response {
-    let size = if kind == "gear" { egui::vec2(36.0, 32.0) }
-               else { egui::vec2(36.0, 28.0) };
+    let size = if kind == "gear" || kind == "back" {
+        egui::vec2(36.0, 32.0)
+    } else { egui::vec2(36.0, 28.0) };
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
     let fill = if resp.hovered() {
         egui::Color32::from_rgb(0x1a, 0x26, 0x3d)
-    } else if kind == "gear" { egui::Color32::BLACK } else { BG };
+    } else if kind == "gear" || kind == "back" {
+        egui::Color32::BLACK
+    } else { BG };
     painter.rect_filled(rect, 2.0, fill);
     painter.rect_stroke(rect, 2.0,
         if resp.hovered() {
@@ -399,6 +402,17 @@ fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
                     [egui::pos2(c.x - 3.0, c.y + dy),
                      egui::pos2(c.x + 8.0, c.y + dy)], stroke);
             }
+        }
+        "back" => { // left arrow
+            painter.line_segment(
+                [egui::pos2(c.x + 7.0, c.y),
+                 egui::pos2(c.x - 7.0, c.y)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - 7.0, c.y),
+                 egui::pos2(c.x - 1.0, c.y - 6.0)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - 7.0, c.y),
+                 egui::pos2(c.x - 1.0, c.y + 6.0)], stroke);
         }
         _ => { // gear: ring + spokes, 18px across
             painter.circle_stroke(c, 5.5, stroke);
@@ -503,6 +517,44 @@ impl App {
 
     fn reg_hit(&mut self, label: &str, rect: egui::Rect) {
         self.hit_rects.push((label.to_string(), rect));
+    }
+
+    /// Windows caption buttons (min / max-restore / close) at
+    /// the right end of the top bar, on both pages.
+    fn caption_buttons(&mut self, ui: &mut egui::Ui,
+                       ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        {
+            ui.add_space(8.0);
+            let maximized = ctx.input(|i| i.viewport()
+                .maximized.unwrap_or(false));
+            let min = caption_button(ui, "min", "Minimize");
+            self.reg_hit("caption-min", min.rect);
+            if min.clicked() {
+                diag::log("action: caption-min -> Minimized(true)");
+                ctx.send_viewport_cmd(
+                    egui::ViewportCommand::Minimized(true));
+            }
+            let maxb = caption_button(ui,
+                if maximized { "restore" } else { "max" },
+                if maximized { "Restore" } else { "Maximize" });
+            self.reg_hit("caption-max", maxb.rect);
+            if maxb.clicked() {
+                diag::log(format!(
+                    "action: caption-max -> Maximized({})",
+                    !maximized));
+                ctx.send_viewport_cmd(
+                    egui::ViewportCommand::Maximized(!maximized));
+            }
+            let close = caption_button(ui, "close", "Close to tray");
+            self.reg_hit("caption-close", close.rect);
+            if close.clicked() {
+                diag::log("action: caption-close -> Close");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        { let _ = (ui, ctx); }
     }
 
     fn snapshot(&self) -> (Vec<AppInfo>, String, String, bool, Vec<String>,
@@ -852,12 +904,22 @@ impl eframe::App for App {
             self.hidden = false;
             if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
         }
-        // Ctrl+K search, like the reference layout.
+        // Ctrl+K search. From the settings page it returns to
+        // the apps first, since search lives there.
         if ctx.input(|i| i.modifiers.command
             && i.key_pressed(egui::Key::K)) {
-            diag::log("action: Ctrl+K -> focus search");
+            if self.show_settings {
+                diag::log("action: Ctrl+K in settings -> back to apps + focus search");
+                self.show_settings = false;
+            } else {
+                diag::log("action: Ctrl+K -> focus search");
+            }
             self.search_focus = true;
-            
+        }
+        if self.show_settings
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            diag::log("action: Esc in settings -> back to apps");
+            self.show_settings = false;
         }
 
         // Screenshot flow: main, then settings cropped + stitched.
@@ -874,8 +936,8 @@ impl eframe::App for App {
                 }
                 Some("settings") => {
                     // Capture every category, not just the
-                    // visible one: cycle tabs, crop each panel,
-                    // stitch main + all three.
+                    // visible one: cycle tabs, crop each
+                    // settings page, stitch main + all four.
                     if let Some(r) = self.settings_rect {
                         if let Some(panel) =
                             crop_image(&image, r, self.screenshot_ppp) {
@@ -967,6 +1029,39 @@ impl eframe::App for App {
                     #[cfg(not(target_os = "macos"))]
                     let lights_w = 0.0;
                     if lights_w > 0.0 { ui.add_space(lights_w); }
+                    if self.show_settings {
+                        // Settings is a full-window page, not a
+                        // popup: back arrow + heading replace
+                        // the logo/search/gear in the top bar.
+                        let back = icon_button(ui, "back",
+                            "Back to apps");
+                        self.reg_hit("settings-back", back.rect);
+                        if back.clicked() {
+                            diag::log("action: settings back -> apps");
+                            self.show_settings = false;
+                        }
+                        ui.add_space(10.0);
+                        let heading = ui.label(egui::RichText::new(
+                            "Settings").size(17.0).strong()
+                            .color(egui::Color32::WHITE));
+                        self.reg_hit("settings-heading",
+                                     heading.rect);
+                        ui.add_space(8.0);
+                        let version = ui.label(egui::RichText::new(
+                            format!("v{}", catalog::VERSION))
+                            .size(11.5).color(MUTED));
+                        #[cfg(target_os = "windows")]
+                        let caption_w = 3.0 * 46.0 + 8.0;
+                        #[cfg(not(target_os = "windows"))]
+                        let caption_w = 0.0;
+                        let used = lights_w + 36.0 + 10.0
+                            + heading.rect.width() + 8.0
+                            + version.rect.width();
+                        title_drag(ui, &ctx,
+                            (bar_w - used - caption_w).max(0.0));
+                        self.caption_buttons(ui, &ctx);
+                        return;
+                    }
                     // Wordmark with the app icon's launch
                     // chevrons integrated before the text.
                     let title_font = title_font_id(&ctx);
@@ -1123,47 +1218,25 @@ impl eframe::App for App {
                         &format!("Settings · v{}", catalog::VERSION));
                     self.reg_hit("settings-gear", gear.rect);
                     if gear.clicked() {
-                        self.show_settings = !self.show_settings;
-                                    if self.show_settings { self.storage_sizes.clear(); }
-                        diag::log(format!(
-                            "action: settings gear -> show_settings={}",
-                            self.show_settings));
+                        self.show_settings = true;
+                        self.storage_sizes.clear();
+                        diag::log("action: settings gear -> settings page");
                     }
-                    #[cfg(target_os = "windows")]
-                    {
-                        ui.add_space(8.0);
-                        let maximized = ctx.input(|i| i.viewport()
-                            .maximized.unwrap_or(false));
-                        let min = caption_button(ui, "min", "Minimize");
-                        self.reg_hit("caption-min", min.rect);
-                        if min.clicked() {
-                            diag::log("action: caption-min -> Minimized(true)");
-                            ctx.send_viewport_cmd(
-                                egui::ViewportCommand::Minimized(true));
-                        }
-                        let maxb = caption_button(ui,
-                            if maximized { "restore" } else { "max" },
-                            if maximized { "Restore" } else { "Maximize" });
-                        self.reg_hit("caption-max", maxb.rect);
-                        if maxb.clicked() {
-                            diag::log(format!(
-                                "action: caption-max -> Maximized({})",
-                                !maximized));
-                            ctx.send_viewport_cmd(
-                                egui::ViewportCommand::Maximized(!maximized));
-                        }
-                        let close = caption_button(ui, "close",
-                            "Close to tray");
-                        self.reg_hit("caption-close", close.rect);
-                        if close.clicked() {
-                            diag::log("action: caption-close -> Close");
-                            ctx.send_viewport_cmd(
-                                egui::ViewportCommand::Close);
-                        }
-                    }
+                    self.caption_buttons(ui, &ctx);
                 });
             });
             ui.separator();
+            if self.show_settings {
+                // Full-window settings page in place of the
+                // filter row + card grid; footer stays.
+                let body_h = (ui.available_height() - 44.0)
+                    .max(80.0);
+                ui.allocate_ui(
+                    egui::vec2(ui.available_width(), body_h),
+                    |ui| {
+                        self.settings_page(ui, &ctx, &status);
+                    });
+            } else {
             // ---- filter row: exact widths so the right cluster
             // (sort/refresh/view) never overlaps filters at
             // narrow sizes; filter buttons shrink first.
@@ -1301,6 +1374,7 @@ impl eframe::App for App {
                 |ui| {
                 self.apps_grid(ui, &ctx, &apps, &prefs);
             });
+            }
 
             // ---- footer ----
             ui.separator();
@@ -1445,9 +1519,8 @@ impl eframe::App for App {
             self.geo_audit("settings-open");
         }
         self.geo_settings_was_open = self.show_settings;
-        if self.show_settings {
-            self.settings_window(&ctx, &status);
-        }
+        // Settings renders as a page inside the central panel
+        // above; there is no overlay window to draw here.
         self.dialogs(&ctx, &apps);
     }
 }
@@ -2314,8 +2387,16 @@ impl App {
         if !open { self.detail = None; }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context, status: &str) {
-        let mut open = true;
+    /// Settings as a full-window page (back arrow + heading
+    /// live in the top bar): category nav left, controls
+    /// center, runtime/what's-new right, centered column,
+    /// scrolls when the window is short. Replaces the old
+    /// floating overlay window.
+    fn settings_page(&mut self, ui: &mut egui::Ui,
+                     ctx: &egui::Context, status: &str) {
+        // Capture-all crops this rect per category.
+        self.settings_rect = Some(ui.max_rect());
+        self.screenshot_ppp = ctx.pixels_per_point();
         let prefs = self.shared.lock().map(|s| s.prefs.clone())
             .unwrap_or_default();
         let mut new_prefs = prefs.clone();
@@ -2367,23 +2448,23 @@ impl App {
             .and_then(|s| s.apps.iter().find(|a| a.is_self())
                 .map(|a| a.notes.clone())).unwrap_or_default();
         let mut clicked_tab: Option<usize> = None;
-        let resp = egui::Window::new("Settings")
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .collapsible(false)
-            .resizable(true)
-            .default_width(920.0)
-            .default_height(520.0)
-            .frame(egui::Frame::new()
-                .fill(egui::Color32::from_rgb(0x0a, 0x0e, 0x16))
-                .stroke(egui::Stroke::new(1.0, BORDER))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::same(14)))
-            .show(ctx, |ui| {
+        let avail_w = ui.available_width();
+        let page_w = (avail_w - 32.0).min(1060.0).max(320.0);
+        let nav_w = 170.0;
+        let side_w = 250.0;
+        let main_w = (page_w - nav_w - side_w - 28.0).max(260.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+            ui.add_space(14.0);
             ui.horizontal_top(|ui| {
+                ui.add_space(((avail_w - page_w) / 2.0).max(16.0));
+                ui.vertical(|ui| {
+                ui.set_width(page_w);
+                ui.horizontal_top(|ui| {
                 // ---- left nav
                 ui.vertical(|ui| {
-                    ui.set_width(150.0);
+                    ui.set_width(nav_w);
                     for (i, name) in ["General", "Updates", "Storage", "Diagnostics"]
                         .iter().enumerate() {
                         let selected = tab == i;
@@ -2393,7 +2474,7 @@ impl App {
                         let r = egui::Frame::new().fill(fill)
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
-                                ui.set_width(130.0);
+                                ui.set_width(nav_w - 20.0);
                                 ui.label(egui::RichText::new(*name)
                                     .size(13.0).color(if selected {
                                         egui::Color32::WHITE
@@ -2407,18 +2488,20 @@ impl App {
                                  egui::pos2(rect.right(), rect.bottom())],
                                 egui::Stroke::new(2.0, CYAN));
                         }
+                        self.reg_hit(
+                            &format!("settings-tab-{name}"), r.rect);
                         if r.clicked() { clicked_tab = Some(i); }
                     }
                 });
                 ui.add_space(10.0);
                 // ---- main panel
                 ui.vertical(|ui| {
-                    ui.set_width(470.0);
+                    ui.set_width(main_w);
                     egui::Frame::new().fill(CARD)
                         .stroke(egui::Stroke::new(1.0, BORDER))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
-                        ui.set_width(442.0);
+                        ui.set_width(main_w - 28.0);
                         match tab {
                         0 => {
                             setting_row(ui, start_label, start_desc,
@@ -2580,12 +2663,12 @@ impl App {
                 ui.add_space(10.0);
                 // ---- runtime & folders
                 ui.vertical(|ui| {
-                    ui.set_width(220.0);
+                    ui.set_width(side_w);
                     egui::Frame::new().fill(CARD)
                         .stroke(egui::Stroke::new(1.0, BORDER))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
-                        ui.set_width(192.0);
+                        ui.set_width(side_w - 28.0);
                         if tab == 1 {
                             ui.label(egui::RichText::new(format!(
                                 "What's new in {}", catalog::VERSION))
@@ -2651,7 +2734,10 @@ impl App {
                         }
                     });
                 });
+                });
+                });
             });
+            ui.add_space(14.0);
             });
         if let Some(i) = clicked_tab {
             if i != self.settings_tab {
@@ -2676,11 +2762,6 @@ impl App {
             }
             engine::reconcile_autostart(&new_prefs);
         }
-        if let Some(resp) = resp {
-            self.settings_rect = Some(resp.response.rect);
-            self.screenshot_ppp = ctx.pixels_per_point();
-        }
-        if !open { self.show_settings = false; }
     }
 
 }
@@ -2941,6 +3022,11 @@ fn main() -> eframe::Result<()> {
     // mutex (the relaunched copy must be able to take it).
     diag::init();
     if engine::run_apply_update_helper_if_requested() {
+        return Ok(());
+    }
+    // Elevated console helper mode likewise: no GUI, no
+    // single-instance mutex, no console (GUI subsystem).
+    if engine::run_elevated_helper_if_requested() {
         return Ok(());
     }
     diag::install_crash_hook();

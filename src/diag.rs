@@ -54,6 +54,64 @@ pub fn log(msg: impl AsRef<str>) {
     }
 }
 
+/// Sanitize one spawn argument for the log: URLs collapse to
+/// their length (a prefilled-issue URL carries log text), the
+/// home folder collapses to ~, long args truncate.
+pub fn sanitize_spawn_arg(arg: &str) -> String {
+    if arg.contains("://") {
+        return format!("<url {} chars>", arg.chars().count());
+    }
+    let mut out = arg.to_string();
+    for var in ["USERPROFILE", "HOME"] {
+        if let Ok(home) = std::env::var(var) {
+            if !home.is_empty() && out.starts_with(&home) {
+                out = format!("~{}", &out[home.len()..]);
+                break;
+            }
+        }
+    }
+    if out.chars().count() > 90 {
+        out = format!("{}…",
+            out.chars().take(90).collect::<String>());
+    }
+    out
+}
+
+fn exe_basename(program: &str) -> &str {
+    program.rsplit(['\\', '/']).next().unwrap_or(program)
+}
+
+/// One line per console-capable spawn, so a stray console
+/// window can be pinned to the exact launch that made it:
+/// when, in what context, child pid, exe basename, sanitized
+/// args, and the creation flags it was given. The log line's
+/// own [epoch] prefix is the timestamp; ts= repeats it so
+/// the line stands alone when copied out.
+pub fn log_spawn(context: &str, pid: Option<u32>, program: &str,
+                 args: &[String], flags: Option<u32>) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let args: Vec<String> = args.iter()
+        .map(|a| sanitize_spawn_arg(a)).collect();
+    log(format!(
+        "spawn: ts={secs} context={context} parent_pid={} \
+         pid={} exe={} args={args:?} flags={}",
+        std::process::id(),
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+        exe_basename(program),
+        flags.map(|f| format!("0x{f:08x}"))
+            .unwrap_or_else(|| "none".into())));
+}
+
+/// Matching exit line for spawns we wait on.
+pub fn log_spawn_exit(context: &str, pid: Option<u32>,
+                      code: Option<i32>) {
+    log(format!(
+        "spawn-exit: context={context} pid={} code={code:?}",
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into())));
+}
+
 pub fn read_log() -> String {
     std::fs::read_to_string(log_path()).unwrap_or_else(|_| "(no log yet)".into())
 }
@@ -158,7 +216,13 @@ pub fn os_version_string() -> String {
                     "/v", name]);
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                let out = cmd.output().ok()?;
+                cmd.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let child = cmd.spawn().ok()?;
+                log_spawn("startup:os-version", Some(child.id()),
+                    "reg", &["query".into(), name.into()],
+                    Some(0x0800_0000));
+                let out = child.wait_with_output().ok()?;
                 let text = String::from_utf8_lossy(&out.stdout);
                 text.lines().find_map(|l| {
                     let l = l.trim();
@@ -180,9 +244,22 @@ pub fn os_version_string() -> String {
         #[cfg(target_os = "macos")]
         {
             let read = |arg: &str| -> String {
-                std::process::Command::new("sw_vers").arg(arg).output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_default()
+                let mut cmd = std::process::Command::new("sw_vers");
+                cmd.arg(arg)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                match cmd.spawn() {
+                    Ok(child) => {
+                        log_spawn("startup:os-version",
+                            Some(child.id()), "sw_vers",
+                            &[arg.to_string()], None);
+                        child.wait_with_output()
+                            .map(|o| String::from_utf8_lossy(&o.stdout)
+                                .trim().to_string())
+                            .unwrap_or_default()
+                    }
+                    Err(_) => String::new(),
+                }
             };
             return format!("{} {} ({})", read("-productName"),
                 read("-productVersion"), read("-buildVersion"))
@@ -210,5 +287,26 @@ pub fn fingerprint_short(fp: &str) -> String {
         "none recorded".to_string()
     } else {
         fp.chars().take(80).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spawn_args_sanitized() {
+        // URLs (prefilled issue drafts carry log text) never
+        // land in the spawn line.
+        assert_eq!(
+            sanitize_spawn_arg("https://example.com/x?body=secret"),
+            "<url 33 chars>");
+        // Long args truncate.
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_spawn_arg(&long).chars().count(), 91);
+        // Short plain args pass through.
+        assert_eq!(sanitize_spawn_arg("/S"), "/S");
+        assert_eq!(exe_basename(r"C:\Windows\System32\taskkill.exe"),
+                   "taskkill.exe");
+        assert_eq!(exe_basename("/usr/bin/open"), "open");
     }
 }

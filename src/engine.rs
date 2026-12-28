@@ -174,14 +174,38 @@ fn exe_candidates(app: &AppInfo) -> Vec<String> {
     v
 }
 
+/// Run a console tool capturing output, CREATE_NO_WINDOW on
+/// Windows, with spawn + exit lines in the log (child pid,
+/// sanitized args, flags) so any stray console can be
+/// traced to its launch.
+fn run_captured(context: &str, program: &str, args: &[String])
+    -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    diag::log_spawn(context, Some(pid), program, args,
+        if cfg!(target_os = "windows") {
+            Some(0x0800_0000)
+        } else { None });
+    let out = child.wait_with_output()?;
+    diag::log_spawn_exit(context, Some(pid), out.status.code());
+    Ok(out)
+}
+
 #[cfg(target_os = "windows")]
 fn reg_query(key: &str) -> String {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("reg")
-        .args(["query", key, "/s"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    run_captured("detect:reg-query", "reg",
+        &["query".into(), key.into(), "/s".into()])
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
 }
 
@@ -251,13 +275,11 @@ fn strip_quotes_path(s: &str) -> String {
 /// Version from the exe's version resource, if it has one.
 #[cfg(target_os = "windows")]
 fn exe_file_version(exe: &str) -> String {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let esc = exe.replace('\'', "''");
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-               &format!("$v=(Get-Item -LiteralPath '{esc}').VersionInfo; if ($v.FileVersion) {{ $v.FileVersion }} else {{ $v.ProductVersion }}")])
-        .creation_flags(CREATE_NO_WINDOW).output();
+    let out = run_captured("detect:exe-version", "powershell",
+        &["-NoProfile".into(), "-NonInteractive".into(),
+          "-Command".into(),
+          format!("$v=(Get-Item -LiteralPath '{esc}').VersionInfo; if ($v.FileVersion) {{ $v.FileVersion }} else {{ $v.ProductVersion }}")]);
     let v = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     // Normalize 0.1.0.0 -> 0.1.0
@@ -351,8 +373,6 @@ fn registry_install_dir(app: &AppInfo) -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn shortcut_target(app: &AppInfo) -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut links = Vec::new();
     if let Some(d) = dirs::desktop_dir() {
         links.push(d.join(format!("{}.lnk", app.name)));
@@ -367,10 +387,13 @@ fn shortcut_target(app: &AppInfo) -> Option<PathBuf> {
     for link in links {
         if !link.exists() { continue; }
         let esc = link.to_string_lossy().replace('\'', "''");
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                   &format!("(New-Object -ComObject WScript.Shell).CreateShortcut('{esc}').TargetPath")])
-            .creation_flags(CREATE_NO_WINDOW).output().ok()?;
+        let out = run_captured(
+            &format!("detect:shortcut-target {}", app.name),
+            "powershell",
+            &["-NoProfile".into(), "-NonInteractive".into(),
+              "-Command".into(),
+              format!("(New-Object -ComObject WScript.Shell).CreateShortcut('{esc}').TargetPath")])
+            .ok()?;
         let target = String::from_utf8_lossy(&out.stdout)
             .trim().to_string();
         let p = PathBuf::from(&target);
@@ -891,13 +914,25 @@ fn run_apply_update(job: &ApplyUpdate) {
     std::thread::sleep(std::time::Duration::from_secs(1));
     let mut cmd = std::process::Command::new(&job.installer);
     cmd.arg("/S")
-        .stdin(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    match cmd.output() {
+    let installer_run = cmd.spawn().and_then(|child| {
+        diag::log_spawn("self-update-helper:installer",
+            Some(child.id()),
+            &job.installer.to_string_lossy(),
+            &["/S".into()],
+            if cfg!(target_os = "windows") {
+                Some(0x0800_0000)
+            } else { None });
+        child.wait_with_output()
+    });
+    match installer_run {
         Ok(out) => diag::log(format!(
             "apply-update helper: installer exit {} code={:?} \
              stdout={:?} stderr={:?}",
@@ -917,13 +952,27 @@ fn run_apply_update(job: &ApplyUpdate) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     if let Some(dir) = job.relaunch.parent() {
         cmd.current_dir(dir);
     }
     match cmd.spawn() {
-        Ok(child) => diag::log(format!(
-            "apply-update helper: relaunched pid={} args={:?}, \
-             helper exiting", child.id(), job.relaunch_args)),
+        Ok(child) => {
+            diag::log_spawn("self-update-helper:relaunch",
+                Some(child.id()),
+                &job.relaunch.to_string_lossy(),
+                &job.relaunch_args,
+                if cfg!(target_os = "windows") {
+                    Some(0x0800_0000)
+                } else { None });
+            diag::log(format!(
+                "apply-update helper: relaunched pid={} args={:?}, \
+                 helper exiting", child.id(), job.relaunch_args))
+        }
         Err(e) => diag::log(format!(
             "apply-update helper: relaunch failed: {e} \
              os_error={:?}", e.raw_os_error())),
@@ -964,6 +1013,9 @@ fn spawn_apply_update_helper(installer: &std::path::Path,
         .stderr(std::process::Stdio::null())
         .creation_flags(HELPER_CREATION_FLAGS)
         .spawn().map_err(io_err)?;
+    diag::log_spawn("self-update:helper", Some(child.id()),
+        &helper.to_string_lossy(), &args,
+        Some(HELPER_CREATION_FLAGS));
     diag::log(format!(
         "apply-update helper spawned: pid={} flags=0x{:08x} \
          (CREATE_NO_WINDOW|DETACHED_PROCESS) helper={} args={:?}",
@@ -994,8 +1046,6 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
     set_busy(shared, &app.repo, "Installing…");
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if app.is_self() {
             // Hidden helper copy installs silently after this
             // process exits, then relaunches minimized to the
@@ -1013,8 +1063,9 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
             run_elevated(&file, "/S", &app.name)?;
             return Ok(false);
         }
-        match std::process::Command::new(&file)
-            .arg("/S").creation_flags(CREATE_NO_WINDOW).output() {
+        match run_captured(
+            &format!("install:{}", app.name),
+            &file.to_string_lossy(), &["/S".into()]) {
             Ok(out) => {
                 let status = out.status;
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1047,10 +1098,13 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
         let mount = std::env::temp_dir()
             .join(format!("lr-mount-{}", app.repo));
         let _ = std::fs::create_dir_all(&mount);
-        let st = std::process::Command::new("hdiutil")
-            .args(["attach", &file.to_string_lossy(), "-nobrowse",
-                   "-quiet", "-mountpoint", &mount.to_string_lossy()])
-            .status().map_err(io_err)?;
+        let st = run_captured(
+            &format!("install:{}:mount", app.name), "hdiutil",
+            &["attach".into(), file.to_string_lossy().into_owned(),
+              "-nobrowse".into(), "-quiet".into(),
+              "-mountpoint".into(),
+              mount.to_string_lossy().into_owned()])
+            .map(|o| o.status).map_err(io_err)?;
         if !st.success() {
             return Err(format!("could not mount DMG (hdiutil exit {:?})",
                                st.code()));
@@ -1063,10 +1117,12 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
                     let dest = PathBuf::from("/Applications")
                         .join(p.file_name().unwrap_or_default());
                     let _ = std::fs::remove_dir_all(&dest);
-                    result = std::process::Command::new("cp")
-                        .args(["-R", &p.to_string_lossy(),
-                               &dest.to_string_lossy()])
-                        .status().map_err(io_err)
+                    result = run_captured(
+                        &format!("install:{}:copy", app.name), "cp",
+                        &["-R".into(),
+                          p.to_string_lossy().into_owned(),
+                          dest.to_string_lossy().into_owned()])
+                        .map(|o| o.status).map_err(io_err)
                         .and_then(|s| if s.success() { Ok(()) }
                             else { Err(format!(
                                 "copy failed (cp exit {:?})", s.code())) });
@@ -1074,15 +1130,24 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
                 }
             }
         }
-        let _ = std::process::Command::new("hdiutil")
-            .args(["detach", &mount.to_string_lossy(), "-quiet"])
-            .status();
+        let _ = run_captured(
+            &format!("install:{}:detach", app.name), "hdiutil",
+            &["detach".into(),
+              mount.to_string_lossy().into_owned(),
+              "-quiet".into()]);
         result?;
         if app.is_self() {
             // Relaunch the new copy minimized, exit this one.
             let exe = std::env::current_exe().unwrap_or_default();
-            let _ = std::process::Command::new(&exe)
-                .arg("--minimized").spawn();
+            match std::process::Command::new(&exe)
+                .arg("--minimized").spawn() {
+                Ok(child) => diag::log_spawn(
+                    "self-update:relaunch", Some(child.id()),
+                    &exe.to_string_lossy(),
+                    &["--minimized".into()], None),
+                Err(e) => diag::log(format!(
+                    "self-update relaunch failed: {e}")),
+            }
             return Ok(true);
         }
         Ok(false)
@@ -1092,21 +1157,208 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
 }
 
 
-/// Run an installer/uninstaller elevated via UAC (ShellExecuteEx
-/// "runas") and wait. Admin installers (Mastering Reality,
-/// Utility Closet install into Program Files) fail with os error
-/// 740 when spawned normally from this unelevated tray app.
+/// Run a GUI installer/uninstaller elevated via UAC
+/// (ShellExecuteEx "runas") and wait. Installers that write to
+/// Program Files fail with os error 740 when spawned normally
+/// from this unelevated tray app. GUI-subsystem targets only:
+/// console tools must go through run_elevated_console below,
+/// because ShellExecuteEx cannot pass CREATE_NO_WINDOW and
+/// SW_HIDE alone is not a guarantee that no console window
+/// appears (or lingers) for an elevated console program.
 #[cfg(target_os = "windows")]
 fn run_elevated(file: &std::path::Path, args: &str, what: &str)
     -> Result<(), String> {
-    run_elevated_show(file, args, what, 0, true)
+    run_elevated_show(file, args, what, 0, true, None)
+}
+
+// ---- elevated console helper (no console window, ever) ----
+// taskkill.exe / sc.exe are console programs. Elevating them
+// directly left their visibility to SW_HIDE through the UAC
+// broker. Instead elevate a copy of this exe (GUI subsystem,
+// so it has no console at all) in --elevated-run mode; it
+// runs the one allowlisted System32 tool with
+// CREATE_NO_WINDOW, waits with a cap, logs its output, and
+// exits with its code. Nothing in the chain can show or
+// leave behind an empty console window.
+pub const ELEVATED_RUN_FLAG: &str = "--elevated-run";
+const ELEVATED_TIMEOUT_SECS: u64 = 60;
+
+#[derive(Debug, PartialEq)]
+enum ElevatedJob {
+    Taskkill(u32),
+    Service { verb: String, name: String },
+}
+
+/// `--elevated-run taskkill <pid>` or
+/// `--elevated-run sc <stop|start> <service>`. Allowlist only:
+/// no arbitrary program or arguments are ever run elevated.
+fn parse_elevated_run(args: &[String])
+    -> Option<Result<ElevatedJob, String>> {
+    if args.first().map(|a| a.as_str()) != Some(ELEVATED_RUN_FLAG) {
+        return None;
+    }
+    let job = match args.get(1).map(|a| a.as_str()) {
+        Some("taskkill") if args.len() == 3 => args[2]
+            .parse::<u32>().ok().filter(|pid| *pid > 0)
+            .map(ElevatedJob::Taskkill)
+            .ok_or_else(|| format!("bad pid {:?}", args[2])),
+        Some("sc") if args.len() == 4
+            && matches!(args[2].as_str(), "stop" | "start")
+            && !args[3].is_empty() && args[3].len() <= 128
+            && args[3].chars().next()
+                .map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+            && args[3].chars().all(|c| c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.')) =>
+            Ok(ElevatedJob::Service {
+                verb: args[2].clone(), name: args[3].clone() }),
+        _ => Err(format!(
+            "usage: {ELEVATED_RUN_FLAG} taskkill <pid> | \
+             {ELEVATED_RUN_FLAG} sc <stop|start> <service>")),
+    };
+    Some(job)
+}
+
+fn elevated_run_args(job: &ElevatedJob) -> Vec<String> {
+    match job {
+        ElevatedJob::Taskkill(pid) => vec![
+            ELEVATED_RUN_FLAG.into(), "taskkill".into(),
+            pid.to_string()],
+        ElevatedJob::Service { verb, name } => vec![
+            ELEVATED_RUN_FLAG.into(), "sc".into(),
+            verb.clone(), name.clone()],
+    }
+}
+
+/// Entry point checked in main() before the GUI and before
+/// single-instance. Exits with the tool's code so the parent
+/// sees the real result.
+pub fn run_elevated_helper_if_requested() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_elevated_run(&args) {
+        None => false,
+        Some(Err(e)) => {
+            diag::log(format!("elevated helper: {e}"));
+            std::process::exit(2);
+        }
+        Some(Ok(job)) => std::process::exit(run_elevated_job(&job)),
+    }
+}
+
+fn run_elevated_job(job: &ElevatedJob) -> i32 {
+    let (tool, tool_args): (&str, Vec<String>) = match job {
+        ElevatedJob::Taskkill(pid) => ("taskkill.exe",
+            vec!["/F".into(), "/T".into(), "/PID".into(),
+                 pid.to_string()]),
+        ElevatedJob::Service { verb, name } =>
+            ("sc.exe", vec![verb.clone(), name.clone()]),
+    };
+    let exe = std::path::PathBuf::from(
+        std::env::var("SystemRoot")
+            .unwrap_or_else(|_| r"C:\Windows".into()))
+        .join("System32").join(tool);
+    diag::log(format!(
+        "elevated helper start: pid={} tool={} args={tool_args:?}",
+        std::process::id(), exe.display()));
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&tool_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => {
+            diag::log_spawn(
+                &format!("elevated-helper:{tool}"),
+                Some(c.id()), &exe.to_string_lossy(), &tool_args,
+                if cfg!(target_os = "windows") {
+                    Some(0x0800_0000)
+                } else { None });
+            c
+        }
+        Err(e) => {
+            diag::log(format!(
+                "elevated helper: spawn failed: {e} os_error={:?}",
+                e.raw_os_error()));
+            return 1;
+        }
+    };
+    // Drain pipes on threads so a chatty tool cannot block on
+    // a full pipe while we poll for exit.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut p) = pipe {
+                use std::io::Read as _;
+                let _ = p.read_to_string(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_t = drain(child.stdout.take()
+        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let err_t = drain(child.stderr.take()
+        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(ELEVATED_TIMEOUT_SECS);
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                diag::log(format!(
+                    "elevated helper: {tool} still running after \
+                     {ELEVATED_TIMEOUT_SECS}s, killing it"));
+                let _ = child.kill();
+                let _ = child.wait();
+                break 1;
+            }
+            Ok(None) => std::thread::sleep(
+                std::time::Duration::from_millis(100)),
+            Err(e) => {
+                diag::log(format!(
+                    "elevated helper: wait failed: {e}"));
+                break 1;
+            }
+        }
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    diag::log_spawn_exit(&format!("elevated-helper:{tool}"),
+        Some(child.id()), Some(code));
+    diag::log(format!(
+        "elevated helper: {tool} exit code={code} stdout={:?} \
+         stderr={:?}, helper exiting",
+        stdout.trim().chars().take(500).collect::<String>(),
+        stderr.trim().chars().take(500).collect::<String>()));
+    code
+}
+
+/// Elevate this exe in --elevated-run mode (GUI subsystem, no
+/// console) to run one allowlisted console tool hidden.
+#[cfg(target_os = "windows")]
+fn run_elevated_console(job: &ElevatedJob, what: &str)
+    -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(io_err)?;
+    let args = elevated_run_args(job).join(" ");
+    diag::log(format!(
+        "{what}: elevated console helper {args} via {}",
+        exe.display()));
+    run_elevated_show(&exe, &args, what, 0, true,
+        Some(ELEVATED_TIMEOUT_SECS + 30))
 }
 #[cfg(target_os = "windows")]
 fn run_elevated_show(file: &std::path::Path, args: &str, what: &str,
-                     show: i32, wait: bool) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+                     show: i32, wait: bool,
+                     timeout_secs: Option<u64>)
+    -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE};
+        GetExitCodeProcess, GetProcessId, TerminateProcess,
+        WaitForSingleObject, INFINITE};
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     fn wide(s: &str) -> Vec<u16> {
@@ -1135,22 +1387,44 @@ fn run_elevated_show(file: &std::path::Path, args: &str, what: &str,
         return Err(if err == 1223 {
             "administrator approval was declined".into()
         } else {
-            format!("could not start elevated installer (error {err})")
+            format!("could not start elevated run (error {err})")
         });
     }
     let proc = info.hProcess;
+    let child_pid = if proc.is_null() { None }
+        else { Some(unsafe { GetProcessId(proc) }) };
+    diag::log_spawn(
+        &format!("elevated:{what} verb=runas nShow={show}"),
+        child_pid, &file.to_string_lossy(),
+        &[args.to_string()], None);
     if !wait && !proc.is_null() {
         diag::log(format!("{what}: elevated launch ok"));
         unsafe { CloseHandle(proc); }
         return Ok(());
     }
     if !proc.is_null() {
-        unsafe { WaitForSingleObject(proc, INFINITE); }
+        let wait_ms = timeout_secs
+            .map(|s| (s * 1000).min(u32::MAX as u64) as u32)
+            .unwrap_or(INFINITE);
+        let waited = unsafe { WaitForSingleObject(proc, wait_ms) };
+        if waited == WAIT_TIMEOUT {
+            // Never leave an elevated helper (or its console
+            // tool) lingering behind a stuck wait.
+            diag::log(format!(
+                "{what}: elevated helper still running after \
+                 {:?}s, terminating it", timeout_secs));
+            unsafe { TerminateProcess(proc, 1); }
+            unsafe { WaitForSingleObject(proc, 5000); }
+            unsafe { CloseHandle(proc); }
+            return Err("elevated helper timed out".into());
+        }
         let mut code: u32 = 0;
         unsafe { GetExitCodeProcess(proc, &mut code); CloseHandle(proc); }
-        diag::log(format!("{what}: elevated installer exit code {code}"));
+        diag::log_spawn_exit(&format!("elevated:{what}"),
+            child_pid, Some(code as i32));
+        diag::log(format!("{what}: elevated exit code {code}"));
         if code != 0 {
-            return Err(format!("installer exited with code {code}"));
+            return Err(format!("elevated run exited with code {code}"));
         }
     }
     Ok(())
@@ -1188,8 +1462,6 @@ fn uninstall_app(app: &AppInfo) -> Result<(), String> {
     diag::log(format!("uninstall {}", app.name));
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         for (name, _v, un, _l, _i) in uninstall_entries() {
             if name.eq_ignore_ascii_case(&app.name) && !un.is_empty() {
                 // UninstallString is usually quoted path; run via cmd /S.
@@ -1197,9 +1469,10 @@ fn uninstall_app(app: &AppInfo) -> Result<(), String> {
                 if needs_elevation(app) {
                     return run_elevated(&un_path, "/S", &app.name);
                 }
-                match std::process::Command::new("cmd")
-                    .args(["/C", &format!("{un} /S")])
-                    .creation_flags(CREATE_NO_WINDOW).status() {
+                match run_captured(
+                    &format!("uninstall:{}", app.name), "cmd",
+                    &["/C".into(), format!("{un} /S")])
+                    .map(|o| o.status) {
                     Ok(status) if status.success() => return Ok(()),
                     Ok(status) =>
                         return Err(format!("uninstaller exited with {status}")),
@@ -1213,9 +1486,11 @@ fn uninstall_app(app: &AppInfo) -> Result<(), String> {
             if let Some(dir) = PathBuf::from(&app.exe_path).parent() {
                 let un = dir.join("Uninstall.exe");
                 if un.exists() {
-                    let status = std::process::Command::new(&un)
-                        .arg("/S").creation_flags(CREATE_NO_WINDOW)
-                        .status().map_err(|e| e.to_string())?;
+                    let status = run_captured(
+                        &format!("uninstall:{}", app.name),
+                        &un.to_string_lossy(), &["/S".into()])
+                        .map(|o| o.status)
+                        .map_err(|e| e.to_string())?;
                     if status.success() { return Ok(()); }
                 }
             }
@@ -1247,15 +1522,31 @@ fn spawn_open_url(url: &str) -> std::io::Result<std::process::Child> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        let args = windows_open_args(url);
         let mut c = std::process::Command::new("rundll32");
-        c.args(windows_open_args(url));
+        c.args(&args);
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        c.spawn()
+        let child = c.spawn()?;
+        diag::log_spawn("open-url", Some(child.id()),
+            "rundll32", &args, Some(0x0800_0000));
+        Ok(child)
     }
     #[cfg(target_os = "macos")]
-    { std::process::Command::new("open").arg(url).spawn() }
+    {
+        let child = std::process::Command::new("open")
+            .arg(url).spawn()?;
+        diag::log_spawn("open-url", Some(child.id()), "open",
+            &[url.to_string()], None);
+        Ok(child)
+    }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    { std::process::Command::new("xdg-open").arg(url).spawn() }
+    {
+        let child = std::process::Command::new("xdg-open")
+            .arg(url).spawn()?;
+        diag::log_spawn("open-url", Some(child.id()),
+            "xdg-open", &[url.to_string()], None);
+        Ok(child)
+    }
 }
 
 pub fn open_url(url: &str) {
@@ -1299,17 +1590,30 @@ pub fn open_app_with_args(app: &AppInfo, args: &str) {
         let exe = PathBuf::from(&app.exe_path);
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(&parts);
+        {
+            use std::os::windows::process::CommandExt;
+            // GUI apps still show their window; this only
+            // stops a console window ever being allocated.
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         if let Some(dir) = exe.parent() { cmd.current_dir(dir); }
         match cmd.spawn() {
-            Ok(child) => diag::log(format!(
-                "open {} spawned pid={}", app.name, child.id())),
+            Ok(child) => {
+                diag::log_spawn(
+                    &format!("open-app:{}", app.name),
+                    Some(child.id()), &app.exe_path,
+                    &parts.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                    Some(0x0800_0000));
+                diag::log(format!(
+                    "open {} spawned pid={}", app.name, child.id()))
+            }
             Err(e) if e.raw_os_error() == Some(740) => {
                 diag::log(format!(
                     "open {} needs elevation (740), retrying via UAC",
                     app.name));
                 // SW_SHOWNORMAL=1, don't wait for the app to exit.
                 if let Err(e2) = run_elevated_show(
-                    &exe, args, &app.name, 1, false) {
+                    &exe, args, &app.name, 1, false, None) {
                     diag::log(format!(
                         "open {} elevated launch failed: {e2}",
                         app.name));
@@ -1326,8 +1630,16 @@ pub fn open_app_with_args(app: &AppInfo, args: &str) {
         cmd.arg(&app.exe_path);
         if !parts.is_empty() { cmd.arg("--args").args(&parts); }
         match cmd.spawn() {
-            Ok(child) => diag::log(format!(
-                "open {} spawned pid={}", app.name, child.id())),
+            Ok(child) => {
+                diag::log_spawn(
+                    &format!("open-app:{}", app.name),
+                    Some(child.id()), "open",
+                    &std::iter::once(app.exe_path.clone())
+                        .chain(parts.iter().map(|a| a.to_string()))
+                        .collect::<Vec<_>>(), None);
+                diag::log(format!(
+                    "open {} spawned pid={}", app.name, child.id()))
+            }
             Err(e) => diag::log(format!(
                 "open {} spawn failed: {e} os_error={:?}",
                 app.name, e.raw_os_error())),
@@ -1341,8 +1653,11 @@ pub fn open_app_with_args(app: &AppInfo, args: &str) {
 pub fn open_folder(path: &std::path::Path, label: &str) {
     diag::log(format!("open folder ({label})"));
     #[cfg(target_os = "windows")]
-    let spawned = std::process::Command::new("explorer")
-        .arg(path).spawn();
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .arg(path).creation_flags(0x0800_0000).spawn()
+    };
     #[cfg(target_os = "macos")]
     let spawned = std::process::Command::new("open")
         .arg(path).spawn();
@@ -1351,8 +1666,19 @@ pub fn open_folder(path: &std::path::Path, label: &str) {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
             "no file manager"));
     match spawned {
-        Ok(c) => diag::log(format!(
-            "open folder ({label}) spawned pid={}", c.id())),
+        Ok(c) => {
+            diag::log_spawn(&format!("open-folder:{label}"),
+                Some(c.id()),
+                if cfg!(target_os = "windows") {
+                    "explorer"
+                } else { "open" },
+                &[path.to_string_lossy().into_owned()],
+                if cfg!(target_os = "windows") {
+                    Some(0x0800_0000)
+                } else { None });
+            diag::log(format!(
+                "open folder ({label}) spawned pid={}", c.id()))
+        }
         Err(e) => diag::log(format!(
             "open folder ({label}) failed: {e} os_error={:?}",
             e.raw_os_error())),
@@ -1364,13 +1690,29 @@ pub fn show_in_file_manager(app: &AppInfo) {
     if app.exe_path.is_empty() { return; }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", app.exe_path)).spawn();
+        use std::os::windows::process::CommandExt;
+        let arg = format!("/select,{}", app.exe_path);
+        match std::process::Command::new("explorer")
+            .arg(&arg).creation_flags(0x0800_0000).spawn() {
+            Ok(child) => diag::log_spawn(
+                &format!("show-in-folder:{}", app.name),
+                Some(child.id()), "explorer", &[arg],
+                Some(0x0800_0000)),
+            Err(e) => diag::log(format!(
+                "show in file manager {} failed: {e}", app.name)),
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open")
-            .args(["-R", &app.exe_path]).spawn();
+        match std::process::Command::new("open")
+            .args(["-R", &app.exe_path]).spawn() {
+            Ok(child) => diag::log_spawn(
+                &format!("show-in-folder:{}", app.name),
+                Some(child.id()), "open",
+                &["-R".into(), app.exe_path.clone()], None),
+            Err(e) => diag::log(format!(
+                "show in file manager {} failed: {e}", app.name)),
+        }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {}
@@ -1381,8 +1723,6 @@ pub fn add_desktop_shortcut(app: &AppInfo) -> Result<(), String> {
     if app.exe_path.is_empty() { return Err("not installed".into()); }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let desktop = dirs::desktop_dir()
             .ok_or("no Desktop folder")?;
         let link = desktop.join(format!("{}.lnk", app.name));
@@ -1394,9 +1734,11 @@ pub fn add_desktop_shortcut(app: &AppInfo) -> Result<(), String> {
             esc(&PathBuf::from(&app.exe_path).parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default()));
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW).output()
+        let out = run_captured(
+            &format!("settings:desktop-shortcut {}", app.name),
+            "powershell",
+            &["-NoProfile".into(), "-NonInteractive".into(),
+              "-Command".into(), script])
             .map_err(|e| e.to_string())?;
         if out.status.success() && link.exists() { Ok(()) }
         else { Err("shortcut creation failed".into()) }
@@ -1420,21 +1762,19 @@ pub fn reconcile_autostart(prefs: &Prefs) {
     let exe = std::env::current_exe().unwrap_or_default();
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         if prefs.start_with_windows {
             let cmd = if prefs.boot_minimized {
                 format!("\"{}\" --minimized", exe.display())
             } else { format!("\"{}\"", exe.display()) };
-            let _ = std::process::Command::new("reg")
-                .args(["add", key, "/v", "LaunchingReality",
-                       "/t", "REG_SZ", "/d", &cmd, "/f"])
-                .creation_flags(CREATE_NO_WINDOW).output();
+            let _ = run_captured("autostart", "reg",
+                &["add".into(), key.into(), "/v".into(),
+                  "LaunchingReality".into(), "/t".into(),
+                  "REG_SZ".into(), "/d".into(), cmd, "/f".into()]);
         } else {
-            let _ = std::process::Command::new("reg")
-                .args(["delete", key, "/v", "LaunchingReality", "/f"])
-                .creation_flags(CREATE_NO_WINDOW).output();
+            let _ = run_captured("autostart", "reg",
+                &["delete".into(), key.into(), "/v".into(),
+                  "LaunchingReality".into(), "/f".into()]);
         }
     }
     #[cfg(target_os = "macos")]
@@ -1992,11 +2332,10 @@ fn kill_pid(pid: u32) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 fn taskkill_fallback(pid: u32, app_name: &str,
                      elevated_tried: &mut std::collections::HashSet<u32>) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .creation_flags(CREATE_NO_WINDOW).output();
+    let out = run_captured(
+        &format!("force-update:{app_name}:taskkill"), "taskkill",
+        &["/F".into(), "/T".into(), "/PID".into(),
+          pid.to_string()]);
     match out {
         Ok(o) => {
             let text = format!("{}{}",
@@ -2008,14 +2347,10 @@ fn taskkill_fallback(pid: u32, app_name: &str,
             let denied = text.to_lowercase().contains("access is denied")
                 || text.to_lowercase().contains("access denied");
             if denied && elevated_tried.insert(pid) {
-                let tk = std::path::PathBuf::from(
-                    std::env::var("SystemRoot")
-                        .unwrap_or_else(|_| "C:\\Windows".into()))
-                    .join("System32").join("taskkill.exe");
                 diag::log(format!(
                     "force update {app_name}: pid={pid} access                      denied — elevated taskkill via UAC"));
-                match run_elevated(&tk,
-                    &format!("/F /T /PID {pid}"), app_name) {
+                match run_elevated_console(
+                    &ElevatedJob::Taskkill(pid), app_name) {
                     Ok(()) => diag::log(format!(
                         "force update {app_name}: elevated                          taskkill pid={pid} ok")),
                     Err(e) => diag::log(format!(
@@ -2145,11 +2480,9 @@ fn app_service(repo: &str) -> Option<&'static str> {
 #[cfg(target_os = "windows")]
 fn service_control(repo: &str, app_name: &str, verb: &str) {
     let Some(svc) = app_service(repo) else { return };
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("sc.exe")
-        .args([verb, svc])
-        .creation_flags(CREATE_NO_WINDOW).output();
+    let out = run_captured(
+        &format!("force-update:{app_name}:sc"), "sc.exe",
+        &[verb.into(), svc.into()]);
     match out {
         Ok(o) => {
             let text = format!("{}{}",
@@ -2162,14 +2495,12 @@ fn service_control(repo: &str, app_name: &str, verb: &str) {
             let denied = text.to_lowercase().contains("access is denied")
                 || text.contains("FAILED 5");
             if denied {
-                let sc = std::path::PathBuf::from(
-                    std::env::var("SystemRoot")
-                        .unwrap_or_else(|_| "C:\\Windows".into()))
-                    .join("System32").join("sc.exe");
                 diag::log(format!(
                     "force update {app_name}: sc {verb} denied                      — elevated via UAC"));
-                match run_elevated(&sc, &format!("{verb} {svc}"),
-                                   app_name) {
+                match run_elevated_console(
+                    &ElevatedJob::Service {
+                        verb: verb.to_string(),
+                        name: svc.to_string() }, app_name) {
                     Ok(()) => diag::log(format!(
                         "force update {app_name}: elevated sc                          {verb} {svc} ok")),
                     Err(e) => diag::log(format!(
@@ -2346,6 +2677,38 @@ mod tests {
         assert!(parse_apply_update(&[
             "--apply-update".into(), "i.exe".into(),
             "r.exe".into(), "not-a-pid".into()]).unwrap().is_err());
+    }
+    #[test]
+    fn elevated_run_allowlist_only() {
+        // Roundtrip the two allowlisted jobs.
+        for job in [ElevatedJob::Taskkill(4242),
+                    ElevatedJob::Service {
+                        verb: "stop".into(),
+                        name: "ExampleService".into() }] {
+            let args = elevated_run_args(&job);
+            assert_eq!(parse_elevated_run(&args).unwrap().unwrap(),
+                       job);
+        }
+        // Normal launch: not helper mode.
+        assert_eq!(parse_elevated_run(&[]), None);
+        assert_eq!(parse_elevated_run(
+            &["--minimized".to_string()]), None);
+        // Anything else is refused, never run elevated: other
+        // programs, extra args, bad pid, bad verb, and a
+        // service name that could smuggle an option.
+        for bad in [
+            vec!["--elevated-run", "cmd", "/C", "calc"],
+            vec!["--elevated-run", "taskkill", "0"],
+            vec!["--elevated-run", "taskkill", "12", "/IM", "x"],
+            vec!["--elevated-run", "sc", "delete", "ExampleService"],
+            vec!["--elevated-run", "sc", "stop", "-evil"],
+            vec!["--elevated-run", "sc", "stop", "a b"],
+        ] {
+            let args: Vec<String> =
+                bad.iter().map(|a| a.to_string()).collect();
+            assert!(parse_elevated_run(&args).unwrap().is_err(),
+                    "{args:?}");
+        }
     }
     #[test]
     fn windows_open_keeps_query_ampersands() {

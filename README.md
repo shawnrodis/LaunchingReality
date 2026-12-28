@@ -11,6 +11,18 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-28 (v0.1.0):** Settings is now a
+full-window page inside the main window — back arrow and
+heading in the top bar, same General / Updates / Storage /
+Diagnostics categories — instead of a floating popup over
+the card grid. Force updates that need administrator
+approval no longer elevate console tools directly: a hidden
+copy of the app runs them with no console window at any
+point, and every program the launcher starts is now logged
+with its process id, arguments, and creation flags so a
+stray console window can be traced to the launch that made
+it. Same v0.1.0, rebuilt in place.
+
 **Patched 2026-12-27 (v0.1.0):** app icons are cached on disk
 at card size for your display scale instead of decoding the
 full-size source on every open, so the grid appears faster
