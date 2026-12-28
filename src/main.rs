@@ -2156,6 +2156,18 @@ impl App {
                     });
                 });
             });
+            // Last update outcome ("Updated · relaunch
+            // confirmed/failed") stays on the card until the
+            // next update is owed; it is not busy state, so
+            // the Open button below remains available.
+            if !app.note.is_empty() {
+                ui.add_space(8.0);
+                let color = if app.note.contains("failed") {
+                    egui::Color32::from_rgb(0xf0, 0xb4, 0x29)
+                } else { CYAN };
+                ui.label(egui::RichText::new(&app.note)
+                    .size(12.5).color(color));
+            }
             ui.add_space(16.0);
             // Bottom action row: download size left of the button
             // (installs only), button fills the rest of the card

@@ -73,6 +73,8 @@ pub struct AppInfo {
     pub update_needed: bool,
     #[serde(skip)]
     pub busy: String, // "", "Downloading…", "Installing…", "Deferred (in use)"
+    #[serde(skip)]
+    pub note: String, // last update outcome, e.g. "Updated · relaunch confirmed"
 }
 impl AppInfo {
     pub fn is_self(&self) -> bool { self.repo == "LaunchingReality" }

@@ -35,7 +35,20 @@ recorded only after re-detection verifies the install
 landed, and each check pass ends with one force-decisions
 summary line naming every owed app's decision,
 fingerprint, backoff expiry, launcher elevation, and
-service ownership. Same v0.1.0, rebuilt in place.
+service ownership. The reopen rule is now confirmed, not
+assumed, on every route — auto force, the Force button,
+the elevated helper, a plain auto-install, and a manual
+update: if an app was running it is closed, updated, and
+reopened, and background apps (Homestead, Picket, Utility
+Closet) reopen even if they were hidden or not visibly
+running, while foreground apps that weren't running stay
+closed. The reopen is verified by a new process appearing
+(one retry), the card keeps an "Updated · relaunch
+confirmed" line until the next update is owed — or says
+"relaunch failed" plainly if no new process appeared —
+and the log records "relaunch confirmed new_pid=…" or
+"relaunch failed" with the reason. Same v0.1.0, rebuilt
+in place.
 
 **Patched 2026-12-28 (v0.1.0):** Settings is now a
 full-window page inside the main window — back arrow and

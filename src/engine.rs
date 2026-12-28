@@ -1412,11 +1412,13 @@ pub fn run_force_update_helper_if_requested() -> bool {
                     "force-update helper: catalog failed: {e}"));
                 std::process::exit(2);
             }
-            let landed = force_update(
+            let outcome = force_update(
                 &shared, &repo, ForceOrigin::Manual, false);
             diag::log(format!(
-                "force-update helper end: repo={repo} landed={landed}"));
-            std::process::exit(if landed { 0 } else { 1 });
+                "force-update helper end: repo={repo} \
+                 landed={} (parent confirms relaunch)",
+                outcome.landed));
+            std::process::exit(if outcome.landed { 0 } else { 1 });
         }
     }
 }
@@ -1634,6 +1636,23 @@ fn set_busy(shared: &SharedState, repo: &str, busy: &str) {
             s.status = format!("{} {busy}",
                 s.apps.iter().find(|a| a.repo == repo)
                     .map(|a| a.name.clone()).unwrap_or_default());
+        }
+    }
+}
+
+/// Persistent card outcome line (not busy: no spinner, the
+/// Open button stays). Survives re-detect/catalog refresh
+/// until the app owes another update or a new attempt starts,
+/// so "relaunch confirmed" is still on the card when Shawn
+/// looks, not just a footer that the next pass overwrites.
+fn set_card_note(shared: &SharedState, repo: &str, note: &str) {
+    if let Ok(mut s) = shared.lock() {
+        if let Some(a) = s.apps.iter_mut().find(|a| a.repo == repo) {
+            if a.note != note {
+                diag::log(format!(
+                    "card note {}: {:?} -> {:?}", a.name, a.note, note));
+            }
+            a.note = note.to_string();
         }
     }
 }
@@ -2069,9 +2088,9 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                     last_pass = Some(std::time::Instant::now());
                 }
             }
-            Ok(Cmd::Install(repo)) => { manual_install(&shared, &repo, None); }
+            Ok(Cmd::Install(repo)) => { manual_install(&shared, &repo, None, true); }
             Ok(Cmd::InstallVersion(repo, v)) => {
-                manual_install(&shared, &repo, Some(&v));
+                manual_install(&shared, &repo, Some(&v), true);
             }
             Ok(Cmd::Uninstall(repo)) => { manual_uninstall(&shared, &repo); }
             Ok(Cmd::ForceUpdate(repo)) => {
@@ -2155,6 +2174,16 @@ fn refresh_apps(shared: &SharedState, force: bool)
                 diag::log(format!("catalog diff: removed {}", o.repo));
             }
         }
+        // Carry card outcome notes across the catalog swap
+        // (fresh AppInfo has none); a newly owed update
+        // clears the old outcome.
+        for a in &mut apps {
+            if !a.update_needed {
+                if let Some(o) = s.apps.iter().find(|o| o.repo == a.repo) {
+                    a.note = o.note.clone();
+                }
+            }
+        }
         s.apps = apps.clone();
         // Only a real network pass moves "Last check"; a cached
         // or backoff pass must not dress stale data as fresh.
@@ -2175,9 +2204,12 @@ fn redetect_local(shared: &SharedState) {
     };
     let mut tracked = load_tracked();
     let busy: Vec<String> = apps.iter().map(|a| a.busy.clone()).collect();
+    let notes: Vec<String> = apps.iter().map(|a| a.note.clone()).collect();
     detect_all(&mut apps);
-    for (a, b) in apps.iter_mut().zip(busy) {
+    for ((a, b), note) in apps.iter_mut().zip(busy).zip(notes) {
         assess(a, &mut tracked);
+        // Outcome note survives until another update is owed.
+        a.note = if a.update_needed { String::new() } else { note };
         // Stale deferred state must not survive a re-detect
         // that says no update is needed anymore.
         a.busy = if !a.update_needed
@@ -2304,20 +2336,30 @@ fn check_and_update(shared: &SharedState, force: bool,
                     "auto-force {}: always-force on, app running,                      closing to update fingerprint={}                      window_hidden={window_hidden}",
                     app.name,
                     diag::fingerprint_short(&fingerprint)));
-                let forced = force_update(shared, &app.repo,
+                let outcome = force_update(shared, &app.repo,
                     ForceOrigin::Auto, true);
                 decide(&mut decisions, app,
-                    if forced { "force:updated" }
-                    else { "force:failed-backoff-1h" }, None);
-                if forced {
+                    &if outcome.landed {
+                        format!("force:updated{}",
+                            outcome.relaunch.decision_suffix())
+                    } else { "force:failed-backoff-1h".into() },
+                    None);
+                if outcome.landed {
                     clear_force_backoff(&app.repo);
                     if let Ok(mut s) = shared.lock() {
                         s.auto_force_failed.remove(&app.repo);
                     }
                     updated += 1;
                     record_history(shared, format!(
-                        "{} force-updated to {} (always force)",
-                        app.name, app.version));
+                        "{} force-updated to {} (always force){}",
+                        app.name, app.version,
+                        match outcome.relaunch {
+                            RelaunchOutcome::Confirmed =>
+                                ", relaunch confirmed",
+                            RelaunchOutcome::Failed =>
+                                ", relaunch FAILED",
+                            RelaunchOutcome::NotRequired => "",
+                        }));
                 } else {
                     diag::log(format!(
                         "auto-force {} failed; backing off 1h for                          this fingerprint, manual Force still                          available", app.name));
@@ -2343,6 +2385,12 @@ fn check_and_update(shared: &SharedState, force: bool,
         let from = if app.installed_version.is_empty() {
             "?".to_string()
         } else { app.installed_version.clone() };
+        // Not running (or this is self): plain install. A
+        // background/tray app still gets reopened + confirmed
+        // below — same rule as the force path, so Picket
+        // doesn't depend on which route its update took.
+        let was_running = process_running(&app.exe_path);
+        set_card_note(shared, &app.repo, "");
         match install_app(app, shared) {
             Ok(true) => {
                 decide(&mut decisions, app, "install:self", None);
@@ -2362,7 +2410,6 @@ fn check_and_update(shared: &SharedState, force: bool,
                 std::process::exit(0);
             }
             Ok(false) => {
-                decide(&mut decisions, app, "install:updated", None);
                 updated += 1;
                 let mut tracked = load_tracked();
                 if let Some(asset) = app.platform_asset() {
@@ -2371,9 +2418,27 @@ fn check_and_update(shared: &SharedState, force: bool,
                         fingerprint: asset.fingerprint() });
                     save_tracked(&tracked);
                 }
-                record_history(shared, format!(
-                    "{} updated {from} -> {}", app.name, app.version));
                 set_busy(shared, &app.repo, "");
+                redetect_local(shared);
+                let landed = shared.lock().ok().and_then(|s|
+                    s.apps.iter().find(|a| a.repo == app.repo)
+                        .map(|a| a.installed && !a.update_needed))
+                    .unwrap_or(false);
+                let relaunch = confirm_relaunch(
+                    shared, &app.repo, was_running, landed);
+                decide(&mut decisions, app,
+                    &format!("install:updated{}",
+                        relaunch.decision_suffix()), None);
+                record_history(shared, format!(
+                    "{} updated {from} -> {}{}", app.name,
+                    app.version,
+                    match relaunch {
+                        RelaunchOutcome::Confirmed =>
+                            ", relaunch confirmed",
+                        RelaunchOutcome::Failed =>
+                            ", relaunch FAILED",
+                        RelaunchOutcome::NotRequired => "",
+                    }));
             }
             Err(e) => {
                 decide(&mut decisions, app, "install:failed", None);
@@ -2423,7 +2488,13 @@ fn check_and_update(shared: &SharedState, force: bool,
     });
 }
 
-fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
+/// `reopen_background`: manual Update/Install-version of an
+/// already-installed background app reopens + confirms it,
+/// same as every other route. Force update passes false
+/// because it confirms the reopen itself (was_running known);
+/// fresh installs never cold-launch.
+fn manual_install(shared: &SharedState, repo: &str,
+                  version: Option<&str>, reopen_background: bool) {
     let app = shared.lock().ok()
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
     let Some(app) = app else { return };
@@ -2433,6 +2504,8 @@ fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
         return;
     }
     let chosen = version.unwrap_or(&app.version).to_string();
+    let was_installed = app.installed;
+    if reopen_background { set_card_note(shared, repo, ""); }
     match install_app_version(&app, shared, version) {
         Ok(true) => {
             record_history(shared, format!(
@@ -2476,6 +2549,9 @@ fn manual_install(shared: &SharedState, repo: &str, version: Option<&str>) {
             record_history(shared, format!(
                 "{} installed v{chosen}", app.name));
             set_status(shared, format!("{} installed", app.name));
+            if reopen_background && was_installed {
+                confirm_relaunch(shared, repo, false, verified);
+            }
         }
         Err(e) => {
             set_busy(shared, repo, "");
@@ -2836,33 +2912,123 @@ fn should_relaunch(was_running: bool, background_capable: bool,
 fn relaunch_gui(shared: &SharedState, repo: &str) -> bool {
     let fresh = shared.lock().ok().and_then(|s| {
         s.apps.iter().find(|a| a.repo == repo).cloned() });
-    let Some(fresh) = fresh else { return false };
+    let Some(fresh) = fresh else {
+        diag::log(format!(
+            "force update {repo}: relaunch failed \
+             (app no longer in catalog)"));
+        return false;
+    };
     if !fresh.installed || fresh.exe_path.is_empty() {
+        diag::log(format!(
+            "force update {}: relaunch failed \
+             (installed={} exe_path={:?})",
+            fresh.name, fresh.installed, fresh.exe_path));
         return false;
     }
     let before = matching_pids(&fresh.exe_path);
-    for attempt in 0..2 {
+    // Two attempts: launch, wait ~6s for a new pid, retry once.
+    for attempt in 1..=2 {
         diag::log(format!(
-            "force update {}: relaunching GUI after install \
-             attempt={attempt} pids_before={before:?}",
+            "force update {}: relaunching after install \
+             attempt={attempt}/2 pids_before={before:?}",
             fresh.name));
         open_app(&fresh);
         for _ in 0..30 {
             let pids = matching_pids(&fresh.exe_path);
-            if pids.iter().any(|p| !before.contains(p)) {
+            if let Some(new_pid) =
+                pids.iter().find(|p| !before.contains(p)) {
                 diag::log(format!(
-                    "force update {}: relaunch verified \
-                     new pids={pids:?}", fresh.name));
+                    "force update {}: relaunch confirmed \
+                     new_pid={new_pid} pids={pids:?} \
+                     attempt={attempt}", fresh.name));
                 return true;
             }
             std::thread::sleep(
                 std::time::Duration::from_millis(200));
         }
+        diag::log(format!(
+            "force update {}: relaunch attempt {attempt} \
+             produced no new pid yet", fresh.name));
     }
     diag::log(format!(
-        "force update {}: relaunch NOT verified (no new \
-         process after 2 attempts)", fresh.name));
+        "force update {}: relaunch failed (no new process \
+         after 2 attempts, pids_before={before:?})", fresh.name));
     false
+}
+
+/// What happened about reopening after an update landed.
+/// Shawn's rule (2026-12-28), simplified: if it was running,
+/// close + update + reopen, and confirm the reopen; background
+/// apps reopen even if hidden/not visibly running; foreground
+/// apps that weren't running stay closed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RelaunchOutcome { Confirmed, Failed, NotRequired }
+
+impl RelaunchOutcome {
+    fn decision_suffix(self) -> &'static str {
+        match self {
+            RelaunchOutcome::Confirmed => "+relaunch-confirmed",
+            RelaunchOutcome::Failed => "+relaunch-failed",
+            RelaunchOutcome::NotRequired => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ForceOutcome { landed: bool, relaunch: RelaunchOutcome }
+
+impl ForceOutcome {
+    fn not_landed() -> Self {
+        ForceOutcome { landed: false,
+                       relaunch: RelaunchOutcome::NotRequired }
+    }
+}
+
+fn relaunch_card_note(outcome: RelaunchOutcome) -> &'static str {
+    match outcome {
+        RelaunchOutcome::Confirmed =>
+            "Updated · relaunch confirmed",
+        RelaunchOutcome::Failed =>
+            "Updated · relaunch failed — open it from its card",
+        RelaunchOutcome::NotRequired => "",
+    }
+}
+
+/// Single confirmation path for every update route (direct
+/// force, elevated helper, plain auto-install, manual install)
+/// so Picket/Homestead/UtilityCloset behave identically and
+/// no route silently skips the reopen. Sets the card note and
+/// footer from the verified result; never claims a relaunch
+/// that a new pid didn't prove.
+fn confirm_relaunch(shared: &SharedState, repo: &str,
+                    was_running: bool, landed: bool)
+    -> RelaunchOutcome {
+    let name = shared.lock().ok().and_then(|s|
+        s.apps.iter().find(|a| a.repo == repo)
+            .map(|a| a.name.clone()))
+        .unwrap_or_else(|| repo.to_string());
+    if !should_relaunch(was_running, runs_in_background(repo), landed) {
+        diag::log(format!(
+            "force update {name}: relaunch not required \
+             was_running={was_running} background={} landed={landed}",
+            runs_in_background(repo)));
+        return RelaunchOutcome::NotRequired;
+    }
+    set_card_note(shared, repo, "Updated · reopening…");
+    if relaunch_gui(shared, repo) {
+        set_card_note(shared, repo,
+            relaunch_card_note(RelaunchOutcome::Confirmed));
+        set_status(shared, format!(
+            "{name} updated · relaunch confirmed"));
+        RelaunchOutcome::Confirmed
+    } else {
+        set_card_note(shared, repo,
+            relaunch_card_note(RelaunchOutcome::Failed));
+        set_status(shared, format!(
+            "{name} updated but relaunch failed — \
+             open it from its card"));
+        RelaunchOutcome::Failed
+    }
 }
 
 /// Service-owned + unelevated: one UAC prompt relaunches
@@ -2875,7 +3041,7 @@ fn relaunch_gui(shared: &SharedState, repo: &str) -> bool {
 fn force_via_elevated_helper(shared: &SharedState,
                              app: &AppInfo,
                              origin: ForceOrigin,
-                             fingerprint: &str) -> bool {
+                             fingerprint: &str) -> ForceOutcome {
     set_busy(shared, &app.repo,
         "Force updating (administrator)…");
     set_status(shared, format!(
@@ -2891,7 +3057,7 @@ fn force_via_elevated_helper(shared: &SharedState,
             diag::log(format!(
                 "force update {}: current_exe failed: {e}",
                 app.name));
-            return false;
+            return ForceOutcome::not_landed();
         }
     };
     let args = format!(
@@ -2910,21 +3076,16 @@ fn force_via_elevated_helper(shared: &SharedState,
             diag::log(format!(
                 "force update {}: elevated helper done \
                  landed={landed}", app.name));
-            if landed && should_relaunch(true,
-                    runs_in_background(&app.repo), landed) {
-                if relaunch_gui(shared, &app.repo) {
-                    set_status(shared, format!(
-                        "{} updated and relaunched", app.name));
-                } else {
-                    set_status(shared, format!(
-                        "{} updated but did not relaunch — \
-                         open it from its card", app.name));
-                }
+            // Helper is only invoked when the app was running,
+            // so reopening is owed; confirm it here, unelevated.
+            let relaunch = if landed {
+                confirm_relaunch(shared, &app.repo, true, landed)
             } else {
                 set_status(shared, format!(
                     "{} force update did not land", app.name));
-            }
-            landed
+                RelaunchOutcome::NotRequired
+            };
+            ForceOutcome { landed, relaunch }
         }
         Err(e) if uac_declined(&e) => {
             record_force_backoff(&app.repo, fingerprint,
@@ -2938,7 +3099,7 @@ fn force_via_elevated_helper(shared: &SharedState,
                 "force update {}: UAC declined origin={origin:?}; \
                  backoff recorded for this fingerprint, \
                  manual Force can retry", app.name));
-            false
+            ForceOutcome::not_landed()
         }
         Err(e) => {
             record_force_backoff(&app.repo, fingerprint,
@@ -2951,7 +3112,7 @@ fn force_via_elevated_helper(shared: &SharedState,
                 "force update {}: elevated helper failed: {e}; \
                  backoff recorded for this fingerprint",
                 app.name));
-            false
+            ForceOutcome::not_landed()
         }
     }
 }
@@ -2959,15 +3120,22 @@ fn force_via_elevated_helper(shared: &SharedState,
 fn force_via_elevated_helper(_shared: &SharedState,
                              _app: &AppInfo,
                              _origin: ForceOrigin,
-                             _fingerprint: &str) -> bool { false }
+                             _fingerprint: &str) -> ForceOutcome {
+    ForceOutcome::not_landed()
+}
 
 fn force_update(shared: &SharedState, repo: &str,
                 origin: ForceOrigin,
-                allow_relaunch: bool) -> bool {
+                allow_relaunch: bool) -> ForceOutcome {
     let app = shared.lock().ok()
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
-    let Some(app) = app else { return false };
-    if app.is_self() { manual_install(shared, repo, None); return true; }
+    let Some(app) = app else { return ForceOutcome::not_landed() };
+    if app.is_self() {
+        manual_install(shared, repo, None, false);
+        return ForceOutcome { landed: true,
+                              relaunch: RelaunchOutcome::NotRequired };
+    }
+    set_card_note(shared, repo, "");
     let force_start = std::time::Instant::now();
     let was_running = process_running(&app.exe_path);
     diag::log(format!(
@@ -2996,7 +3164,7 @@ fn force_update(shared: &SharedState, repo: &str,
                     "force update {}: auto-force backed off \
                      for this fingerprint after decline/failure; \
                      manual Force can retry", app.name));
-                return false;
+                return ForceOutcome::not_landed();
             }
             ForceGate::Proceed => {}
         }
@@ -3011,7 +3179,7 @@ fn force_update(shared: &SharedState, repo: &str,
             set_status(shared, format!(
                 "{} service cannot be stopped — update \
                  deferred to its own updater", app.name));
-            return false;
+            return ForceOutcome::not_landed();
         }
         let outcome = kill_process_tree(&app.exe_path, &app.name);
         if !outcome.closed {
@@ -3029,10 +3197,10 @@ fn force_update(shared: &SharedState, repo: &str,
             diag::log(format!(
                 "force update {}: lifecycle end {:.1}s result=would-not-close",
                 app.name, force_start.elapsed().as_secs_f32()));
-            return false;
+            return ForceOutcome::not_landed();
         }
     }
-    manual_install(shared, repo, None);
+    manual_install(shared, repo, None, false);
     service_control(repo, &app.name, "start");
     // Clear any deferred state and re-detect so the card
     // reflects the install, not the pre-force snapshot.
@@ -3050,26 +3218,22 @@ fn force_update(shared: &SharedState, repo: &str,
         s.apps.iter().find(|a| a.repo == repo)
             .map(|a| a.installed && !a.update_needed))
         .unwrap_or(false);
-    if allow_relaunch && should_relaunch(was_running,
-                       runs_in_background(repo), landed_pre) {
-        if relaunch_gui(shared, repo) {
-            set_status(shared, format!(
-                "{} updated and relaunched", app.name));
-        } else {
-            set_status(shared, format!(
-                "{} updated but did not relaunch — \
-                 open it from its card", app.name));
-        }
-    }
+    // allow_relaunch=false only inside the elevated helper,
+    // whose unelevated parent confirms the reopen instead.
+    let relaunch = if allow_relaunch {
+        confirm_relaunch(shared, repo, was_running, landed_pre)
+    } else {
+        RelaunchOutcome::NotRequired
+    };
     let landed = shared.lock().ok().and_then(|s|
         s.apps.iter().find(|a| a.repo == repo)
             .map(|a| a.installed && !a.update_needed))
         .unwrap_or(false);
     diag::log(format!(
-        "force update {}: lifecycle end {:.1}s result={}",
+        "force update {}: lifecycle end {:.1}s result={} relaunch={:?}",
         app.name, force_start.elapsed().as_secs_f32(),
-        if landed { "updated" } else { "not-landed" }));
-    landed
+        if landed { "updated" } else { "not-landed" }, relaunch));
+    ForceOutcome { landed, relaunch }
 }
 
 fn manual_uninstall(shared: &SharedState, repo: &str) {
@@ -3178,6 +3342,31 @@ mod tests {
         // Nothing landed: never launch.
         assert!(!should_relaunch(true, true, false));
         assert!(!should_relaunch(false, true, false));
+    }
+
+    #[test]
+    fn relaunch_confirmation_wording_is_exact() {
+        // Card + decision line must say confirmed only when a
+        // new pid proved it, and name failure honestly.
+        assert_eq!(relaunch_card_note(RelaunchOutcome::Confirmed),
+                   "Updated · relaunch confirmed");
+        assert!(relaunch_card_note(RelaunchOutcome::Failed)
+            .contains("relaunch failed"));
+        assert_eq!(RelaunchOutcome::Confirmed.decision_suffix(),
+                   "+relaunch-confirmed");
+        assert_eq!(RelaunchOutcome::Failed.decision_suffix(),
+                   "+relaunch-failed");
+        assert_eq!(RelaunchOutcome::NotRequired.decision_suffix(), "");
+        // Picket follows the same rule as Homestead: resident,
+        // so it reopens even when not visibly running.
+        assert!(should_relaunch(false, runs_in_background("Picket"),
+                                true));
+        assert!(should_relaunch(true,
+                                runs_in_background("MasteringReality"),
+                                true));
+        assert!(!should_relaunch(false,
+                                 runs_in_background("MasteringReality"),
+                                 true));
     }
 
     #[test]
