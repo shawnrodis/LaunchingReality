@@ -441,10 +441,47 @@ fn meta_stamp(name: &str) -> Option<u64> {
     let v = read_stamp(name);
     (v > 0).then_some(v as u64)
 }
+/// Newest cached catalog body mtime. Body files are only
+/// written on a verified 200 (repo list, releases, atom
+/// feed), so their mtime is when that data was last proven
+/// current. Used to seed last_success_at when the stamp is
+/// missing (installs that predate it, or passes that only
+/// ever partially verified): the field state read "last
+/// successful catalog check never" while installs were
+/// using fingerprints fetched minutes earlier.
+fn seeded_last_success() -> Option<u64> {
+    let mut newest: Option<u64> = None;
+    if let Ok(entries) = std::fs::read_dir(cache_dir()) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // etags.json is rewritten every pass, verified
+            // or not; stamp .txt files are not bodies.
+            if !name.ends_with(".json") || name == "etags.json" {
+                continue;
+            }
+            if let Ok(m) = e.metadata() {
+                if let Ok(t) = m.modified() {
+                    if let Ok(d) = t.duration_since(
+                        std::time::UNIX_EPOCH) {
+                        let secs = d.as_secs();
+                        if secs > 0 {
+                            newest = Some(newest
+                                .map(|n: u64| n.max(secs))
+                                .unwrap_or(secs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    newest
+}
+
 pub fn load_catalog_meta() -> CatalogMeta {
     let backoff_until = read_stamp("backoff-until.txt");
     CatalogMeta {
-        last_success_at: meta_stamp("last-success.txt"),
+        last_success_at: meta_stamp("last-success.txt")
+            .or_else(seeded_last_success),
         last_attempt_at: meta_stamp("last-attempt.txt"),
         rate_limit_until: (backoff_until > now_secs())
             .then_some(backoff_until as u64),
@@ -783,16 +820,24 @@ pub struct CatalogFetch {
     pub meta: CatalogMeta,
 }
 
-fn finish_meta(meta: &mut CatalogMeta, stale_reason: Option<String>,
-               now: i64) {
+/// Catalog outcome (pure). last_success_at is when catalog
+/// data was last verified against GitHub — a pass that
+/// verified some repos/releases (200/304/feed-unchanged)
+/// moves it even when another repo failed and the catalog
+/// stays labeled stale. The old rule moved it only on a
+/// fully clean pass, so one rate-limited repo pinned it at
+/// "never" while fresh fingerprints were being installed.
+/// A pass that verified nothing (backoff/cache fallback)
+/// never moves it. Only a fully clean pass clears stale.
+fn apply_catalog_outcome(meta: &mut CatalogMeta,
+                         stale_reason: Option<String>,
+                         verified_any: bool, now: i64) {
     meta.last_attempt_at = Some(now as u64);
-    meta.rate_limit_until = {
-        let until = read_stamp("backoff-until.txt");
-        (until > now).then_some(until as u64)
-    };
+    if verified_any || stale_reason.is_none() {
+        meta.last_success_at = Some(now as u64);
+    }
     match stale_reason {
         None => {
-            meta.last_success_at = Some(now as u64);
             meta.stale_reason = None;
             meta.stale_since = None;
         }
@@ -803,6 +848,15 @@ fn finish_meta(meta: &mut CatalogMeta, stale_reason: Option<String>,
             meta.stale_reason = Some(reason);
         }
     }
+}
+
+fn finish_meta(meta: &mut CatalogMeta, stale_reason: Option<String>,
+               verified_any: bool, now: i64) {
+    meta.rate_limit_until = {
+        let until = read_stamp("backoff-until.txt");
+        (until > now).then_some(until as u64)
+    };
+    apply_catalog_outcome(meta, stale_reason, verified_any, now);
     save_catalog_meta(meta);
     crate::diag::log(format!(
         "catalog freshness: {} last_success_at={:?}          last_attempt_at={:?} stale_reason={:?}          stale_since={:?} rate_limit_until={:?}",
@@ -819,7 +873,7 @@ fn cached_fetch(note: String, reason: &str) -> CatalogFetch {
     let mut meta = load_catalog_meta();
     // Serving cache is an attempt that did not verify: the
     // last-success stamp does not move, stale is labeled.
-    finish_meta(&mut meta, Some(reason.to_string()), now);
+    finish_meta(&mut meta, Some(reason.to_string()), false, now);
     CatalogFetch { apps: cached_catalog(), stale: true,
                    network: false, note, meta }
 }
@@ -842,10 +896,18 @@ fn cached_fetch(note: String, reason: &str) -> CatalogFetch {
 pub fn fetch_catalog(force: bool) -> Result<CatalogFetch, String> {
     use std::sync::atomic::Ordering;
     if PASS_RUNNING.swap(true, Ordering::SeqCst) {
+        // Serve cache with freshness untouched: marking this
+        // stale would clobber a real stale reason (or invent
+        // one over a fresh catalog) for a pass that is in
+        // fact running and will publish its own outcome.
         crate::diag::log(
             "catalog: pass already running, serving cache");
-        return Ok(cached_fetch("check already running".into(),
-                               "check-already-running"));
+        let mut meta = load_catalog_meta();
+        meta.last_attempt_at = Some(now_secs() as u64);
+        let stale = meta.stale();
+        return Ok(CatalogFetch {
+            apps: cached_catalog(), stale, network: false,
+            note: "check already running".into(), meta });
     }
     let result = fetch_catalog_inner(force);
     PASS_RUNNING.store(false, Ordering::SeqCst);
@@ -892,6 +954,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
     // immediately re-run a scheduled pass.
     write_stamp("last-pass.txt", now);
     let mut meta = load_catalog_meta();
+    let mut verified_any = false;
     let mut stale_reason: Option<String> = None;
     let mut note_failure = |reason: String| {
         if stale_reason.is_none() {
@@ -914,6 +977,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
                         "unchanged (304 verified)" }
                     else { "cache fallback (stale)" }));
                 if fetched.verified {
+                    verified_any = true;
                     write_stamp("last-repos.txt", now);
                     meta.repo_list_at = Some(now as u64);
                 } else if let Some(reason) = fetched.stale_reason {
@@ -930,7 +994,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
                 }
                 None => {
                     finish_meta(&mut meta,
-                                Some("offline".into()), now);
+                                Some("offline".into()), false, now);
                     return Err(e);
                 }
             },
@@ -965,6 +1029,9 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         } else {
             releases_changed(&name, &mut etags)
         };
+        if feed == FeedStatus::Unchanged {
+            verified_any = true;
+        }
         let need_api = match feed {
             FeedStatus::Changed => true,
             FeedStatus::Unchanged => false,
@@ -981,6 +1048,9 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
             api_calls += 1;
             match get_json_cached(&url, &mut etags) {
                 Ok(fetched) => {
+                    if fetched.verified {
+                        verified_any = true;
+                    }
                     if !fetched.verified {
                         if let Some(reason) =
                             fetched.stale_reason.clone() {
@@ -1020,7 +1090,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
     }
     save_etags(&etags);
     crate::diag::log(format!(
-        "catalog: pass done, {api_calls} releases API call(s), rate {:?}",
+        "catalog: pass done, {api_calls} releases API call(s), verified_any={verified_any}, rate {:?}",
         rate_remaining()));
     let apps = build_catalog(&repos, &releases);
     // Never hand back a gutted catalog when the cache has a
@@ -1031,16 +1101,19 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         if cached.iter().any(|a| !a.version.is_empty()) {
             crate::diag::log(
                 "catalog: fresh pass empty, keeping cached catalog");
-            return Ok(cached_fetch(
-                "check came back empty — showing cached catalog".into(),
-                "empty-check"));
+            finish_meta(&mut meta, Some("empty-check".into()),
+                        verified_any, now);
+            return Ok(CatalogFetch {
+                apps: cached, stale: true, network: true,
+                note: "check came back empty — showing cached catalog".into(),
+                meta });
         }
         if stale_reason.is_none() {
             stale_reason = Some("empty-check".into());
         }
     }
     let stale = stale_reason.is_some();
-    finish_meta(&mut meta, stale_reason, now);
+    finish_meta(&mut meta, stale_reason, verified_any, now);
     Ok(CatalogFetch {
         apps, stale, network: true,
         note: if stale {
@@ -1469,6 +1542,36 @@ mod tests {
                 "304 with a cached body is verified current");
         assert_eq!(fetched.value[0]["tag_name"], "v1.0.0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_last_success_moves_on_partial_verified_pass() {
+        // Field 2026-12-28: installs used fingerprints
+        // fetched 21:39-21:48Z while the label read "last
+        // successful catalog check never — stale
+        // (rate-limit)". One failed repo must not pin
+        // last_success when other data verified fresh; the
+        // catalog stays labeled stale until a clean pass.
+        let mut meta = CatalogMeta::default();
+        apply_catalog_outcome(&mut meta,
+            Some("rate-limit".into()), true, 1_798_500_000);
+        assert_eq!(meta.last_success_at, Some(1_798_500_000));
+        assert_eq!(meta.last_attempt_at, Some(1_798_500_000));
+        assert!(meta.stale(), "partial pass stays stale-labeled");
+        assert_eq!(meta.stale_since, Some(1_798_500_000));
+        // A pass that verified nothing (backoff/cache) does
+        // not move last_success.
+        apply_catalog_outcome(&mut meta,
+            Some("rate-limit".into()), false, 1_798_500_600);
+        assert_eq!(meta.last_success_at, Some(1_798_500_000));
+        assert_eq!(meta.last_attempt_at, Some(1_798_500_600));
+        assert_eq!(meta.stale_since, Some(1_798_500_000),
+                   "stale_since is the first stale pass");
+        // Fully clean pass clears stale and moves success.
+        apply_catalog_outcome(&mut meta, None, true, 1_798_501_200);
+        assert_eq!(meta.last_success_at, Some(1_798_501_200));
+        assert!(!meta.stale());
+        assert_eq!(meta.stale_since, None);
     }
 
     fn test_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {

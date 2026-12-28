@@ -11,6 +11,30 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-28 (v0.1.0):** same-version patches
+actually land now. Mastering Reality, PaperTrail, and
+Utility Closet installers were exiting fine with their
+files replaced, but I called every one "install not
+verified by re-detection", left the update owed, and
+still wrote "updated" in the history — my proof compared
+the exe's timestamp against the release asset's upload
+time, and installers preserve the build-time timestamp,
+which is always older than the upload. I now snapshot
+the whole install folder (file sizes, timestamps, and
+hashes of the payload files) right before the installer
+runs and compare after it exits: replaced files, a
+rewritten version.txt, or the version moving onto the
+target proves it landed, and an installer that changes
+nothing still fails honestly with the reason named.
+History, the per-pass decision summary, the card, and
+the owed count all follow that one verdict. The catalog
+"last successful check" also moves when a pass verifies
+fresh data even if another repo rate-limited (it read
+"never" while fresh updates were installing), and the
+tray heartbeat no longer logs a state-published line
+every minute — only on a change or every ten minutes.
+Same v0.1.0, rebuilt in place.
+
 **Patched 2026-12-28 (v0.1.0):** I added the shared state
 and command channel for Companion: after every catalog
 pass, detection, and action I write `state.json` in

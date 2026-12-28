@@ -531,6 +531,23 @@ fn rollback_excluded(repo: &str, prefs: &Prefs) -> bool {
 }
 
 // ---- shared state.json ----
+/// Heartbeat publish log gate (pure): state.json is still
+/// rewritten every 60s so consumers can tell the launcher
+/// is alive, but the log line only fires on a state
+/// transition (apps/owed/stale changed) or every 10
+/// minutes. The old 60s throttle matched the heartbeat
+/// period exactly, so it never throttled anything.
+fn heartbeat_log_due(last: Option<(&str, u64)>, signature: &str,
+                     now: u64) -> bool {
+    match last {
+        None => true,
+        Some((prev, at)) => prev != signature
+            || now.saturating_sub(at) >= 600,
+    }
+}
+static HEARTBEAT_LOG: std::sync::Mutex<Option<(String, u64)>> =
+    std::sync::Mutex::new(None);
+
 /// Publish state.json atomically after every catalog pass,
 /// detection, and action. This is the shared catalog cache:
 /// Homestead/Companion read it instead of calling GitHub.
@@ -607,12 +624,33 @@ fn publish_state(shared: &SharedState, reason: &str) {
         apps: app_states,
     };
     match remote::write_state(&state) {
-        Ok(()) => diag::log_throttled(
-            &format!("state-publish-{reason}"), format!(
-            "state published reason={reason} apps={} owed={owed}              stale={stale} {} next_check_at={next_check_at}",
-            state.apps.len(),
-            remote::catalog_age_label(meta.last_success_at, now,
-                meta.stale_reason.as_deref())), 60),
+        Ok(()) => {
+            let line = format!(
+                "state published reason={reason} apps={} owed={owed} stale={stale} {} next_check_at={next_check_at}",
+                state.apps.len(),
+                remote::catalog_age_label(meta.last_success_at, now,
+                    meta.stale_reason.as_deref()));
+            if reason == "heartbeat" {
+                // Transition or 10 minutes, never every 60s.
+                // Age/next-check are excluded from the
+                // signature: they move on their own and are
+                // not a state transition.
+                let signature = format!(
+                    "apps={} owed={owed} stale={stale} reason={:?}",
+                    state.apps.len(), meta.stale_reason);
+                let due = HEARTBEAT_LOG.lock().map(|mut slot| {
+                    let due = heartbeat_log_due(
+                        slot.as_ref().map(|(s, at)| (s.as_str(), *at)),
+                        &signature, now);
+                    if due { *slot = Some((signature, now)); }
+                    due
+                }).unwrap_or(false);
+                if due { diag::log(line); }
+            } else {
+                diag::log_throttled(
+                    &format!("state-publish-{reason}"), line, 60);
+            }
+        }
         Err(e) => diag::log(format!(
             "state publish failed reason={reason}: {e}")),
     }
@@ -1355,19 +1393,250 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
 }
 
 
-/// Installed exe written after the release asset was uploaded:
-/// the current build was installed outside the launcher (the
-/// app's own updater, a manual install), so a differing
-/// tracked fingerprint is a stale baseline, not a patch owed.
-fn exe_newer_than_asset(exe_path: &str, asset_updated_at: &str)
-    -> bool {
-    let Some(asset_ts) = parse_rfc3339(asset_updated_at) else {
-        return false };
-    let Ok(meta) = std::fs::metadata(exe_path) else { return false };
-    let Ok(mtime) = meta.modified() else { return false };
-    let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
-        else { return false };
-    dur.as_secs() as i64 >= asset_ts
+/// Landed proof by install-dir snapshot, taken immediately
+/// before the installer runs and compared after it exits 0.
+///
+/// The old proof — exe mtime at least as new as the release
+/// asset's upload time — could never pass a same-version
+/// patch: NSIS preserves the build-time mtime of the files
+/// it extracts, and the build always predates the upload.
+/// Mastering Reality (no version trace in the installed
+/// build), PaperTrail (papertrail_flutter.exe) and Utility
+/// Closet (utility_closet_flutter.exe, elevated) all exited
+/// 0 with files replaced and still read landed=false, owed
+/// forever (field 2026-12-28). The Flutter runner exe is
+/// often byte-identical between patches anyway; the payload
+/// that changes is data/app.so and the core DLL, so the
+/// whole install dir is snapshotted, not just the exe.
+///
+/// Proof succeeds when the installer demonstrably replaced
+/// files (size/mtime, plus SHA-256 for payload files where
+/// feasible), rewrote an installer marker (version.txt /
+/// Uninstall.exe, whose mtime is the install time), moved
+/// the detected version onto the target, or made a fresh
+/// install appear. An installer that exits 0 and changes
+/// nothing fails honestly: no fingerprint is recorded and
+/// the update stays owed.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FileStamp {
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    /// SHA-256 hex for payload files; empty when not hashed
+    /// (too large / not payload / unreadable).
+    hash: String,
+}
+#[derive(Clone, Debug, Default)]
+struct InstallSnapshot {
+    installed: bool,
+    version: String,
+    exe_path: String,
+    dir: String,
+    files: std::collections::BTreeMap<String, FileStamp>,
+    /// When the snapshot was taken (pre-install: the proof
+    /// window a fresh installer marker must fall in).
+    taken_epoch: u64,
+}
+
+fn snapshot_dir_for(exe_path: &str) -> PathBuf {
+    let p = PathBuf::from(exe_path);
+    if exe_path.is_empty() { return PathBuf::new(); }
+    // Mac bundle: exe_path is the .app dir itself.
+    if p.is_dir() { return p; }
+    p.parent().map(|d| d.to_path_buf()).unwrap_or_default()
+}
+
+fn hash_file_capped(path: &PathBuf, size: u64) -> String {
+    use sha2::{Digest, Sha256};
+    if size > 64 * 1024 * 1024 { return String::new(); }
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new() };
+    if bytes.len() as u64 != size { return String::new(); }
+    Sha256::digest(&bytes).iter()
+        .map(|b| format!("{b:02x}")).collect()
+}
+
+fn capture_install_snapshot(app: &AppInfo) -> InstallSnapshot {
+    let dir = snapshot_dir_for(&app.exe_path);
+    let mut files = std::collections::BTreeMap::new();
+    let mut hashed_bytes: u64 = 0;
+    if !dir.as_os_str().is_empty() && dir.is_dir() {
+        // Bounded walk: install dirs are shallow; caps keep
+        // a stray huge tree from stalling the install.
+        let mut stack: Vec<(PathBuf, usize)> = vec![(dir.clone(), 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            if files.len() >= 4000 { break; }
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue };
+            for entry in entries.flatten() {
+                if files.len() >= 4000 { break; }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path)
+                    else { continue };
+                if meta.file_type().is_symlink() { continue; }
+                if meta.is_dir() {
+                    if depth < 4 { stack.push((path, depth + 1)); }
+                    continue;
+                }
+                if !meta.is_file() { continue; }
+                let rel = path.strip_prefix(&dir)
+                    .map(|r| r.to_string_lossy()
+                        .replace('\\', "/").to_lowercase())
+                    .unwrap_or_default();
+                if rel.is_empty() { continue; }
+                let (mtime_secs, mtime_nanos) = meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(
+                        std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                // Hash payload where feasible: exe/DLL/app.so
+                // carry the patch; version.txt carries the
+                // build stamp. Total cap bounds the cost.
+                let payload = rel == "version.txt"
+                    || [".exe", ".dll", ".so", ".dylib", ".vst3"]
+                        .iter().any(|e| rel.ends_with(e));
+                let hash = if payload
+                    && hashed_bytes + meta.len()
+                        <= 256 * 1024 * 1024 {
+                    hashed_bytes += meta.len();
+                    hash_file_capped(&path, meta.len())
+                } else { String::new() };
+                files.insert(rel, FileStamp {
+                    size: meta.len(), mtime_secs, mtime_nanos,
+                    hash });
+            }
+        }
+    }
+    InstallSnapshot {
+        installed: app.installed,
+        version: app.installed_version.clone(),
+        exe_path: app.exe_path.clone(),
+        dir: dir.display().to_string(),
+        files,
+        taken_epoch: now_epoch(),
+    }
+}
+
+/// Files the installer replaced/added, excluding noise an
+/// app writes itself (logs, temp, .old renames). A hashed
+/// file with identical content is unchanged even if its
+/// mtime moved (a touch is not a replacement).
+fn changed_files(before: &InstallSnapshot,
+                 after: &InstallSnapshot) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (rel, stamp) in &after.files {
+        if rel.ends_with(".log") || rel.ends_with(".tmp")
+            || rel.ends_with(".old") || rel.contains(".log.") {
+            continue;
+        }
+        match before.files.get(rel) {
+            None => changed.push(rel.clone()),
+            Some(prev) => {
+                let same_content = !prev.hash.is_empty()
+                    && prev.hash == stamp.hash;
+                if !same_content
+                    && (prev.size != stamp.size
+                        || prev.mtime_secs != stamp.mtime_secs
+                        || prev.mtime_nanos != stamp.mtime_nanos
+                        || (!prev.hash.is_empty()
+                            && !stamp.hash.is_empty()
+                            && prev.hash != stamp.hash)) {
+                    changed.push(rel.clone());
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Pure landed decision from the two snapshots. Returns
+/// (landed, reason) — the reason is logged and shown, so
+/// a failure names exactly what did not change.
+fn landed_proof(before: &InstallSnapshot,
+                after_installed: bool, after_version: &str,
+                after_exe_path: &str, after: &InstallSnapshot,
+                target_version: &str) -> (bool, String) {
+    let versions = format!(
+        "version {:?} -> {:?} (target {target_version:?})",
+        before.version, after_version);
+    if !after_installed || after_exe_path.is_empty() {
+        return (false, format!(
+            "not installed after installer exit 0: \
+             installed={after_installed} exe={after_exe_path:?} \
+             {versions}"));
+    }
+    let changed = changed_files(before, after);
+    // Installer-written markers carry the install time, not
+    // a preserved build time: a fresh one proves the
+    // install section ran even for an identical reinstall.
+    let marker = ["version.txt", "uninstall.exe"].iter()
+        .find(|name| after.files.get(**name).map(|s|
+            s.mtime_secs >= before.taken_epoch as i64 - 5
+                && before.files.get(**name)
+                    .map(|p| p.mtime_secs != s.mtime_secs
+                        || p.mtime_nanos != s.mtime_nanos
+                        || p.hash != s.hash)
+                    .unwrap_or(true))
+            .unwrap_or(false));
+    let version_landed = after_version == target_version
+        && before.version != target_version;
+    let fresh_install = !before.installed
+        && (after_version == target_version
+            || !after.files.is_empty());
+    let sample: Vec<&str> = changed.iter().take(5)
+        .map(|s| s.as_str()).collect();
+    if !changed.is_empty() {
+        return (true, format!(
+            "files replaced ({} changed: {}) {versions} exe={}",
+            changed.len(), sample.join(", "), after_exe_path));
+    }
+    if let Some(name) = marker {
+        return (true, format!(
+            "installer marker {name} rewritten at install \
+             time {versions} exe={after_exe_path}"));
+    }
+    if version_landed {
+        return (true, format!(
+            "detected version moved onto target {versions} \
+             exe={after_exe_path}"));
+    }
+    if fresh_install {
+        return (true, format!(
+            "fresh install appeared {versions} \
+             exe={after_exe_path}"));
+    }
+    (false, format!(
+        "installer exited 0 but nothing changed in {} \
+         ({} files, same size/mtime/hash) {versions} \
+         exe={after_exe_path}",
+        if after.dir.is_empty() { "<no install dir>" }
+        else { &after.dir },
+        after.files.len()))
+}
+
+/// Re-detect, snapshot, and decide landed for one app.
+/// Logs the full proof line either way.
+fn verify_landed(shared: &SharedState, repo: &str,
+                 before: &InstallSnapshot, target_version: &str)
+    -> (bool, String) {
+    redetect_local(shared);
+    let after_app = shared.lock().ok().and_then(|s|
+        s.apps.iter().find(|a| a.repo == repo).cloned());
+    let Some(after_app) = after_app else {
+        return (false, "app missing from catalog after \
+                        install".into());
+    };
+    let after = capture_install_snapshot(&after_app);
+    let (landed, reason) = landed_proof(
+        before, after_app.installed,
+        &after_app.installed_version, &after_app.exe_path,
+        &after, target_version);
+    diag::log(format!(
+        "landed proof {repo}: landed={landed} {reason} \
+         before_exe={:?} before_files={} after_files={}",
+        before.exe_path, before.files.len(), after.files.len()));
+    (landed, reason)
 }
 
 // ---- download + verify + install ----
@@ -1695,13 +1964,22 @@ fn spawn_apply_update_helper(installer: &std::path::Path,
     Ok(())
 }
 
-/// Install one app. Returns Ok(true) when this process must exit
-/// (self-update: hidden helper installs + relaunches).
-fn install_app(app: &AppInfo, shared: &SharedState) -> Result<bool, String> {
+/// One installer run: whether this process must exit
+/// (self-update) and the pre-install snapshot the landed
+/// proof compares against.
+struct InstallRun {
+    self_restart: bool,
+    before: InstallSnapshot,
+}
+
+/// Install one app.
+fn install_app(app: &AppInfo, shared: &SharedState)
+    -> Result<InstallRun, String> {
     install_app_version(app, shared, None)
 }
 fn install_app_version(app: &AppInfo, shared: &SharedState,
-                       version: Option<&str>) -> Result<bool, String> {
+                       version: Option<&str>)
+    -> Result<InstallRun, String> {
     let asset = match version {
         Some(v) => app.releases.iter().find(|r| r.version == v)
             .and_then(|r| r.platform_asset().cloned())
@@ -1731,15 +2009,25 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
 }
 
 /// Install from an installer file already on disk (update
-/// download, cached reuse, or rollback previous). Returns
-/// Ok(true) when this process must exit (self-update).
+/// download, cached reuse, or rollback previous). The
+/// install-dir snapshot is taken here, immediately before
+/// the installer runs, so the landed proof compares the
+/// exact pre/post state (see landed_proof).
 fn install_from_file(app: &AppInfo, shared: &SharedState,
                      asset: &Asset, file: &PathBuf,
-                     version: &str) -> Result<bool, String> {
+                     version: &str) -> Result<InstallRun, String> {
     diag::log(format!(
         "install {}: running installer {} v{version} ({} bytes)",
         app.name, asset.name, asset.size));
     set_busy(shared, &app.repo, "Installing…");
+    let before = capture_install_snapshot(app);
+    diag::log(format!(
+        "install {}: pre-install snapshot exe={:?} version={:?} dir={:?} files={}",
+        app.name, before.exe_path, before.version, before.dir,
+        before.files.len()));
+    let run = |self_restart: bool| InstallRun {
+        self_restart, before: before.clone() };
+    let _ = &run; // used by the Windows/macOS branches
     #[cfg(target_os = "windows")]
     {
         if app.is_self() {
@@ -1751,13 +2039,13 @@ fn install_from_file(app: &AppInfo, shared: &SharedState,
                 let _ = std::fs::remove_file(dir.join("self-install.cmd"));
             }
             spawn_apply_update_helper(file, &["--minimized"])?;
-            return Ok(true);
+            return Ok(run(true));
         }
         if needs_elevation(app) {
             set_busy(shared, &app.repo,
                 "Waiting for administrator approval…");
             run_elevated(file, "/S", &app.name)?;
-            return Ok(false);
+            return Ok(run(false));
         }
         match run_captured(
             &format!("install:{}", app.name),
@@ -1773,7 +2061,7 @@ fn install_from_file(app: &AppInfo, shared: &SharedState,
                 if !status.success() {
                     return Err(format!("installer exited with {status}"));
                 }
-                Ok(false)
+                Ok(run(false))
             }
             // 740 = elevation required: retry through UAC.
             Err(e) if e.raw_os_error() == Some(740) => {
@@ -1783,7 +2071,7 @@ fn install_from_file(app: &AppInfo, shared: &SharedState,
                 set_busy(shared, &app.repo,
                     "Waiting for administrator approval…");
                 run_elevated(file, "/S", &app.name)?;
-                Ok(false)
+                Ok(run(false))
             }
             Err(e) => Err(io_err(e)),
         }
@@ -1844,9 +2132,9 @@ fn install_from_file(app: &AppInfo, shared: &SharedState,
                 Err(e) => diag::log(format!(
                     "self-update relaunch failed: {e}")),
             }
-            return Ok(true);
+            return Ok(run(true));
         }
-        Ok(false)
+        Ok(run(false))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     { let _ = file; Err("install not supported on this OS".into()) }
@@ -2955,7 +3243,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                     .and_then(|s| s.apps.iter().find(|a| a.is_self()).cloned());
                 if let Some(app) = app {
                     match install_app(&app, &shared) {
-                        Ok(true) => {
+                        Ok(run) if run.self_restart => {
                             mark_pending_self_update();
                             record_history(&shared,
                                 "Launching Reality reinstalled / patched".into());
@@ -2963,7 +3251,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                             diag::log("session end: reason=reinstall-self");
                             std::process::exit(0);
                         }
-                        Ok(false) => {}
+                        Ok(_) => {}
                         Err(e) => set_status(&shared,
                             format!("Reinstall failed: {e}")),
                     }
@@ -3287,7 +3575,7 @@ fn check_and_update(shared: &SharedState, force: bool,
         set_action_state(shared, &app.repo, "running",
                          &format!("installing v{}", app.version));
         match install_app(app, shared) {
-            Ok(true) => {
+            Ok(run) if run.self_restart => {
                 mark_pending_self_update();
                 decide(&mut decisions, app, "install:self", None);
                 diag::log(format!(
@@ -3307,33 +3595,32 @@ fn check_and_update(shared: &SharedState, force: bool,
                 diag::log("session end: reason=self-update-restart");
                 std::process::exit(0);
             }
-            Ok(false) => {
-                updated += 1;
+            Ok(run) => {
                 set_busy(shared, &app.repo, "");
-                redetect_local(shared);
-                // Landed proof before the new fingerprint is
-                // recorded: re-detect still compares against
-                // the old fingerprint, so update_needed alone
-                // would read false-negative on a same-version
-                // patch. The exe on disk being at least as new
-                // as the asset just installed is the proof.
-                let landed = shared.lock().ok().and_then(|s|
-                    s.apps.iter().find(|a| a.repo == app.repo)
-                        .map(|a| a.installed
-                            && (!a.update_needed
-                                || app.platform_asset().map(|asset|
-                                    exe_newer_than_asset(
-                                        &a.exe_path,
-                                        &asset.updated_at))
-                                    .unwrap_or(false))))
-                    .unwrap_or(false);
+                // Landed proof: pre/post install-dir snapshot
+                // comparison (landed_proof). Re-detection
+                // alone cannot prove a same-version patch —
+                // it still compares against the old
+                // fingerprint, so update_needed stays true
+                // until the new fingerprint is recorded, and
+                // recording it first would baseline an install
+                // that may not have landed.
+                let (mut landed, proof) = verify_landed(
+                    shared, &app.repo, &run.before, &app.version);
                 // Fingerprint + tile timestamp only once the
-                // install is verified landed by re-detection.
+                // install is verified landed, and landed is
+                // only claimed when the fingerprint record
+                // persists (assess clears owed from it).
                 if landed {
                     if let Some(asset) = app.platform_asset() {
-                        record_tracked_landed(&app.repo,
-                            &app.version, &asset.fingerprint());
+                        if !record_tracked_landed(&app.repo,
+                            &app.version, &asset.fingerprint()) {
+                            landed = false;
+                        }
                     }
+                }
+                if landed {
+                    updated += 1;
                     record_last_updated(&app.repo, true);
                     installcache::promote_pending(
                         &installcache::cache_root(), &app.repo);
@@ -3342,23 +3629,30 @@ fn check_and_update(shared: &SharedState, force: bool,
                 } else {
                     installcache::clear_pending(
                         &installcache::cache_root(), &app.repo);
+                    failures.push(format!(
+                        "{} (install not verified)", app.name));
                 }
                 let relaunch = confirm_relaunch(
                     shared, &app.repo, was_running, landed);
-                decide(&mut decisions, app,
-                    &format!("install:updated{}",
-                        relaunch.decision_suffix()), None);
-                record_history(shared, format!(
-                    "{} updated {from} -> {}{}", app.name,
-                    app.version,
-                    match relaunch {
-                        RelaunchOutcome::Confirmed =>
-                            ", relaunch confirmed",
-                        RelaunchOutcome::Failed =>
-                            ", relaunch FAILED",
-                        RelaunchOutcome::NotRequired => "",
-                    }));
+                // Decision, history, and card must agree with
+                // the proof: never "updated" on a failed one
+                // (field 2026-12-28: history/decisions said
+                // updated while the card said Update failed
+                // and owed stayed 4).
                 if landed {
+                    decide(&mut decisions, app,
+                        &format!("install:updated{}",
+                            relaunch.decision_suffix()), None);
+                    record_history(shared, format!(
+                        "{} updated {from} -> {}{}", app.name,
+                        app.version,
+                        match relaunch {
+                            RelaunchOutcome::Confirmed =>
+                                ", relaunch confirmed",
+                            RelaunchOutcome::Failed =>
+                                ", relaunch FAILED",
+                            RelaunchOutcome::NotRequired => "",
+                        }));
                     let (patch_epoch, updated_epoch) =
                         shared.lock().ok().and_then(|s|
                             s.apps.iter()
@@ -3372,6 +3666,11 @@ fn check_and_update(shared: &SharedState, force: bool,
                     set_action_state(shared, &app.repo, "landed",
                         &format!("installed v{}", app.version));
                 } else {
+                    decide(&mut decisions, app,
+                        "install:failed-not-verified", None);
+                    record_history(shared, format!(
+                        "{} update to {} NOT verified by                          re-detection: {proof}",
+                        app.name, app.version));
                     set_card_note(shared, &app.repo,
                         &failure_note(
                             "install not verified by re-detection"));
@@ -3490,7 +3789,7 @@ fn manual_install(shared: &SharedState, repo: &str,
                      &format!("installing v{chosen}"));
     if reopen_background { set_card_note(shared, repo, ""); }
     match install_app_version(&app, shared, version) {
-        Ok(true) => {
+        Ok(run) if run.self_restart => {
             mark_pending_self_update();
             record_history(shared, format!(
                 "{} installed v{chosen} (self)", app.name));
@@ -3508,43 +3807,33 @@ fn manual_install(shared: &SharedState, repo: &str,
                 self_restart: true,
             }
         }
-        Ok(false) => {
-            // Record the fingerprint only after the install is
-            // verified by re-detection; an unverified install
-            // must not baseline a fingerprint it may not have
-            // landed. Proof: installed at the chosen version,
-            // or (version undetectable / same-version patch)
-            // the exe on disk is at least as new as the asset
-            // just installed.
+        Ok(run) => {
+            // Landed proof by pre/post install-dir snapshot
+            // (landed_proof): installed_version == chosen is
+            // not proof for a same-version patch (it was
+            // already that version before the installer ran),
+            // and exe-vs-asset mtime can never pass one.
             set_busy(shared, repo, "");
-            redetect_local(shared);
             let asset = match version {
                 Some(v) => app.releases.iter()
                     .find(|r| r.version == v)
                     .and_then(|r| r.platform_asset().cloned()),
                 None => app.platform_asset().cloned(),
             };
-            let mut verified = shared.lock().ok().and_then(|s|
-                s.apps.iter().find(|a| a.repo == repo)
-                    .map(|a| a.installed
-                        && (a.installed_version == chosen
-                            || asset.as_ref().map(|asset|
-                                exe_newer_than_asset(
-                                    &a.exe_path,
-                                    &asset.updated_at))
-                                .unwrap_or(false))))
-                .unwrap_or(false);
+            let (mut verified, proof) = verify_landed(
+                shared, repo, &run.before, &chosen);
             if verified {
-                let mut tracked = load_tracked();
                 if let Some(asset) = &asset {
                     if !record_tracked_landed(&app.repo, &chosen,
                                               &asset.fingerprint()) {
                         diag::log(format!(
-                            "install {}: fingerprint did not                              persist; not claiming landed",
+                            "install {}: fingerprint did not persist; not claiming landed",
                             app.name));
+                        verified = false;
                     }
                 }
-                let _ = &tracked;
+            }
+            if verified {
                 record_last_updated(repo, true);
                 clear_force_backoff(repo);
                 clear_rollback_hold(repo);
@@ -3555,27 +3844,63 @@ fn manual_install(shared: &SharedState, repo: &str,
                 installcache::clear_pending(
                     &installcache::cache_root(), repo);
                 diag::log(format!(
-                    "install {} v{chosen} not verified by \
-                     re-detection; fingerprint not recorded",
+                    "install {} v{chosen} not verified by re-detection; fingerprint not recorded: {proof}",
                     app.name));
             }
-            record_history(shared, format!(
-                "{} installed v{chosen}", app.name));
-            set_status(shared, format!("{} installed", app.name));
+            // History/status agree with the proof, never
+            // "installed" on a failed verification.
+            if verified {
+                record_history(shared, format!(
+                    "{} installed v{chosen}", app.name));
+                set_status(shared, format!("{} installed", app.name));
+            } else {
+                record_history(shared, format!(
+                    "{} install v{chosen} NOT verified by re-detection: {proof}",
+                    app.name));
+                set_status(shared, format!(
+                    "{} install not verified by re-detection",
+                    app.name));
+            }
             let relaunch = if reopen_background && was_installed {
                 confirm_relaunch(shared, repo, false, verified)
             } else {
                 RelaunchOutcome::NotRequired
             };
+            // Terminal card state (button unlock + reason).
+            // Force passes reopen_background=false and sets
+            // its own terminal state after its relaunch
+            // confirmation, so the lock holds until then.
+            if reopen_background {
+                if verified {
+                    let (patch_epoch, updated_epoch) =
+                        shared.lock().ok().and_then(|s|
+                            s.apps.iter()
+                                .find(|a| a.repo == repo)
+                                .map(|a| (a.patch_epoch,
+                                          a.last_updated_epoch)))
+                            .unwrap_or((0, now_epoch()));
+                    set_card_note(shared, repo,
+                        &confirmation_note(&chosen, patch_epoch,
+                            updated_epoch, relaunch));
+                    set_action_state(shared, repo, "landed",
+                        &format!("installed v{chosen}"));
+                } else {
+                    set_card_note(shared, repo,
+                        &failure_note(
+                            "install not verified by re-detection"));
+                    set_action_state(shared, repo, "failed",
+                        "install not verified by re-detection");
+                }
+            }
             diag::log(format!(
-                "install {}: lifecycle end {:.1}s landed={verified}                  relaunch={relaunch:?}",
+                "install {}: lifecycle end {:.1}s landed={verified} relaunch={relaunch:?}",
                 app.name, start.elapsed().as_secs_f32()));
             ManualOutcome {
                 landed: verified,
                 detail: if verified {
                     format!("{} installed v{chosen}", app.name)
                 } else {
-                    format!("{} install v{chosen} not verified                              by re-detection", app.name)
+                    format!("{} install v{chosen} not verified by re-detection: {proof}", app.name)
                 },
                 relaunch,
                 self_restart: false,
@@ -4283,13 +4608,19 @@ fn force_via_elevated_helper(shared: &SharedState,
             clear_force_backoff(&app.repo);
             set_busy(shared, &app.repo, "");
             redetect_local(shared);
-            let landed = shared.lock().ok().and_then(|s|
-                s.apps.iter().find(|a| a.repo == app.repo)
-                    .map(|a| a.installed && !a.update_needed))
-                .unwrap_or(false);
+            // Helper exit 0 means its snapshot proof passed
+            // and the fingerprint is recorded; the parent
+            // only confirms the app is still installed. A
+            // newer patch published mid-force would read
+            // owed here without un-landing this install.
+            let (landed, still_owed) = shared.lock().ok()
+                .and_then(|s| s.apps.iter()
+                    .find(|a| a.repo == app.repo)
+                    .map(|a| (a.installed, a.update_needed)))
+                .unwrap_or((false, false));
             diag::log(format!(
-                "force update {}: elevated helper done \
-                 landed={landed}", app.name));
+                "force update {}: elevated helper done (its snapshot proof passed, fingerprint recorded) parent re-detection landed={landed} still_owed={still_owed}",
+                app.name));
             record_last_updated(&app.repo, landed);
             if landed { redetect_local(shared); }
             // Helper is only invoked when the app was running,
@@ -4301,6 +4632,25 @@ fn force_via_elevated_helper(shared: &SharedState,
                     "{} force update did not land", app.name));
                 RelaunchOutcome::NotRequired
             };
+            if landed {
+                let (patch_epoch, updated_epoch) =
+                    shared.lock().ok().and_then(|s|
+                        s.apps.iter()
+                            .find(|a| a.repo == app.repo)
+                            .map(|a| (a.patch_epoch,
+                                      a.last_updated_epoch)))
+                        .unwrap_or((0, now_epoch()));
+                set_card_note(shared, &app.repo,
+                    &confirmation_note(&app.version, patch_epoch,
+                        updated_epoch, relaunch));
+                set_action_state(shared, &app.repo, "landed",
+                    &format!("force-updated to v{}", app.version));
+            } else {
+                set_card_note(shared, &app.repo,
+                    &failure_note("force update did not land"));
+                set_action_state(shared, &app.repo, "failed",
+                    "force update did not land");
+            }
             ForceOutcome { landed, relaunch, self_restart: false }
         }
         Err(e) if uac_declined(&e) => {
@@ -4311,6 +4661,10 @@ fn force_via_elevated_helper(shared: &SharedState,
             set_status(shared, format!(
                 "{} force update cancelled — administrator \
                  approval was declined", app.name));
+            set_card_note(shared, &app.repo, &failure_note(
+                "administrator approval was declined"));
+            set_action_state(shared, &app.repo, "failed",
+                "administrator approval was declined");
             diag::log(format!(
                 "force update {}: UAC declined origin={origin:?}; \
                  backoff recorded for this fingerprint, \
@@ -4324,6 +4678,8 @@ fn force_via_elevated_helper(shared: &SharedState,
                 "Update deferred (service-owned)");
             set_status(shared, format!(
                 "{} force update failed: {e}", app.name));
+            set_card_note(shared, &app.repo, &failure_note(&e));
+            set_action_state(shared, &app.repo, "failed", &e);
             diag::log(format!(
                 "force update {}: elevated helper failed: {e}; \
                  backoff recorded for this fingerprint",
@@ -4384,6 +4740,8 @@ fn force_update(shared: &SharedState, repo: &str,
                     "force update {}: auto-force backed off \
                      for this fingerprint after decline/failure; \
                      manual Force can retry", app.name));
+                set_action_state(shared, repo, "failed",
+                    "update deferred (approval declined)");
                 return ForceOutcome::not_landed();
             }
             ForceGate::Proceed => {}
@@ -4399,6 +4757,10 @@ fn force_update(shared: &SharedState, repo: &str,
             set_status(shared, format!(
                 "{} service cannot be stopped — update \
                  deferred to its own updater", app.name));
+            set_card_note(shared, repo, &failure_note(
+                "service cannot be stopped"));
+            set_action_state(shared, repo, "failed",
+                "service cannot be stopped");
             return ForceOutcome::not_landed();
         }
         let outcome = kill_process_tree(&app.exe_path, &app.name);
@@ -4417,6 +4779,10 @@ fn force_update(shared: &SharedState, repo: &str,
             diag::log(format!(
                 "force update {}: lifecycle end {:.1}s result=would-not-close",
                 app.name, force_start.elapsed().as_secs_f32()));
+            set_card_note(shared, repo, &failure_note(
+                "app would not close"));
+            set_action_state(shared, repo, "failed",
+                "app would not close");
             return ForceOutcome::not_landed();
         }
     }
@@ -4434,11 +4800,12 @@ fn force_update(shared: &SharedState, repo: &str,
             a.name, a.installed, a.installed_version,
             a.update_needed, a.busy));
     }
-    let landed_pre = manual.landed
-        || shared.lock().ok().and_then(|s|
-        s.apps.iter().find(|a| a.repo == repo)
-            .map(|a| a.installed && !a.update_needed))
-        .unwrap_or(false);
+    // The snapshot proof inside manual_install is the
+    // verdict. installed && !update_needed must not
+    // resurrect a failed proof: update_unknown also reads
+    // not-needed, and that dressed unproven installs as
+    // landed.
+    let landed_pre = manual.landed;
     // allow_relaunch=false only inside the elevated helper,
     // whose unelevated parent confirms the reopen instead.
     let relaunch = if allow_relaunch {
@@ -4446,11 +4813,7 @@ fn force_update(shared: &SharedState, repo: &str,
     } else {
         RelaunchOutcome::NotRequired
     };
-    let landed = manual.landed
-        || shared.lock().ok().and_then(|s|
-        s.apps.iter().find(|a| a.repo == repo)
-            .map(|a| a.installed && !a.update_needed))
-        .unwrap_or(false);
+    let landed = manual.landed;
     record_last_updated(repo, landed);
     if landed { redetect_local(shared); }
     diag::log(format!(
@@ -4891,7 +5254,6 @@ fn remote_rollback(shared: &SharedState, app: &AppInfo)
         digest: format!("sha256:{}", previous.sha256),
     };
     let was_running = process_running(&app.exe_path);
-    let start_epoch = now_epoch();
     diag::log(format!(
         "rollback {}: lifecycle start from v{} to previous \
          v{} asset={} sha256={}… was_running={was_running}",
@@ -4927,15 +5289,23 @@ fn remote_rollback(shared: &SharedState, app: &AppInfo)
     service_control(&app.repo, &app.name, "start");
     set_busy(shared, &app.repo, "");
     match install {
-        Ok(_) => {
-            redetect_local(shared);
-            let verified = shared.lock().ok().and_then(|s|
-                s.apps.iter().find(|a| a.repo == app.repo)
-                    .map(|a| a.installed
-                        && (a.installed_version == previous.version
-                            || exe_mtime_epoch(&a.exe_path)
-                                >= start_epoch.saturating_sub(5))))
-                .unwrap_or(false);
+        Ok(run) => {
+            // Same snapshot proof as updates: version ==
+            // previous is not proof for a same-version
+            // rollback, and exe mtime is the preserved
+            // build time, never the install time.
+            let (verified, proof) = verify_landed(
+                shared, &app.repo, &run.before,
+                &previous.version);
+            if !verified {
+                set_card_note(shared, &app.repo, &failure_note(
+                    "rollback not verified by re-detection"));
+                set_action_state(shared, &app.repo, "failed",
+                    "rollback not verified by re-detection");
+                diag::log(format!(
+                    "rollback {}: not verified: {proof}",
+                    app.name));
+            }
             if !verified {
                 diag::log(format!(
                     "rollback {}: install not verified by \
@@ -5358,7 +5728,7 @@ mod tests {
         assert!(app.update_needed);
     }
     #[test]
-    fn exe_newer_than_asset_does_not_mask_patch() {
+    fn newer_exe_does_not_mask_patch_in_assess() {
         // An old installer run after the patch published
         // leaves an exe newer than the asset. Re-baselining
         // on mtime masked the patch; fingerprint mismatch
@@ -5375,12 +5745,10 @@ mod tests {
                 .display().to_string(),
             macos: Some(asset.clone()), windows: Some(asset),
             ..Default::default() };
-        assert!(exe_newer_than_asset(&app.exe_path,
-                                     "2020-01-01T00:00:00Z"));
         let mut tracked = HashMap::new();
         tracked.insert("Homestead".into(), Tracked {
             version: "2.9.0".into(),
-            fingerprint: "Homestead-Setup-v2.9.0.exe|1|                          2019-01-01T00:00:00Z|sha256:old".into(),
+            fingerprint: "Homestead-Setup-v2.9.0.exe|1|2019-01-01T00:00:00Z|sha256:old".into(),
             at_install: true });
         assess(&mut app, &mut tracked);
         assert!(app.update_needed,
@@ -5388,6 +5756,162 @@ mod tests {
         assert!(tracked["Homestead"].fingerprint
             .contains("sha256:old"), "baseline untouched");
     }
+
+    fn snap(version: &str, files: &[(&str, u64, i64, &str)])
+        -> InstallSnapshot {
+        InstallSnapshot {
+            installed: true,
+            version: version.into(),
+            exe_path: r"C:\Apps\PaperTrail\papertrail_flutter.exe".into(),
+            dir: r"C:\Apps\PaperTrail".into(),
+            files: files.iter().map(|(rel, size, mtime, hash)| {
+                (rel.to_string(), FileStamp {
+                    size: *size, mtime_secs: *mtime,
+                    mtime_nanos: 0, hash: hash.to_string() })
+            }).collect(),
+            taken_epoch: 1_798_500_000,
+        }
+    }
+
+    #[test]
+    fn landed_proof_same_version_patch_replaced_files() {
+        // Field 2026-12-28 shape: same version before/after,
+        // Flutter runner exe byte-identical with preserved
+        // build-time mtime (older than the asset upload),
+        // payload app.so + version.txt replaced. The old
+        // exe-vs-asset proof failed this; snapshot passes.
+        let before = snap("0.3.0", &[
+            ("papertrail_flutter.exe", 100, 1_798_400_000, "aa"),
+            ("data/app.so", 5000, 1_798_400_000, "bb"),
+            ("version.txt", 20, 1_798_400_100, "cc"),
+        ]);
+        let after = snap("0.3.0", &[
+            ("papertrail_flutter.exe", 100, 1_798_400_000, "aa"),
+            ("data/app.so", 5100, 1_798_490_000, "dd"),
+            ("version.txt", 20, 1_798_500_030, "ee"),
+        ]);
+        let (landed, reason) = landed_proof(&before, true,
+            "0.3.0", &after.exe_path, &after, "0.3.0");
+        assert!(landed, "{reason}");
+        assert!(reason.contains("data/app.so"), "{reason}");
+    }
+
+    #[test]
+    fn landed_proof_no_version_trace_mastering() {
+        // Mastering Reality installed build had no version
+        // trace (version "" before and after) and the exe
+        // mtime is the preserved build time. Replaced exe
+        // (size/hash changed) is the proof.
+        let mut before = snap("", &[
+            ("masteringreality.exe", 9000, 1_798_400_000, "aa"),
+            ("uninstall.exe", 500, 1_798_400_100, "uu"),
+        ]);
+        before.exe_path =
+            r"C:\Program Files\Mastering Reality\MasteringReality.exe".into();
+        let mut after = snap("", &[
+            ("masteringreality.exe", 9100, 1_798_490_000, "bb"),
+            ("uninstall.exe", 500, 1_798_500_020, "uu"),
+            ("version.txt", 6, 1_798_500_020, "vv"),
+        ]);
+        after.exe_path = before.exe_path.clone();
+        let (landed, reason) = landed_proof(&before, true,
+            "", &after.exe_path, &after, "0.2.5");
+        assert!(landed, "{reason}");
+    }
+
+    #[test]
+    fn landed_proof_identical_reinstall_via_marker() {
+        // Identical reinstall: payload hashes/mtimes all
+        // preserved, only version.txt/Uninstall.exe were
+        // rewritten at install time.
+        let before = snap("1.2.6", &[
+            ("utility_closet_flutter.exe", 100, 1_798_400_000, "aa"),
+            ("data/app.so", 5000, 1_798_400_000, "bb"),
+            ("version.txt", 20, 1_798_400_100, "cc"),
+        ]);
+        let after = snap("1.2.6", &[
+            ("utility_closet_flutter.exe", 100, 1_798_400_000, "aa"),
+            ("data/app.so", 5000, 1_798_400_000, "bb"),
+            ("version.txt", 20, 1_798_500_030, "cc"),
+        ]);
+        let (landed, reason) = landed_proof(&before, true,
+            "1.2.6", &after.exe_path, &after, "1.2.6");
+        assert!(landed, "{reason}");
+        assert!(reason.contains("version.txt"), "{reason}");
+    }
+
+    #[test]
+    fn landed_proof_noop_installer_fails_honestly() {
+        // Installer exited 0 but replaced nothing: same
+        // version (already the target), every file identical.
+        // Must fail — fingerprint not recorded, owed stays.
+        let files = &[
+            ("papertrail_flutter.exe", 100, 1_798_400_000, "aa"),
+            ("data/app.so", 5000, 1_798_400_000, "bb"),
+            ("version.txt", 20, 1_798_400_100, "cc"),
+        ];
+        let before = snap("0.3.0", files);
+        let after = snap("0.3.0", files);
+        let (landed, reason) = landed_proof(&before, true,
+            "0.3.0", &after.exe_path, &after, "0.3.0");
+        assert!(!landed, "{reason}");
+        assert!(reason.contains("nothing changed"), "{reason}");
+        // A log file written during the window is not proof.
+        let mut after_log = after.clone();
+        after_log.files.insert("app.log".into(), FileStamp {
+            size: 10, mtime_secs: 1_798_500_030,
+            mtime_nanos: 0, hash: String::new() });
+        let (landed, _) = landed_proof(&before, true,
+            "0.3.0", &after_log.exe_path, &after_log, "0.3.0");
+        assert!(!landed, "log write must not prove landing");
+        // Not installed after: fail even if files changed.
+        let (landed, _) = landed_proof(&before, false,
+            "", "", &after, "0.3.0");
+        assert!(!landed);
+    }
+
+    #[test]
+    fn landed_proof_version_bump_and_fresh_install() {
+        // Version moved onto target with no file diff visible
+        // (e.g. bundle copy preserving everything): landed.
+        let files = &[("app.exe", 100, 1_798_400_000, "aa")];
+        let before = snap("0.2.0", files);
+        let after = snap("0.3.0", files);
+        let (landed, _) = landed_proof(&before, true,
+            "0.3.0", &after.exe_path, &after, "0.3.0");
+        assert!(landed);
+        // Fresh install appearing at target: landed.
+        let mut before = snap("", &[]);
+        before.installed = false;
+        before.exe_path = String::new();
+        let (landed, _) = landed_proof(&before, true,
+            "0.3.0", &after.exe_path, &after, "0.3.0");
+        assert!(landed);
+        // Same size+mtime but payload hash changed
+        // (reproducible-build timestamps): landed.
+        let before = snap("0.3.0", &[
+            ("data/app.so", 5000, 1_798_400_000, "bb")]);
+        let after = snap("0.3.0", &[
+            ("data/app.so", 5000, 1_798_400_000, "dd")]);
+        let (landed, _) = landed_proof(&before, true,
+            "0.3.0", &after.exe_path, &after, "0.3.0");
+        assert!(landed, "hash change alone proves replacement");
+    }
+
+    #[test]
+    fn heartbeat_publish_log_transition_or_10min() {
+        let sig = "apps=12 owed=4 stale=true";
+        assert!(heartbeat_log_due(None, sig, 1000));
+        // Same state 60s later: no log (the old spam).
+        assert!(!heartbeat_log_due(Some((sig, 1000)), sig, 1060));
+        assert!(!heartbeat_log_due(Some((sig, 1000)), sig, 1599));
+        // 10 minutes: log again.
+        assert!(heartbeat_log_due(Some((sig, 1000)), sig, 1600));
+        // Transition: log immediately.
+        assert!(heartbeat_log_due(Some((sig, 1000)),
+            "apps=12 owed=0 stale=false", 1060));
+    }
+
     #[test]
     fn unknown_installed_version_is_unknown_not_fabricated() {
         let asset = Asset { name: "LevelingReality.dmg".into(),
