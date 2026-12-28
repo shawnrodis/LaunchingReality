@@ -27,6 +27,15 @@ const BORDER: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x3d);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum TrayAction { Show, Check, ToggleServer, Quit }
 static TRAY_QUEUE: Mutex<Vec<TrayAction>> = Mutex::new(Vec::new());
+// Tray actions that must work while the window is hidden are
+// handled in the dispatch thread against these, instead of
+// showing the window just to run a frame (the old behaviour:
+// every tray click popped the window up and SW_RESTORE
+// un-maximized it, so Toggle Server mode looked broken).
+static TRAY_SHARED: Mutex<Option<SharedState>> = Mutex::new(None);
+static TRAY_CMD: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
+static TRAY_QUITTING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static WAKE_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 #[cfg(target_os = "windows")]
 static MAIN_HWND: std::sync::atomic::AtomicIsize =
@@ -34,9 +43,59 @@ static MAIN_HWND: std::sync::atomic::AtomicIsize =
 
 fn dispatch_tray(a: TrayAction) {
     diag::log(format!("tray action: {a:?}"));
-    if let Ok(mut q) = TRAY_QUEUE.lock() { q.push(a); }
-    #[cfg(target_os = "windows")]
-    win32_show_main();
+    match a {
+        // Only Open shows the window. Toggle/Check/Quit act in
+        // place, hidden or not, exactly once per click.
+        TrayAction::Show => {
+            if let Ok(mut q) = TRAY_QUEUE.lock() { q.push(a); }
+            #[cfg(target_os = "windows")]
+            win32_show_main();
+        }
+        TrayAction::ToggleServer => {
+            let shared = TRAY_SHARED.lock().ok()
+                .and_then(|slot| slot.clone());
+            match shared {
+                Some(shared) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.prefs.server_mode = !s.prefs.server_mode;
+                        engine::save_prefs(&s.prefs);
+                        diag::log(format!(
+                            "server mode -> {} (tray menu checkmark syncs to {})",
+                            s.prefs.server_mode, s.prefs.server_mode));
+                    }
+                }
+                // Startup race before the shared handle is
+                // published: queue it for the first frame.
+                None => {
+                    if let Ok(mut q) = TRAY_QUEUE.lock() { q.push(a); }
+                }
+            }
+        }
+        TrayAction::Check => {
+            let cmd = TRAY_CMD.lock().ok()
+                .and_then(|slot| slot.clone());
+            match cmd {
+                Some(cmd) => { let _ = cmd.send(Cmd::CheckNow); }
+                None => {
+                    if let Ok(mut q) = TRAY_QUEUE.lock() { q.push(a); }
+                }
+            }
+        }
+        TrayAction::Quit => {
+            TRAY_QUITTING.store(true,
+                std::sync::atomic::Ordering::SeqCst);
+            diag::note_session_end_reason("tray-quit");
+            if let Ok(slot) = TRAY_CMD.lock() {
+                if let Some(cmd) = &*slot { let _ = cmd.send(Cmd::Quit); }
+            }
+            if let Ok(mut q) = TRAY_QUEUE.lock() { q.push(a); }
+            if let Ok(slot) = WAKE_CTX.lock() {
+                if let Some(ctx) = &*slot {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
     if let Ok(slot) = WAKE_CTX.lock() {
         if let Some(ctx) = &*slot { ctx.request_repaint(); }
     }
@@ -44,8 +103,8 @@ fn dispatch_tray(a: TrayAction) {
 #[cfg(target_os = "windows")]
 fn win32_show_main() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindowAsync,
-        SW_RESTORE, SW_SHOW,
+        FindWindowW, IsIconic, SetForegroundWindow,
+        ShowWindowAsync, SW_RESTORE, SW_SHOW,
     };
     let mut hwnd = MAIN_HWND.load(std::sync::atomic::Ordering::SeqCst);
     if hwnd == 0 {
@@ -55,8 +114,13 @@ fn win32_show_main() {
     }
     if hwnd != 0 {
         unsafe {
-            ShowWindowAsync(hwnd as _, SW_SHOW);
-            ShowWindowAsync(hwnd as _, SW_RESTORE);
+            // SW_RESTORE un-maximizes a maximized window; only
+            // restore when actually minimized.
+            if IsIconic(hwnd as _) != 0 {
+                ShowWindowAsync(hwnd as _, SW_RESTORE);
+            } else {
+                ShowWindowAsync(hwnd as _, SW_SHOW);
+            }
             SetForegroundWindow(hwnd as _);
         }
     }
@@ -120,6 +184,8 @@ struct App {
     shot_tx: Sender<Arc<egui::ColorImage>>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     _tray: Option<tray_icon::TrayIcon>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    tray_server_item: Option<tray_icon::menu::CheckMenuItem>,
 }
 
 
@@ -396,9 +462,17 @@ impl App {
             ..Default::default()
         }));
         let cmd = engine::spawn_engine(shared.clone());
+        if let Ok(mut slot) = TRAY_SHARED.lock() {
+            *slot = Some(shared.clone());
+        }
+        if let Ok(mut slot) = TRAY_CMD.lock() {
+            *slot = Some(cmd.clone());
+        }
         let (shot_tx, shot_rx) = std::sync::mpsc::channel();
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        let tray = build_tray();
+        let (tray, tray_server_item) =
+            build_tray(shared.lock().map(|s| s.prefs.server_mode)
+                .unwrap_or(false));
         Self {
             shared, cmd, filter: Filter::All,
             search: String::new(), search_focus: false, detail: None, launch_opts: None, confirm: None,
@@ -418,6 +492,8 @@ impl App {
             shot_rx, shot_tx,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             _tray: tray,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            tray_server_item,
         }
     }
 
@@ -500,12 +576,19 @@ impl App {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn build_tray() -> Option<tray_icon::TrayIcon> {
-    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+fn build_tray(server_mode: bool)
+    -> (Option<tray_icon::TrayIcon>,
+        Option<tray_icon::menu::CheckMenuItem>) {
+    use tray_icon::menu::{
+        CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
     let menu = Menu::new();
     let open = MenuItem::new("Open Launching Reality", true, None);
     let check = MenuItem::new("Check for updates", true, None);
-    let server = MenuItem::new("Toggle Server mode", true, None);
+    // Checkable, like Homestead/Picket: the checkmark IS the
+    // state. The old plain "Toggle Server mode" item showed
+    // nothing, so there was no way to tell on from off.
+    let server = CheckMenuItem::new(
+        "Server mode", true, server_mode, None);
     let quit = MenuItem::new("Quit", true, None);
     let _ = menu.append(&open);
     let _ = menu.append(&check);
@@ -532,9 +615,11 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
             icon_bytes, px)
         .map(|t| t.image)
         .or_else(|| image::load_from_memory(icon_bytes).ok()
-            .map(|i| i.thumbnail(px, px).to_rgba8()))?;
+            .map(|i| i.thumbnail(px, px).to_rgba8()));
+    let Some(img) = img else { return (None, None) };
     let (w, h) = (img.width(), img.height());
-    let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()?;
+    let Ok(icon) = tray_icon::Icon::from_rgba(img.into_raw(), w, h)
+        else { return (None, None) };
     let mut builder = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Launching Reality")
@@ -548,10 +633,11 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
         Ok(t) => t,
         Err(e) => {
             diag::log(format!("tray icon FAILED: {e}"));
-            return None;
+            return (None, None);
         }
     };
-    diag::log("tray icon created (menu bar right side, template)");
+    diag::log(format!(
+        "tray icon created (menu bar right side, template); tray menu shown state: server_mode checked={server_mode}"));
     // Dedicated receiver threads: events must land even while
     // the window is hidden and no frame runs.
     std::thread::spawn(move || {
@@ -581,7 +667,7 @@ fn build_tray() -> Option<tray_icon::TrayIcon> {
             if let Some(a) = a { dispatch_tray(a); }
         }
     });
-    Some(tray)
+    (Some(tray), Some(server))
 }
 
 /// One-line card description: first clause, cut at a word
@@ -735,8 +821,23 @@ impl eframe::App for App {
                 }
             }
         }
+        // Keep the tray checkmark equal to the real pref,
+        // however it changed (tray click or Settings).
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(item) = &self.tray_server_item {
+            let want = self.shared.lock()
+                .map(|s| s.prefs.server_mode).unwrap_or(false);
+            if item.is_checked() != want {
+                item.set_checked(want);
+                diag::log(format!(
+                    "tray menu shown state: server_mode checked={want}"));
+            }
+        }
         // Close hides to tray; Quit is the only way out.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && !TRAY_QUITTING.load(
+                std::sync::atomic::Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
