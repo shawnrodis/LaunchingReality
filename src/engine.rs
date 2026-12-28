@@ -17,6 +17,8 @@ pub struct Prefs {
     pub start_with_windows: bool,
     pub boot_minimized: bool,
     pub server_mode: bool,
+    #[serde(default)]
+    pub always_force_update: bool, // close+update+reopen running apps
     pub auto_update: HashMap<String, bool>, // per repo, default true
     #[serde(default)]
     pub pinned: Vec<String>,               // repos, shown first
@@ -34,7 +36,8 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self { start_with_windows: true, boot_minimized: true,
-               server_mode: false, auto_update: HashMap::new(),
+               server_mode: false, always_force_update: false,
+               auto_update: HashMap::new(),
                pinned: Vec::new(), hidden: Vec::new(),
                launch_args: HashMap::new(), sort: String::new(),
                launch_counts: HashMap::new(), list_view: false }
@@ -58,6 +61,9 @@ pub struct Shared {
     pub history: Vec<String>,
     pub prefs: Prefs,
     pub window_hidden: bool,
+    // repo -> (fingerprint, when) of last failed auto-force;
+    // a failed auto-force backs off instead of hammering.
+    pub auto_force_failed: HashMap<String, (String, std::time::Instant)>,
 }
 
 pub enum Cmd {
@@ -1687,6 +1693,50 @@ fn check_and_update(shared: &SharedState, force: bool,
             continue;
         }
         if !app.is_self() && process_running(&app.exe_path) {
+            let fingerprint = app.platform_asset()
+                .map(|a| a.fingerprint()).unwrap_or_default();
+            if prefs.always_force_update {
+                // Backoff: a failed auto-force for this exact
+                // fingerprint waits out a cooldown (1h) before
+                // retrying; a new fingerprint retries at once.
+                let cooling = shared.lock().ok().and_then(|s|
+                    s.auto_force_failed.get(&app.repo).cloned())
+                    .map(|(fp, when)| fp == fingerprint
+                        && when.elapsed().as_secs() < 3600)
+                    .unwrap_or(false);
+                if cooling {
+                    set_busy(shared, &app.repo,
+                        "Update deferred (in use)");
+                    diag::log(format!(
+                        "auto-force {} skipped: cooling down after                          failed attempt fingerprint={}",
+                        app.name,
+                        diag::fingerprint_short(&fingerprint)));
+                    deferred.push(app.name.clone());
+                    continue;
+                }
+                diag::log(format!(
+                    "auto-force {}: always-force on, app running,                      closing to update fingerprint={}                      window_hidden={window_hidden}",
+                    app.name,
+                    diag::fingerprint_short(&fingerprint)));
+                if force_update(shared, &app.repo) {
+                    if let Ok(mut s) = shared.lock() {
+                        s.auto_force_failed.remove(&app.repo);
+                    }
+                    updated += 1;
+                    record_history(shared, format!(
+                        "{} force-updated to {} (always force)",
+                        app.name, app.version));
+                } else {
+                    diag::log(format!(
+                        "auto-force {} failed; backing off 1h for                          this fingerprint, manual Force still                          available", app.name));
+                    if let Ok(mut s) = shared.lock() {
+                        s.auto_force_failed.insert(app.repo.clone(),
+                            (fingerprint, std::time::Instant::now()));
+                    }
+                    deferred.push(app.name.clone());
+                }
+                continue;
+            }
             set_busy(shared, &app.repo, "Update deferred (in use)");
             diag::log(format!("update {} deferred: app is running",
                 app.name));
@@ -2113,12 +2163,14 @@ fn service_control(repo: &str, app_name: &str, verb: &str) {
 fn service_control(_repo: &str, _app_name: &str, _verb: &str) {}
 
 /// Force update a deferred (running) app: close it, install,
-/// then reopen it. Confirmed in the UI first.
-fn force_update(shared: &SharedState, repo: &str) {
+/// then reopen it. Manual path confirms in the UI first; the
+/// always-force toggle calls this directly. Returns whether
+/// the update landed (installed, no longer owed).
+fn force_update(shared: &SharedState, repo: &str) -> bool {
     let app = shared.lock().ok()
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
-    let Some(app) = app else { return };
-    if app.is_self() { manual_install(shared, repo, None); return; }
+    let Some(app) = app else { return false };
+    if app.is_self() { manual_install(shared, repo, None); return true; }
     let force_start = std::time::Instant::now();
     let was_running = process_running(&app.exe_path);
     diag::log(format!(
@@ -2137,7 +2189,10 @@ fn force_update(shared: &SharedState, repo: &str) {
             set_status(shared, format!(
                 "{} would not close — update still deferred",
                 app.name));
-            return;
+            diag::log(format!(
+                "force update {}: lifecycle end {:.1}s result=would-not-close",
+                app.name, force_start.elapsed().as_secs_f32()));
+            return false;
         }
     }
     manual_install(shared, repo, None);
@@ -2192,9 +2247,15 @@ fn force_update(shared: &SharedState, repo: &str) {
             }
         }
     }
+    let landed = shared.lock().ok().and_then(|s|
+        s.apps.iter().find(|a| a.repo == repo)
+            .map(|a| a.installed && !a.update_needed))
+        .unwrap_or(false);
     diag::log(format!(
-        "force update {}: lifecycle end {:.1}s",
-        app.name, force_start.elapsed().as_secs_f32()));
+        "force update {}: lifecycle end {:.1}s result={}",
+        app.name, force_start.elapsed().as_secs_f32(),
+        if landed { "updated" } else { "not-landed" }));
+    landed
 }
 
 fn manual_uninstall(shared: &SharedState, repo: &str) {
@@ -2223,6 +2284,15 @@ fn manual_uninstall(shared: &SharedState, repo: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn always_force_defaults_off_and_old_prefs_parse() {
+        assert!(!Prefs::default().always_force_update);
+        // prefs.json from before the toggle existed.
+        let old: Prefs = serde_json::from_str(
+            r#"{"start_with_windows":true,"boot_minimized":true,
+                "server_mode":false,"auto_update":{}}"#).unwrap();
+        assert!(!old.always_force_update);
+    }
 #[test]
     fn apply_update_args_roundtrip() {
         let args = apply_update_args(

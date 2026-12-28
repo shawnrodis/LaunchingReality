@@ -47,7 +47,9 @@ reinstalling the same version.
 - It lives in the tray and starts with Windows, minimized.
   Every few minutes it checks GitHub and silently installs
   updates and same-version patches for everything installed.
-  If an app is running, its update waits until it's closed.
+  If an app is running, its update waits until it's closed —
+  unless Always force update is on in Settings, in which case
+  the app is closed, updated, and reopened automatically.
   Apps that install for all users ask for administrator
   approval when they update.
   Automatic updates can be turned off per app.

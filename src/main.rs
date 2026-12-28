@@ -449,9 +449,10 @@ impl App {
         }
         let prefs = engine::load_prefs();
         diag::log(format!(
-            "prefs: start_with_windows={} boot_minimized={} server_mode={} diagnostics={}",
+            "prefs: start_with_windows={} boot_minimized={} server_mode={} always_force_update={} diagnostics={}",
             prefs.start_with_windows, prefs.boot_minimized,
-            prefs.server_mode, diag::enabled()));
+            prefs.server_mode, prefs.always_force_update,
+            diag::enabled()));
         engine::reconcile_autostart(&prefs);
         diag::log("autostart registration reconciled");
         let shared: SharedState = Arc::new(Mutex::new(Shared {
@@ -2339,6 +2340,11 @@ impl App {
             ui.checkbox(&mut new_prefs.boot_minimized, boot_label);
             ui.checkbox(&mut new_prefs.server_mode,
                 "Server mode (quiet: checks every 30 minutes)");
+            ui.checkbox(&mut new_prefs.always_force_update,
+                "Always force update");
+            ui.label(egui::RichText::new(
+                "Apps in use are closed, updated, and reopened                  automatically instead of waiting. Per-app                  Automatic updates still applies.")
+                .size(11.0).color(MUTED));
             ui.label(egui::RichText::new(hide_note)
                 .size(11.0).color(MUTED));
             ui.add_space(8.0);
@@ -2401,15 +2407,17 @@ impl App {
         });
         if new_prefs.start_with_windows != prefs.start_with_windows
             || new_prefs.boot_minimized != prefs.boot_minimized
-            || new_prefs.server_mode != prefs.server_mode {
+            || new_prefs.server_mode != prefs.server_mode
+            || new_prefs.always_force_update != prefs.always_force_update {
             diag::log(format!(
-                "settings: start_with_windows={} boot_minimized={} server_mode={}",
+                "settings: start_with_windows={} boot_minimized={} server_mode={} always_force_update={}",
                 new_prefs.start_with_windows, new_prefs.boot_minimized,
-                new_prefs.server_mode));
+                new_prefs.server_mode, new_prefs.always_force_update));
             if let Ok(mut s) = self.shared.lock() {
                 s.prefs.start_with_windows = new_prefs.start_with_windows;
                 s.prefs.boot_minimized = new_prefs.boot_minimized;
                 s.prefs.server_mode = new_prefs.server_mode;
+                s.prefs.always_force_update = new_prefs.always_force_update;
                 engine::save_prefs(&s.prefs);
             }
             engine::reconcile_autostart(&new_prefs);
