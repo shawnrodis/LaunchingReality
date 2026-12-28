@@ -39,19 +39,86 @@ pub fn set_enabled(on: bool) {
     let _ = std::fs::write(pref_path(), if on { "on" } else { "off" });
 }
 
+/// Rotate at 1 MB: delete the old .old FIRST, then rename.
+/// Renaming over an existing .old fails on Windows, which
+/// left the log growing past the cap forever.
+pub fn rotate_log_if_needed(path: &PathBuf, max_bytes: u64) {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        > max_bytes {
+        let old = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(path, &old);
+    }
+}
+
 pub fn log(msg: impl AsRef<str>) {
     if !enabled() { return; }
     let _guard = LOCK.lock();
     let _ = std::fs::create_dir_all(app_dir());
     let path = log_path();
-    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
-        let _ = std::fs::rename(&path, app_dir().join("launching-reality.log.old"));
-    }
+    rotate_log_if_needed(&path, 1024 * 1024);
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "[{secs}] {}", msg.as_ref());
     }
+}
+
+static THROTTLE: std::sync::LazyLock<Mutex<std::collections::HashMap<String,
+    (std::time::Instant, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(
+        std::collections::HashMap::new()));
+/// Log at most once per `secs` for a key; repeats are counted
+/// and the count rides the next line that does get through,
+/// so a stuck loop is visible without flooding the log.
+pub fn log_throttled(key: &str, msg: impl AsRef<str>, secs: u64) {
+    let now = std::time::Instant::now();
+    let suppressed = {
+        let Ok(mut map) = THROTTLE.lock() else { return };
+        match map.get_mut(key) {
+            Some((last, count))
+                if now.duration_since(*last).as_secs() < secs => {
+                *count += 1;
+                return;
+            }
+            Some((last, count)) => {
+                let suppressed = *count;
+                *last = now;
+                *count = 0;
+                suppressed
+            }
+            None => {
+                map.insert(key.to_string(), (now, 0));
+                0
+            }
+        }
+    };
+    if suppressed > 0 {
+        log(format!("{} (+{suppressed} repeats suppressed)",
+                    msg.as_ref()));
+    } else {
+        log(msg);
+    }
+}
+
+static TRANSITIONS: std::sync::LazyLock<Mutex<std::collections::HashMap<String,
+    String>>> = std::sync::LazyLock::new(|| Mutex::new(
+        std::collections::HashMap::new()));
+/// Log only when the line for a key changes (state
+/// transitions), not on every pass that re-observes it.
+/// Returns true when it logged.
+pub fn log_transition(key: &str, msg: impl AsRef<str>) -> bool {
+    let msg = msg.as_ref();
+    {
+        let Ok(mut map) = TRANSITIONS.lock() else {
+            return false };
+        if map.get(key).map(|v| v.as_str()) == Some(msg) {
+            return false;
+        }
+        map.insert(key.to_string(), msg.to_string());
+    }
+    log(msg);
+    true
 }
 
 /// Sanitize one spawn argument for the log: URLs collapse to
@@ -179,6 +246,17 @@ pub fn install_crash_hook() {
                 "[{secs}] CRASH Launching Reality pid={} thread={:?}\n  {payload}\n  at {loc}\n{bt}",
                 std::process::id(),
                 std::thread::current().name().unwrap_or("unnamed"));
+        }
+        // Disk panic log beside state.json as well as in
+        // Downloads: Companion's crash badge reads the app
+        // dir, and it must exist even if Downloads moved.
+        let _ = std::fs::create_dir_all(app_dir());
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true).append(true)
+            .open(app_dir().join("launching-reality-panic.log")) {
+            let _ = writeln!(f,
+                "[{secs}] CRASH Launching Reality pid={} {payload} at {loc}",
+                std::process::id());
         }
         log(format!("CRASH: {payload} at {loc} (crash log in Downloads)"));
         prev(info);
@@ -308,5 +386,34 @@ mod tests {
         assert_eq!(exe_basename(r"C:\Windows\System32\taskkill.exe"),
                    "taskkill.exe");
         assert_eq!(exe_basename("/usr/bin/open"), "open");
+    }
+    #[test]
+    fn rotation_deletes_old_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "lr-diag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launching-reality.log");
+        std::fs::write(&path, vec![b'x'; 2000]).unwrap();
+        std::fs::write(dir.join("launching-reality.log.old"),
+                       b"previous").unwrap();
+        rotate_log_if_needed(&path, 1024);
+        // The new .old is the rotated log, not the stale one,
+        // and the live log is gone (recreated on next write).
+        assert_eq!(std::fs::metadata(
+            dir.join("launching-reality.log.old")).unwrap().len(),
+            2000);
+        assert!(!path.exists());
+        // Under the cap: untouched.
+        std::fs::write(&path, b"small").unwrap();
+        rotate_log_if_needed(&path, 1024);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn transition_logs_only_on_change() {
+        assert!(log_transition("test-key", "state=a"));
+        assert!(!log_transition("test-key", "state=a"));
+        assert!(log_transition("test-key", "state=b"));
     }
 }

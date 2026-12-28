@@ -6,6 +6,8 @@
 
 use crate::catalog::{self, AppInfo, Asset};
 use crate::diag;
+use crate::installcache;
+use crate::remote;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -73,6 +75,10 @@ pub struct Shared {
     // repo -> (fingerprint, when) of last failed auto-force;
     // a failed auto-force backs off instead of hammering.
     pub auto_force_failed: HashMap<String, (String, std::time::Instant)>,
+    // Catalog freshness + next scheduled check, mirrored
+    // into state.json for Companion/Homestead.
+    pub catalog_meta: catalog::CatalogMeta,
+    pub next_check_at: u64,
 }
 
 pub enum Cmd {
@@ -82,6 +88,7 @@ pub enum Cmd {
     Uninstall(String),
     ForceUpdate(String), // close running app, install, reopen
     ReinstallSelf,
+    Remote(remote::CommandFile),
     Quit,
 }
 
@@ -257,6 +264,8 @@ fn confirm_pending_self_update() {
                return };
     if pending.build_stamp != diag::BUILD_STAMP {
         record_last_updated("LaunchingReality", true);
+        installcache::promote_pending(
+            &installcache::cache_root(), "LaunchingReality");
         let mut tracked = load_tracked();
         if let Some(t) = tracked.get_mut("LaunchingReality") {
             t.at_install = true;
@@ -267,6 +276,8 @@ fn confirm_pending_self_update() {
             pending.build_stamp, diag::BUILD_STAMP));
         let _ = std::fs::remove_file(pending_self_path());
     } else if now_epoch().saturating_sub(pending.epoch) > 3600 {
+        installcache::clear_pending(
+            &installcache::cache_root(), "LaunchingReality");
         diag::log(
             "self-update pending marker expired unlanded; dropped");
         let _ = std::fs::remove_file(pending_self_path());
@@ -276,7 +287,7 @@ fn confirm_pending_self_update() {
 /// True when this process itself runs elevated (the only case
 /// where stopping a SYSTEM service / killing its child is ours
 /// to do; otherwise no UAC kill loop).
-fn self_elevated() -> bool {
+pub fn self_elevated() -> bool {
     process_elevation(std::process::id()).contains("elevated=true")
 }
 /// An app whose desktop process is owned/respawned by a SYSTEM
@@ -383,6 +394,202 @@ fn record_history(shared: &SharedState, line: String) {
         s.history.truncate(200);
     }
 }
+// ---- rollback hold ----
+// After a rollback, the newer fingerprint that was rolled
+// back from must not auto-reinstall on the next scheduled
+// pass. The hold blocks exactly that fingerprint for
+// automatic/update-all routes; an explicit per-app update
+// or force clears it, and a newer patch (different
+// fingerprint) resumes normal updating.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RollbackHold {
+    fingerprint: String,
+    version: String,
+    at_epoch: u64,
+}
+fn rollback_hold_path() -> PathBuf {
+    diag::app_dir().join("rollback-hold.json")
+}
+fn load_rollback_holds() -> HashMap<String, RollbackHold> {
+    std::fs::read_to_string(rollback_hold_path()).ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+fn save_rollback_holds(m: &HashMap<String, RollbackHold>) {
+    let _ = remote::write_json_atomic(&rollback_hold_path(), m);
+}
+fn record_rollback_hold(repo: &str, fingerprint: &str,
+                        version: &str) {
+    let mut all = load_rollback_holds();
+    all.insert(repo.to_string(), RollbackHold {
+        fingerprint: fingerprint.to_string(),
+        version: version.to_string(),
+        at_epoch: now_epoch(),
+    });
+    save_rollback_holds(&all);
+    diag::log(format!(
+        "rollback hold recorded repo={repo} version={version}          fingerprint={} (auto-update skips this fingerprint)",
+        diag::fingerprint_short(fingerprint)));
+}
+fn clear_rollback_hold(repo: &str) {
+    let mut all = load_rollback_holds();
+    if all.remove(repo).is_some() {
+        save_rollback_holds(&all);
+        diag::log(format!("rollback hold cleared repo={repo}"));
+    }
+}
+fn rollback_hold_blocks(holds: &HashMap<String, RollbackHold>,
+                        repo: &str, fingerprint: &str) -> bool {
+    holds.get(repo)
+        .map(|h| h.fingerprint == fingerprint)
+        .unwrap_or(false)
+}
+/// Apps rollback must never touch: Lumpiacraft, anything
+/// excluded from the updater (per-app auto-update off),
+/// and Launching Reality itself.
+fn rollback_excluded(repo: &str, prefs: &Prefs) -> bool {
+    repo == "Lumpiacraft" || repo == "LaunchingReality"
+        || !prefs.auto_for(repo)
+}
+
+// ---- shared state.json ----
+/// Publish state.json atomically after every catalog pass,
+/// detection, and action. This is the shared catalog cache:
+/// Homestead/Companion read it instead of calling GitHub.
+fn publish_state(shared: &SharedState, reason: &str) {
+    let (apps, meta, next_check_at, prefs) = match shared.lock() {
+        Ok(s) => (s.apps.clone(), s.catalog_meta.clone(),
+                  s.next_check_at, s.prefs.clone()),
+        Err(_) => return,
+    };
+    let backoffs = load_force_backoff();
+    let holds = load_rollback_holds();
+    let root = installcache::cache_root();
+    let now = now_epoch();
+    let stale = meta.stale();
+    let never = meta.last_success_at.is_none();
+    let mut owed = 0usize;
+    let app_states: Vec<remote::AppState> = apps.iter().map(|a| {
+        let state = remote::update_state(a, stale, never);
+        if state == "owed" { owed += 1; }
+        let asset = a.platform_asset();
+        let previous = installcache::previous_entry(&root, &a.repo);
+        remote::AppState {
+            id: a.repo.clone(),
+            label: a.name.clone(),
+            installed: a.installed,
+            installed_version: (!a.installed_version.is_empty())
+                .then(|| a.installed_version.clone()),
+            latest_version: (!a.version.is_empty())
+                .then(|| a.version.clone()),
+            patch_at: asset
+                .and_then(|x| catalog::rfc3339_epoch(&x.updated_at))
+                .or_else(|| catalog::rfc3339_epoch(&a.release_date)),
+            installed_patch_at: (a.patch_epoch > 0)
+                .then_some(a.patch_epoch),
+            last_updated_at: (a.last_updated_epoch > 0)
+                .then_some(a.last_updated_epoch),
+            update_state: state.to_string(),
+            force_backoff: backoffs.get(&a.repo)
+                .filter(|e| now < e.until_epoch)
+                .map(|e| remote::ForceBackoffState {
+                    reason: e.reason.clone(),
+                    until: e.until_epoch,
+                }),
+            rollback_available: installcache::rollback_available(
+                &root, &a.repo,
+                rollback_excluded(&a.repo, &prefs)),
+            rollback_version: previous
+                .map(|e| e.version),
+            rollback_hold: asset.map(|x|
+                rollback_hold_blocks(&holds, &a.repo,
+                                     &x.fingerprint()))
+                .unwrap_or(false),
+            download_size: asset.map(|x| x.size),
+            busy: a.busy.clone(),
+            note: a.note.clone(),
+        }
+    }).collect();
+    let state = remote::StateFile {
+        schema: 1,
+        schema_version: 1,
+        generated_at: now,
+        lr_version: catalog::VERSION.to_string(),
+        catalog: remote::CatalogState {
+            last_success_at: meta.last_success_at,
+            last_attempt_at: meta.last_attempt_at,
+            rate_limit_until: meta.rate_limit_until,
+            stale_reason: meta.stale_reason.clone(),
+            stale_since: meta.stale_since,
+            next_check_at: (next_check_at > 0)
+                .then_some(next_check_at),
+            repo_list_at: meta.repo_list_at,
+        },
+        updates_owed_count: owed,
+        apps: app_states,
+    };
+    match remote::write_state(&state) {
+        Ok(()) => diag::log_throttled(
+            &format!("state-publish-{reason}"), format!(
+            "state published reason={reason} apps={} owed={owed}              stale={stale} {} next_check_at={next_check_at}",
+            state.apps.len(),
+            remote::catalog_age_label(meta.last_success_at, now,
+                meta.stale_reason.as_deref())), 60),
+        Err(e) => diag::log(format!(
+            "state publish failed reason={reason}: {e}")),
+    }
+}
+
+// ---- schedule decision (pure) ----
+/// Next scheduled check epoch: last pass end + interval +
+/// jitter, never in the past. Window hidden is not an
+/// input that stretches it — tray/hidden passes run at the
+/// foreground cadence; only Server mode, low quota, and
+/// rate-limit backoff do (catalog::interval_secs).
+fn next_check_epoch(last_pass_end: u64, interval_secs: u64,
+                    jitter_secs: i64, now: u64) -> u64 {
+    let base = last_pass_end as i64 + interval_secs as i64
+        + jitter_secs;
+    (base.max(now as i64)) as u64
+}
+fn jitter_secs() -> i64 {
+    (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() % 61).unwrap_or(0)) as i64 - 30
+}
+
+// ---- update-all plan (pure) ----
+/// Sequential update-all order: installed apps with a
+/// platform installer that owe an update (or are unknown),
+/// catalog order, self LAST (its restart must not strand
+/// the rest). Excluded apps (auto-update off / Lumpiacraft)
+/// are reported skipped, never silently updated.
+fn plan_update_all(apps: &[AppInfo], prefs: &Prefs)
+    -> (Vec<String>, Vec<String>) {
+    let mut queue: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut self_repo: Option<String> = None;
+    for app in apps {
+        if !app.installed || app.platform_asset().is_none()
+            || !(app.update_needed || app.update_unknown) {
+            continue;
+        }
+        if app.repo == "Lumpiacraft" || !prefs.auto_for(&app.repo) {
+            skipped.push(app.repo.clone());
+            continue;
+        }
+        if app.is_self() {
+            self_repo = Some(app.repo.clone());
+        } else {
+            queue.push(app.repo.clone());
+        }
+    }
+    if let Some(repo) = self_repo {
+        queue.push(repo);
+    }
+    (queue, skipped)
+}
+
 pub fn chrono_stamp() -> String {
     // Local-ish stamp without a date crate: UTC from epoch secs.
     let secs = std::time::SystemTime::now()
@@ -803,7 +1010,8 @@ fn detect_installed_body_common(app: &mut AppInfo,
                 app.exe_path = p.display().to_string();
             }
         }
-        diag::log(format!(
+        diag::log_transition(
+            &format!("detect-source-{}", app.repo), format!(
             "detect {}: source={source} installed={} exe={} candidates={:?}",
             app.name, app.installed, app.exe_path,
             exe_candidates(app)));
@@ -852,11 +1060,16 @@ fn process_running(exe_path: &str) -> bool {
     })
 }
 
-/// Decide update_needed + baseline fingerprints. Same-version
-/// patches are caught by fingerprint; a first sighting baselines
-/// instead of reinstalling the copy already on disk. When the
-/// installed version is unknown, an exe older than the release
-/// asset means the copy predates it.
+/// Decide update_needed honestly. Same-version patches are
+/// caught by fingerprint. What used to baseline silently —
+/// first sighting, unknown installed version, exe newer
+/// than the asset — masked real patches: an old installer
+/// run after a patch published has a newer exe mtime than
+/// the asset, and a first-seen copy can be any patch of
+/// that version. None of those prove the installed copy is
+/// the latest asset, so they read owed/unknown and one
+/// verified reinstall establishes the fingerprint, after
+/// which same-version swaps are caught exactly.
 fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
     assess_inner(app, tracked);
     // Tile timestamps, filled on every pass so a just-landed
@@ -870,67 +1083,93 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
 fn assess_inner(app: &mut AppInfo,
                 tracked: &mut HashMap<String, Tracked>) {
     app.update_needed = false;
-    let Some(asset) = app.platform_asset().cloned() else { return };
-    if !app.installed || app.version.is_empty() { return; }
+    app.update_unknown = false;
+    let Some(asset) = app.platform_asset().cloned() else {
+        return };
+    if !app.installed {
+        return;
+    }
+    if app.version.is_empty() {
+        app.update_unknown = true;
+        return;
+    }
     let fp = asset.fingerprint();
+    let tracked_match = tracked.get(&app.repo)
+        .map(|t| t.version == app.version && t.fingerprint == fp)
+        .unwrap_or(false);
     if app.is_self() {
         let cur = catalog::version_tuple(catalog::VERSION);
         let new = catalog::version_tuple(&app.version);
-        if new > cur { app.update_needed = true; return; }
-        if new < cur { return; }
-        match tracked.get(&app.repo) {
-            Some(t) if t.version == app.version =>
-                app.update_needed = t.fingerprint != fp,
-            _ => { tracked.insert(app.repo.clone(),
-                Tracked { version: app.version.clone(), fingerprint: fp, at_install: false }); }
+        if new > cur {
+            app.update_needed = true;
+        } else if new < cur {
+            // Catalog older than the running build: unknown,
+            // never a downgrade.
+            app.update_unknown = true;
+        } else if !tracked_match {
+            // Known fingerprint mismatch is owed; no record
+            // at all is unknown (explicit update resolves
+            // it, scheduled passes do not reinstall the
+            // whole fleet on first sighting).
+            app.update_needed = tracked.get(&app.repo)
+                .map(|t| t.version == app.version)
+                .unwrap_or(false);
+            app.update_unknown = !app.update_needed;
         }
         return;
     }
     if !app.installed_version.is_empty() {
         let cur = catalog::version_tuple(&app.installed_version);
         let new = catalog::version_tuple(&app.version);
-        if new > cur { app.update_needed = true; return; }
-        if new < cur { return; }
-        match tracked.get(&app.repo) {
-            Some(t) if t.version == app.version
-                && t.fingerprint != fp
-                && exe_newer_than_asset(&app.exe_path,
-                                        &asset.updated_at) => {
-                diag::log(format!(
-                    "assess {}: exe newer than asset — external \
-                     install, re-baselining fingerprint={}", app.name,
-                    diag::fingerprint_short(&fp)));
-                tracked.insert(app.repo.clone(), Tracked {
-                    version: app.version.clone(), fingerprint: fp,
-                    at_install: false });
-            }
-            Some(t) if t.version == app.version =>
-                app.update_needed = t.fingerprint != fp,
-            _ => { tracked.insert(app.repo.clone(),
-                Tracked { version: app.version.clone(), fingerprint: fp, at_install: false }); }
+        if new > cur {
+            app.update_needed = true;
+        } else if new < cur {
+            app.update_unknown = true;
+        } else if !tracked_match {
+            // Same version, fingerprint differs or was never
+            // recorded: a patch is owed or unprovable. The
+            // exe being newer than the asset proves nothing
+            // about which patch it is.
+            app.update_needed = tracked.get(&app.repo)
+                .map(|t| t.version == app.version)
+                .unwrap_or(false);
+            app.update_unknown = !app.update_needed;
+            diag::log_transition(
+                &format!("assess-{}", app.repo), format!(
+                "assess {}: same version {} but fingerprint {}                  (tracked {}), update owed",
+                app.name, app.version,
+                diag::fingerprint_short(&fp),
+                tracked.get(&app.repo)
+                    .map(|t| diag::fingerprint_short(
+                        &t.fingerprint))
+                    .unwrap_or_else(|| "none recorded".into())));
         }
         return;
     }
-    // Unknown installed version.
+    // Unknown installed version. A tracked fingerprint that
+    // matches the latest asset is proof (we installed it);
+    // anything else is unknown and owed a verified install,
+    // and the version is left blank rather than fabricated
+    // as the latest.
     match tracked.get(&app.repo) {
+        Some(t) if tracked_match => {
+            app.installed_version = t.version.clone();
+        }
         Some(t) => {
-            if app.installed_version.is_empty() {
-                app.installed_version = t.version.clone();
-            }
             let cur = catalog::version_tuple(&t.version);
             let new = catalog::version_tuple(&app.version);
-            app.update_needed = new > cur
-                || (new == cur && t.fingerprint != fp);
+            if new < cur {
+                app.update_unknown = true;
+            } else if new > cur {
+                app.update_needed = true;
+            } else {
+                // Same tracked version, fingerprint differs:
+                // a known same-version patch is owed.
+                app.update_needed = true;
+            }
         }
         None => {
-            // Unknown fingerprint is not an update: baseline the
-            // installed copy instead of reinstalling it (the
-            // same-version reinstall loop). A later asset swap
-            // changes the fingerprint and then counts.
-            app.installed_version = app.version.clone();
-            tracked.insert(app.repo.clone(), Tracked {
-                version: app.version.clone(), fingerprint: fp,
-                at_install: false });
+            app.update_unknown = true;
         }
     }
 }
@@ -1312,11 +1551,35 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
             .ok_or("no installer for this platform")?,
     };
     set_busy(shared, &app.repo, "Downloading…");
-    let file = download_verified(&asset)?;
+    // Shared installer cache: a verified cached copy of this
+    // exact asset (by SHA) is reused, not downloaded again.
+    let root = installcache::cache_root();
+    let file = match installcache::find_reusable(&root, &asset) {
+        Some(cached) => cached,
+        None => download_verified(&asset)?,
+    };
+    // Stage into the cache as pending; it becomes current
+    // (and the installer it replaces becomes the rollback
+    // previous) only after the install verifies landed.
+    installcache::store_pending(&root, &file, &app.repo,
+        version.unwrap_or(&app.version), &asset);
     diag::log(format!(
         "install {} v{} from {} ({} bytes, verified) fingerprint={}",
         app.name, version.unwrap_or(&app.version), asset.name, asset.size,
         diag::fingerprint_short(&asset.fingerprint())));
+    install_from_file(app, shared, &asset, &file,
+                      version.unwrap_or(&app.version))
+}
+
+/// Install from an installer file already on disk (update
+/// download, cached reuse, or rollback previous). Returns
+/// Ok(true) when this process must exit (self-update).
+fn install_from_file(app: &AppInfo, shared: &SharedState,
+                     asset: &Asset, file: &PathBuf,
+                     version: &str) -> Result<bool, String> {
+    diag::log(format!(
+        "install {}: running installer {} v{version} ({} bytes)",
+        app.name, asset.name, asset.size));
     set_busy(shared, &app.repo, "Installing…");
     #[cfg(target_os = "windows")]
     {
@@ -1328,13 +1591,13 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
                 // Leftover from the old batch flow.
                 let _ = std::fs::remove_file(dir.join("self-install.cmd"));
             }
-            spawn_apply_update_helper(&file, &["--minimized"])?;
+            spawn_apply_update_helper(file, &["--minimized"])?;
             return Ok(true);
         }
         if needs_elevation(app) {
             set_busy(shared, &app.repo,
                 "Waiting for administrator approval…");
-            run_elevated(&file, "/S", &app.name)?;
+            run_elevated(file, "/S", &app.name)?;
             return Ok(false);
         }
         match run_captured(
@@ -1360,7 +1623,7 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
                     app.name));
                 set_busy(shared, &app.repo,
                     "Waiting for administrator approval…");
-                run_elevated(&file, "/S", &app.name)?;
+                run_elevated(file, "/S", &app.name)?;
                 Ok(false)
             }
             Err(e) => Err(io_err(e)),
@@ -1768,6 +2031,8 @@ fn run_elevated_show(file: &std::path::Path, args: &str, what: &str,
 /// True when the installed copy lives somewhere only an admin
 /// installer can write (Program Files), so go straight to UAC
 /// instead of failing first with os error 740.
+#[cfg(not(target_os = "windows"))]
+fn needs_elevation(_app: &AppInfo) -> bool { false }
 #[cfg(target_os = "windows")]
 fn needs_elevation(app: &AppInfo) -> bool {
     let exe = app.exe_path.to_lowercase();
@@ -1791,6 +2056,7 @@ fn set_busy(shared: &SharedState, repo: &str, busy: &str) {
                     .map(|a| a.name.clone()).unwrap_or_default());
         }
     }
+    publish_state(shared, "busy-transition");
 }
 
 /// Persistent card outcome line (not busy: no spinner, the
@@ -1808,6 +2074,7 @@ fn set_card_note(shared: &SharedState, repo: &str, note: &str) {
             a.note = note.to_string();
         }
     }
+    publish_state(shared, "note-transition");
 }
 
 fn uninstall_app(app: &AppInfo) -> Result<(), String> {
@@ -1930,11 +2197,24 @@ fn io_err(e: std::io::Error) -> String {
 }
 
 pub fn open_app_with_args(app: &AppInfo, args: &str) {
-    diag::log(format!("open {} args={args:?} exe={:?}",
+    let _ = open_app_inner(app, args, false);
+}
+
+/// Remote open: same launch, but a UAC prompt is reported
+/// as uac_needed instead of raised on a desktop nobody may
+/// be sitting at.
+pub fn open_app_remote(app: &AppInfo) -> Result<String, String> {
+    open_app_inner(app, "", true)
+}
+
+fn open_app_inner(app: &AppInfo, args: &str, remote: bool)
+    -> Result<String, String> {
+    diag::log(format!("open {} args={args:?} exe={:?} remote={remote}",
                       app.name, app.exe_path));
-    if app.exe_path.is_empty() {
-        diag::log(format!("open {}: no exe path known", app.name));
-        return;
+    if app.exe_path.is_empty() || !app.installed {
+        diag::log(format!("open {}: not installed / no exe path",
+                          app.name));
+        return Err(format!("{} is not installed", app.name));
     }
     let parts: Vec<&str> = args.split_whitespace().collect();
     #[cfg(target_os = "windows")]
@@ -1957,23 +2237,41 @@ pub fn open_app_with_args(app: &AppInfo, args: &str) {
                     &parts.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
                     Some(0x0800_0000));
                 diag::log(format!(
-                    "open {} spawned pid={}", app.name, child.id()))
+                    "open {} spawned pid={}", app.name, child.id()));
+                return Ok(format!(
+                    "{} opened pid={}", app.name, child.id()));
             }
             Err(e) if e.raw_os_error() == Some(740) => {
+                if remote && !self_elevated() {
+                    diag::log(format!(
+                        "open {} needs elevation (740); remote                          command reports uac_needed, no prompt raised",
+                        app.name));
+                    return Err(format!(
+                        "uac_needed: {} needs administrator                          approval to open", app.name));
+                }
                 diag::log(format!(
                     "open {} needs elevation (740), retrying via UAC",
                     app.name));
                 // SW_SHOWNORMAL=1, don't wait for the app to exit.
-                if let Err(e2) = run_elevated_show(
+                return match run_elevated_show(
                     &exe, args, &app.name, 1, false, None) {
-                    diag::log(format!(
-                        "open {} elevated launch failed: {e2}",
-                        app.name));
-                }
+                    Ok(()) => Ok(format!(
+                        "{} opened elevated", app.name)),
+                    Err(e2) => {
+                        diag::log(format!(
+                            "open {} elevated launch failed: {e2}",
+                            app.name));
+                        Err(e2)
+                    }
+                };
             }
-            Err(e) => diag::log(format!(
-                "open {} spawn failed: {e} os_error={:?}",
-                app.name, e.raw_os_error())),
+            Err(e) => {
+                diag::log(format!(
+                    "open {} spawn failed: {e} os_error={:?}",
+                    app.name, e.raw_os_error()));
+                return Err(format!(
+                    "open {} failed: {}", app.name, io_err(e)));
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -1990,15 +2288,23 @@ pub fn open_app_with_args(app: &AppInfo, args: &str) {
                         .chain(parts.iter().map(|a| a.to_string()))
                         .collect::<Vec<_>>(), None);
                 diag::log(format!(
-                    "open {} spawned pid={}", app.name, child.id()))
+                    "open {} spawned pid={}", app.name, child.id()));
+                return Ok(format!(
+                    "{} opened pid={}", app.name, child.id()));
             }
-            Err(e) => diag::log(format!(
-                "open {} spawn failed: {e} os_error={:?}",
-                app.name, e.raw_os_error())),
+            Err(e) => {
+                diag::log(format!(
+                    "open {} spawn failed: {e} os_error={:?}",
+                    app.name, e.raw_os_error()));
+                return Err(format!(
+                    "open {} failed: {}", app.name, io_err(e)));
+            }
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     { let _ = parts; }
+    #[allow(unreachable_code)]
+    Err(format!("open {} not supported on this OS", app.name))
 }
 
 /// Open a folder in the OS file manager (Settings panel).
@@ -2161,15 +2467,145 @@ pub fn reconcile_autostart(prefs: &Prefs) {
 
 pub fn spawn_engine(shared: SharedState) -> Sender<Cmd> {
     let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
+    // Command-channel poller: scans commands\ every ~3s
+    // whether the window is open or tray-hidden, and while
+    // the engine is busy with a long action. It only
+    // validates, writes the queued result, and hands the
+    // command to the engine thread, which executes serially.
+    {
+        let tx = tx.clone();
+        std::thread::Builder::new()
+            .name("command-poller".into())
+            .spawn(move || command_poller(tx)).ok();
+    }
     std::thread::Builder::new().name("engine".into()).spawn(move || {
         engine_loop(shared, rx);
     }).ok();
     tx
 }
 
+/// Poll commands\ ~every 3s. Idempotent by id: a command
+/// with an existing result is never re-executed (the
+/// existing result is the answer). Invalid commands and
+/// missing confirm get a failed result once, audit-logged.
+fn command_poller(tx: Sender<Cmd>) {
+    let _ = std::fs::create_dir_all(remote::commands_dir());
+    let _ = std::fs::create_dir_all(remote::results_dir());
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut last_prune = std::time::Instant::now()
+        - std::time::Duration::from_secs(3600);
+    loop {
+        for path in remote::command_files() {
+            let Some(stem) = path.file_stem()
+                .map(|x| x.to_string_lossy().into_owned())
+            else { continue };
+            if seen.contains(&stem) {
+                continue;
+            }
+            if remote::result_exists(&stem) {
+                // Already executed (or queued by a previous
+                // run): never again. Log once per session.
+                seen.insert(stem.clone());
+                diag::log(format!(
+                    "command audit: id={stem} already has a                      result, not re-executing"));
+                continue;
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    diag::log_throttled(
+                        &format!("command-read-{stem}"), format!(
+                        "command audit: id={stem} unreadable: {e}"),
+                        300);
+                    continue;
+                }
+            };
+            // A half-written command file (writer mid-rename
+            // is atomic, but a plain write is not) gets a
+            // grace retry before it is failed as invalid.
+            match remote::parse_command(&text, &stem) {
+                Ok(cmd) => {
+                    seen.insert(stem.clone());
+                    let queued = remote::CommandResult::new(
+                        &cmd.id, "queued",
+                        format!("{} queued", cmd.action));
+                    let _ = remote::write_result(&queued);
+                    diag::log(format!(
+                        "command audit: id={} action={} app={:?}                          confirm={} state=queued",
+                        cmd.id, cmd.action, cmd.app, cmd.confirm));
+                    if tx.send(Cmd::Remote(cmd.clone())).is_err() {
+                        let failed = remote::CommandResult::new(
+                            &cmd.id, "failed",
+                            "engine unavailable");
+                        let _ = remote::write_result(&failed);
+                        diag::log(format!(
+                            "command audit: id={} action={}                              state=failed detail=engine-unavailable",
+                            cmd.id, cmd.action));
+                    }
+                }
+                Err(detail) => {
+                    // Confirm-required and allowlist failures
+                    // are final; malformed JSON may be a
+                    // writer still flushing, so only fail it
+                    // once the file is a few seconds old.
+                    let young = std::fs::metadata(&path)
+                        .and_then(|m| m.modified()).ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|d| d.as_secs() < 5)
+                        .unwrap_or(false);
+                    if young && detail.starts_with(
+                        "invalid command JSON") {
+                        continue;
+                    }
+                    seen.insert(stem.clone());
+                    if remote::valid_id(&stem) {
+                        let failed = remote::CommandResult::new(
+                            &stem, "failed", detail.clone());
+                        let _ = remote::write_result(&failed);
+                    }
+                    diag::log(format!(
+                        "command audit: id={stem} state=failed                          detail={detail}"));
+                }
+            }
+        }
+        if last_prune.elapsed().as_secs() >= 3600 {
+            last_prune = std::time::Instant::now();
+            remote::prune_channel(500);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
+fn schedule_after_pass(shared: &SharedState,
+                       last_interval: &mut Option<u64>)
+    -> std::time::Instant {
+    let (server_mode, window_hidden) = shared.lock()
+        .map(|s| (s.prefs.server_mode, s.window_hidden))
+        .unwrap_or((false, true));
+    let interval = catalog::suggested_interval_secs(
+        server_mode, window_hidden);
+    if *last_interval != Some(interval) {
+        diag::log(format!(
+            "schedule: interval {interval}s              server_mode={server_mode} hidden={window_hidden}              (hidden runs at foreground cadence)"));
+        *last_interval = Some(interval);
+    }
+    let next = next_check_epoch(now_epoch(), interval,
+                                jitter_secs(), now_epoch());
+    if let Ok(mut s) = shared.lock() {
+        s.next_check_at = next;
+    }
+    publish_state(shared, "scheduled");
+    std::time::Instant::now()
+        + std::time::Duration::from_secs(
+            next.saturating_sub(now_epoch()))
+}
+
 fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
     confirm_pending_self_update();
-    // Instant open from cache, then a real check.
+    // Instant open from cache, then a real check. The
+    // cached catalog is labeled with its persisted
+    // freshness, never as a fresh check.
     {
         let mut apps = catalog::cached_catalog();
         let mut tracked = load_tracked();
@@ -2177,52 +2613,76 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
         for a in &mut apps { assess(a, &mut tracked); }
         save_tracked(&tracked);
         if let Ok(mut s) = shared.lock() {
+            s.catalog_meta = catalog::load_catalog_meta();
+            s.next_check_at = now_epoch();
             if !apps.is_empty() {
-                s.status = "Showing cached catalog, checking…".into();
+                s.status = format!(
+                    "Showing cached catalog, checking… ({})",
+                    remote::catalog_age_label(
+                        s.catalog_meta.last_success_at,
+                        now_epoch(),
+                        s.catalog_meta.stale_reason.as_deref()));
                 s.apps = apps;
             }
         }
+        publish_state(&shared, "startup-detect");
     }
-    let mut first = true;
-    let mut last_pass: Option<std::time::Instant> = None;
+    // Scheduled quiet checks on a deadline anchored to the
+    // last pass, not a fresh full interval after every
+    // command (frequent commands used to starve the
+    // periodic pass indefinitely). Hidden/tray runs at the
+    // foreground cadence; Server mode and rate-limit
+    // backoff stretch it; jitter spreads the fleet.
+    let mut next_deadline = std::time::Instant::now();
     let mut pending: std::collections::VecDeque<Cmd> =
         std::collections::VecDeque::new();
+    let mut last_heartbeat = std::time::Instant::now();
+    let mut last_interval: Option<u64> = None;
     loop {
-        let (server_mode, window_hidden) = shared.lock()
-            .map(|s| (s.prefs.server_mode, s.window_hidden))
-            .unwrap_or((false, true));
-        // Atom-first passes are cheap, but low GitHub quota
-        // stretches the interval (15/30 min, or until reset)
-        // instead of spending remaining calls on 304s.
-        let interval = if first { 0 }
-            else { catalog::suggested_interval_secs(server_mode, window_hidden) };
-        first = false;
-        // Jitter ±30s so the fleet doesn't stampede GitHub.
-        let jitter = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() % 60).unwrap_or(0)) as i64 - 30;
-        let wait = if pending.is_empty() {
-            (interval as i64 + jitter).max(0) as u64
-        } else { 0 };
+        let wait = next_deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(std::time::Duration::from_secs(5));
         let wait_started = std::time::SystemTime::now();
         let recv = match pending.pop_front() {
             Some(cmd) => Ok(cmd),
-            None => rx.recv_timeout(
-                std::time::Duration::from_secs(wait)),
+            None => rx.recv_timeout(wait),
         };
         if let Ok(elapsed) = wait_started.elapsed() {
-            // Wall clock jumped far past the wait: sleep/hibernate.
-            if wait > 0 && elapsed.as_secs() > wait + 180 {
+            if wait.as_secs() > 0
+                && elapsed.as_secs() > wait.as_secs() + 180 {
                 diag::log(format!(
-                    "wake/resume: wall clock gap {}s vs wait {wait}s, checking now",
-                    elapsed.as_secs()));
+                    "wake/resume: wall clock gap {}s vs wait {}s,                      checking now if due",
+                    elapsed.as_secs(), wait.as_secs()));
             }
         }
+        // Heartbeat: state.json stays fresh enough for a
+        // consumer to tell the launcher is alive in the
+        // tray; the log line is throttled to 15 minutes.
+        if last_heartbeat.elapsed().as_secs() >= 60 {
+            last_heartbeat = std::time::Instant::now();
+            publish_state(&shared, "heartbeat");
+            let (hidden, server, meta, next) = shared.lock()
+                .map(|s| (s.window_hidden, s.prefs.server_mode,
+                          s.catalog_meta.clone(),
+                          s.next_check_at))
+                .unwrap_or((true, false,
+                            catalog::CatalogMeta::default(), 0));
+            diag::log_throttled("engine-heartbeat", format!(
+                "heartbeat: hidden={hidden} server_mode={server}                  elevated={} {} next_check_at={next}",
+                self_elevated(),
+                remote::catalog_age_label(
+                    meta.last_success_at, now_epoch(),
+                    meta.stale_reason.as_deref())), 900);
+        }
         match recv {
-            Ok(Cmd::Quit) => return,
+            Ok(Cmd::Quit) => {
+                publish_state(&shared, "quit");
+                return;
+            }
             Ok(Cmd::CheckNow) => {
-                // Coalesce a burst: drain queued commands, drop
-                // duplicate CheckNows, keep everything else.
+                // Explicit check: never deduped away. Only a
+                // burst already queued behind this one
+                // coalesces into it.
                 let mut dupes = 0;
                 while let Ok(cmd) = rx.try_recv() {
                     if matches!(cmd, Cmd::CheckNow) { dupes += 1; }
@@ -2230,25 +2690,52 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 }
                 if dupes > 0 {
                     diag::log(format!(
-                        "check: coalesced {dupes} duplicate CheckNow"));
+                        "check: coalesced {dupes} queued                          duplicate CheckNow into this explicit pass"));
                 }
-                // Dedupe: tray + window + Settings can all ask
-                // within seconds; one pass per minute is plenty.
-                if last_pass.map(|t| t.elapsed().as_secs() < 60)
-                    .unwrap_or(false) {
-                    diag::log("check: deduped (pass ran <60s ago)");
-                } else {
-                    check_and_update(&shared, true, "manual");
-                    last_pass = Some(std::time::Instant::now());
+                diag::log(
+                    "check: explicit CheckNow, running a real pass");
+                check_and_update(&shared, true, "manual");
+                next_deadline = schedule_after_pass(&shared, &mut last_interval);
+            }
+            Ok(Cmd::Install(repo)) => {
+                let outcome = manual_install(
+                    &shared, &repo, None, true);
+                publish_state(&shared, "install");
+                if outcome.self_restart {
+                    diag::log("session end: reason=self-install-restart");
+                    std::process::exit(0);
                 }
             }
-            Ok(Cmd::Install(repo)) => { manual_install(&shared, &repo, None, true); }
             Ok(Cmd::InstallVersion(repo, v)) => {
-                manual_install(&shared, &repo, Some(&v), true);
+                let outcome = manual_install(
+                    &shared, &repo, Some(&v), true);
+                publish_state(&shared, "install-version");
+                if outcome.self_restart {
+                    diag::log("session end: reason=self-install-restart");
+                    std::process::exit(0);
+                }
             }
-            Ok(Cmd::Uninstall(repo)) => { manual_uninstall(&shared, &repo); }
+            Ok(Cmd::Uninstall(repo)) => {
+                manual_uninstall(&shared, &repo);
+                publish_state(&shared, "uninstall");
+            }
             Ok(Cmd::ForceUpdate(repo)) => {
                 force_update(&shared, &repo, ForceOrigin::Manual, true);
+                publish_state(&shared, "force");
+            }
+            Ok(Cmd::Remote(cmd)) => {
+                let self_restart = execute_remote(&shared, &cmd);
+                publish_state(&shared, "remote-command");
+                if self_restart {
+                    diag::log("session end: reason=remote-self-update");
+                    std::process::exit(0);
+                }
+                // A remote refresh/update-all is a real
+                // catalog pass: reschedule from it.
+                if matches!(cmd.action.as_str(),
+                            "refresh" | "update-all") {
+                    next_deadline = schedule_after_pass(&shared, &mut last_interval);
+                }
             }
             Ok(Cmd::ReinstallSelf) => {
                 let app = shared.lock().ok()
@@ -2259,6 +2746,7 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                             mark_pending_self_update();
                             record_history(&shared,
                                 "Launching Reality reinstalled / patched".into());
+                            publish_state(&shared, "reinstall-self");
                             diag::log("session end: reason=reinstall-self");
                             std::process::exit(0);
                         }
@@ -2269,8 +2757,10 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                check_and_update(&shared, false, "periodic");
-                last_pass = Some(std::time::Instant::now());
+                if std::time::Instant::now() >= next_deadline {
+                    check_and_update(&shared, false, "periodic");
+                    next_deadline = schedule_after_pass(&shared, &mut last_interval);
+                }
             }
             Err(_) => return,
         }
@@ -2290,6 +2780,9 @@ fn refresh_apps(shared: &SharedState, force: bool)
     let fetched = result?;
     let (stale, network, note) =
         (fetched.stale, fetched.network, fetched.note.clone());
+    if let Ok(mut s) = shared.lock() {
+        s.catalog_meta = fetched.meta.clone();
+    }
     let mut apps = fetched.apps;
     let server_mode = shared.lock().map(|s| s.prefs.server_mode)
         .unwrap_or(false);
@@ -2301,11 +2794,13 @@ fn refresh_apps(shared: &SharedState, force: bool)
     detect_all(&mut apps);
     for a in &mut apps {
         assess(a, &mut tracked);
-        diag::log(format!(
-            "detect {}: installed={} installed_version={} latest={} update_needed={} exe={}",
+        diag::log_transition(
+            &format!("detect-{}", a.repo), format!(
+            "detect {}: installed={} installed_version={} latest={} update_needed={} update_unknown={} exe={}",
             a.name, a.installed,
             if a.installed_version.is_empty() { "?" } else { &a.installed_version },
-            a.version, a.update_needed, a.exe_path));
+            a.version, a.update_needed, a.update_unknown,
+            a.exe_path));
     }
     save_tracked(&tracked);
     if let Ok(mut s) = shared.lock() {
@@ -2340,12 +2835,14 @@ fn refresh_apps(shared: &SharedState, force: bool)
             }
         }
         s.apps = apps.clone();
-        // Only a real network pass moves "Last check"; a cached
-        // or backoff pass must not dress stale data as fresh.
+        // Only a verified network pass moves "Last check"; a
+        // cached or backoff pass must not dress stale data
+        // as fresh.
         if network && !stale {
             s.last_check = chrono_stamp();
         }
     }
+    publish_state(shared, "catalog-pass");
     Ok((apps, stale, network, note))
 }
 
@@ -2377,6 +2874,7 @@ fn redetect_local(shared: &SharedState) {
     }
     save_tracked(&tracked);
     if let Ok(mut s) = shared.lock() { s.apps = apps; }
+    publish_state(shared, "detect");
 }
 
 fn check_and_update(shared: &SharedState, force: bool,
@@ -2387,8 +2885,10 @@ fn check_and_update(shared: &SharedState, force: bool,
     let (server_mode, window_hidden) = shared.lock()
         .map(|s| (s.prefs.server_mode, s.window_hidden))
         .unwrap_or((false, true));
+    let pass_start = std::time::Instant::now();
     diag::log(format!(
-        "check: trigger={trigger} window_hidden={window_hidden} server_mode={server_mode} batched catalog pass"));
+        "check: lifecycle start trigger={trigger} force={force} window_hidden={window_hidden} server_mode={server_mode} elevated={} batched catalog pass",
+        self_elevated()));
     let (apps, stale, network, note) = match refresh_apps(shared, force) {
         Ok(a) => a,
         Err(e) => {
@@ -2435,6 +2935,25 @@ fn check_and_update(shared: &SharedState, force: bool,
             diag::log(format!("update {} v{} available, auto-update off",
                 app.name, app.version));
             decide(&mut decisions, app, "defer:auto-off", None);
+            deferred.push(app.name.clone());
+            continue;
+        }
+        // Rolled back from this exact fingerprint: automatic
+        // passes must not reinstall it. Explicit update/
+        // force clears the hold; a newer patch resumes.
+        let fingerprint = app.platform_asset()
+            .map(|a| a.fingerprint()).unwrap_or_default();
+        if rollback_hold_blocks(&load_rollback_holds(),
+                                &app.repo, &fingerprint) {
+            diag::log_transition(
+                &format!("rollback-hold-{}", app.repo), format!(
+                "update {} v{} held by rollback hold fingerprint={}",
+                app.name, app.version,
+                diag::fingerprint_short(&fingerprint)));
+            set_busy(shared, &app.repo,
+                     "Update held (rolled back)");
+            decide(&mut decisions, app, "defer:rollback-hold",
+                   None);
             deferred.push(app.name.clone());
             continue;
         }
@@ -2563,6 +3082,7 @@ fn check_and_update(shared: &SharedState, force: bool,
                         at_install: false });
                     save_tracked(&tracked);
                 }
+                publish_state(shared, "self-update-restart");
                 diag::log("session end: reason=self-update-restart");
                 std::process::exit(0);
             }
@@ -2598,7 +3118,13 @@ fn check_and_update(shared: &SharedState, force: bool,
                         save_tracked(&tracked);
                     }
                     record_last_updated(&app.repo, true);
+                    installcache::promote_pending(
+                        &installcache::cache_root(), &app.repo);
+                    clear_rollback_hold(&app.repo);
                     redetect_local(shared);
+                } else {
+                    installcache::clear_pending(
+                        &installcache::cache_root(), &app.repo);
                 }
                 let relaunch = confirm_relaunch(
                     shared, &app.repo, was_running, landed);
@@ -2618,6 +3144,8 @@ fn check_and_update(shared: &SharedState, force: bool,
             }
             Err(e) => {
                 decide(&mut decisions, app, "install:failed", None);
+                installcache::clear_pending(
+                    &installcache::cache_root(), &app.repo);
                 set_busy(shared, &app.repo, "");
                 failures.push(format!("{} ({e})", app.name));
                 record_history(shared, format!(
@@ -2638,16 +3166,28 @@ fn check_and_update(shared: &SharedState, force: bool,
         .unwrap_or(0);
     // Honest footer: cached/backoff data never reads as a
     // fresh "everything up to date".
+    let meta = shared.lock().map(|s| s.catalog_meta.clone())
+        .unwrap_or_default();
+    let age = remote::catalog_age_label(
+        meta.last_success_at, now_epoch(),
+        meta.stale_reason.as_deref());
     let head = if stale {
-        if note.is_empty() { "Showing cached catalog".to_string() }
-        else { note.clone() }
+        if note.is_empty() {
+            format!("Showing cached catalog · {age}")
+        } else {
+            format!("{note} · {age}")
+        }
     } else if network {
-        "Checked just now".to_string()
+        format!("Checked just now · {age}")
     } else if note.is_empty() {
-        "Catalog current".to_string()
+        format!("Catalog current · {age}")
     } else {
-        format!("Catalog {note}")
+        format!("Catalog {note} · {age}")
     };
+    diag::log(format!(
+        "check: lifecycle end trigger={trigger} {:.1}s          updated={updated} pending={pending} stale={stale} {age}",
+        pass_start.elapsed().as_secs_f32()));
+    publish_state(shared, "catalog-pass-complete");
     set_status(shared, if !failures.is_empty() {
         format!("{head} · {} update(s) failed: {}",
             failures.len(), failures.join(", "))
@@ -2669,48 +3209,91 @@ fn check_and_update(shared: &SharedState, force: bool,
 /// same as every other route. Force update passes false
 /// because it confirms the reopen itself (was_running known);
 /// fresh installs never cold-launch.
+struct ManualOutcome {
+    landed: bool,
+    detail: String,
+    relaunch: RelaunchOutcome,
+    self_restart: bool,
+}
+impl ManualOutcome {
+    fn failed(detail: String) -> Self {
+        Self { landed: false, detail,
+               relaunch: RelaunchOutcome::NotRequired,
+               self_restart: false }
+    }
+}
+
 fn manual_install(shared: &SharedState, repo: &str,
-                  version: Option<&str>, reopen_background: bool) {
+                  version: Option<&str>, reopen_background: bool)
+    -> ManualOutcome {
     let app = shared.lock().ok()
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
-    let Some(app) = app else { return };
+    let Some(app) = app else {
+        return ManualOutcome::failed(
+            format!("unknown app {repo}"));
+    };
     if !app.is_self() && app.installed && process_running(&app.exe_path) {
-        set_status(shared, format!(
-            "{} is running — close it to install the update", app.name));
-        return;
+        let detail = format!(
+            "{} is running — close it to install the update",
+            app.name);
+        set_status(shared, detail.clone());
+        return ManualOutcome::failed(detail);
     }
     let chosen = version.unwrap_or(&app.version).to_string();
     let was_installed = app.installed;
+    let start = std::time::Instant::now();
+    diag::log(format!(
+        "install {}: lifecycle start repo={repo}          installed_version={} target={chosen} was_installed={was_installed}",
+        app.name, app.installed_version));
     if reopen_background { set_card_note(shared, repo, ""); }
     match install_app_version(&app, shared, version) {
         Ok(true) => {
             mark_pending_self_update();
             record_history(shared, format!(
                 "{} installed v{chosen} (self)", app.name));
-            diag::log("session end: reason=self-install-restart");
-            std::process::exit(0);
+            diag::log(format!(
+                "install {}: lifecycle end {:.1}s                  result=self-restart-pending",
+                app.name, start.elapsed().as_secs_f32()));
+            // Caller writes any command result / state, then
+            // exits so the helper can swap the exe.
+            ManualOutcome {
+                landed: true,
+                detail: format!(
+                    "{} v{chosen} installing, launcher restarting",
+                    app.name),
+                relaunch: RelaunchOutcome::Confirmed,
+                self_restart: true,
+            }
         }
         Ok(false) => {
             // Record the fingerprint only after the install is
-            // verified by re-detection (installed at the chosen
-            // version); an unverified install must not baseline
-            // a fingerprint it may not have landed.
+            // verified by re-detection; an unverified install
+            // must not baseline a fingerprint it may not have
+            // landed. Proof: installed at the chosen version,
+            // or (version undetectable / same-version patch)
+            // the exe on disk is at least as new as the asset
+            // just installed.
             set_busy(shared, repo, "");
             redetect_local(shared);
+            let asset = match version {
+                Some(v) => app.releases.iter()
+                    .find(|r| r.version == v)
+                    .and_then(|r| r.platform_asset().cloned()),
+                None => app.platform_asset().cloned(),
+            };
             let verified = shared.lock().ok().and_then(|s|
                 s.apps.iter().find(|a| a.repo == repo)
                     .map(|a| a.installed
-                        && a.installed_version == chosen))
+                        && (a.installed_version == chosen
+                            || asset.as_ref().map(|asset|
+                                exe_newer_than_asset(
+                                    &a.exe_path,
+                                    &asset.updated_at))
+                                .unwrap_or(false))))
                 .unwrap_or(false);
             if verified {
                 let mut tracked = load_tracked();
-                let asset = match version {
-                    Some(v) => app.releases.iter()
-                        .find(|r| r.version == v)
-                        .and_then(|r| r.platform_asset().cloned()),
-                    None => app.platform_asset().cloned(),
-                };
-                if let Some(asset) = asset {
+                if let Some(asset) = &asset {
                     tracked.insert(app.repo.clone(), Tracked {
                         version: chosen.clone(),
                         fingerprint: asset.fingerprint(),
@@ -2719,7 +3302,13 @@ fn manual_install(shared: &SharedState, repo: &str,
                 }
                 record_last_updated(repo, true);
                 clear_force_backoff(repo);
+                clear_rollback_hold(repo);
+                installcache::promote_pending(
+                    &installcache::cache_root(), repo);
+                redetect_local(shared);
             } else {
+                installcache::clear_pending(
+                    &installcache::cache_root(), repo);
                 diag::log(format!(
                     "install {} v{chosen} not verified by \
                      re-detection; fingerprint not recorded",
@@ -2728,13 +3317,36 @@ fn manual_install(shared: &SharedState, repo: &str,
             record_history(shared, format!(
                 "{} installed v{chosen}", app.name));
             set_status(shared, format!("{} installed", app.name));
-            if reopen_background && was_installed {
-                confirm_relaunch(shared, repo, false, verified);
+            let relaunch = if reopen_background && was_installed {
+                confirm_relaunch(shared, repo, false, verified)
+            } else {
+                RelaunchOutcome::NotRequired
+            };
+            diag::log(format!(
+                "install {}: lifecycle end {:.1}s landed={verified}                  relaunch={relaunch:?}",
+                app.name, start.elapsed().as_secs_f32()));
+            ManualOutcome {
+                landed: verified,
+                detail: if verified {
+                    format!("{} installed v{chosen}", app.name)
+                } else {
+                    format!("{} install v{chosen} not verified                              by re-detection", app.name)
+                },
+                relaunch,
+                self_restart: false,
             }
         }
         Err(e) => {
+            installcache::clear_pending(
+                &installcache::cache_root(), repo);
             set_busy(shared, repo, "");
-            set_status(shared, format!("{} install failed: {e}", app.name));
+            let detail = format!("{} install failed: {e}",
+                                 app.name);
+            set_status(shared, detail.clone());
+            diag::log(format!(
+                "install {}: lifecycle end {:.1}s result=failed                  detail={e}",
+                app.name, start.elapsed().as_secs_f32()));
+            ManualOutcome::failed(detail)
         }
     }
 }
@@ -2880,14 +3492,27 @@ fn taskkill_fallback(_pid: u32, _app_name: &str) -> bool { false }
 /// children respawn the parent otherwise). Children first,
 /// repeated rounds for respawns. Logs every pid. Returns true
 /// when no matching process remains and the exe is unlocked.
-struct KillOutcome { closed: bool, access_denied: bool }
+struct KillOutcome { closed: bool, access_denied: bool, killed: usize }
 fn kill_process_tree(exe_path: &str, app_name: &str)
     -> KillOutcome {
+    kill_process_tree_mode(exe_path, app_name, true)
+}
+/// Close variant: kill the tree by exe name without the
+/// installer-unlock wait (a Program Files exe cannot be
+/// opened for write unelevated even after the app closed).
+fn close_process_tree(exe_path: &str, app_name: &str)
+    -> KillOutcome {
+    kill_process_tree_mode(exe_path, app_name, false)
+}
+fn kill_process_tree_mode(exe_path: &str, app_name: &str,
+                          verify_unlock: bool)
+    -> KillOutcome {
+    let mut killed = 0usize;
     let name = PathBuf::from(exe_path).file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if name.is_empty() {
-        return KillOutcome { closed: true, access_denied: false };
+        return KillOutcome { closed: true, access_denied: false, killed: 0 };
     }
     let my_pid = std::process::id();
     for round in 0..20 {
@@ -2932,9 +3557,12 @@ fn kill_process_tree(exe_path: &str, app_name: &str)
                 .map(|p| p.name().to_string_lossy().into_owned())
                 .unwrap_or_default();
             match kill_pid(*pid) {
-                Ok(()) => diag::log(format!(
+                Ok(()) => {
+                    killed += 1;
+                    diag::log(format!(
                     "force update {app_name}: kill pid={pid} \
-                     name={pname} ok=true")),
+                     name={pname} ok=true"));
+                }
                 Err(e) => {
                     diag::log(format!(
                         "force update {app_name}: kill pid={pid} \
@@ -2948,7 +3576,8 @@ fn kill_process_tree(exe_path: &str, app_name: &str)
                              denied pid={pid}; aborting kill \
                              tree instead of looping"));
                         return KillOutcome {
-                            closed: false, access_denied: true };
+                            closed: false, access_denied: true,
+                            killed };
                     }
                 }
             }
@@ -2958,7 +3587,12 @@ fn kill_process_tree(exe_path: &str, app_name: &str)
     if process_running(exe_path) {
         diag::log(format!(
             "force update {app_name}: still running after kill tree"));
-        return KillOutcome { closed: false, access_denied: false };
+        return KillOutcome { closed: false,
+                             access_denied: false, killed };
+    }
+    if !verify_unlock {
+        return KillOutcome { closed: true,
+                             access_denied: false, killed };
     }
     // Verify the exe is unlocked (installer can replace it):
     // opening for write without truncating fails on Windows
@@ -2971,7 +3605,7 @@ fn kill_process_tree(exe_path: &str, app_name: &str)
                     "force update {app_name}: exe unlocked \
                      (attempt {attempt})"));
                 return KillOutcome {
-                    closed: true, access_denied: false };
+                    closed: true, access_denied: false, killed };
             }
             Err(e) => {
                 if attempt == 24 {
@@ -2984,7 +3618,7 @@ fn kill_process_tree(exe_path: &str, app_name: &str)
             }
         }
     }
-    KillOutcome { closed: false, access_denied: false }
+    KillOutcome { closed: false, access_denied: false, killed }
 }
 
 
@@ -3307,12 +3941,13 @@ impl RelaunchOutcome {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ForceOutcome { landed: bool, relaunch: RelaunchOutcome }
+struct ForceOutcome { landed: bool, relaunch: RelaunchOutcome, self_restart: bool }
 
 impl ForceOutcome {
     fn not_landed() -> Self {
         ForceOutcome { landed: false,
-                       relaunch: RelaunchOutcome::NotRequired }
+                       relaunch: RelaunchOutcome::NotRequired,
+                       self_restart: false }
     }
 }
 
@@ -3419,7 +4054,7 @@ fn force_via_elevated_helper(shared: &SharedState,
                     "{} force update did not land", app.name));
                 RelaunchOutcome::NotRequired
             };
-            ForceOutcome { landed, relaunch }
+            ForceOutcome { landed, relaunch, self_restart: false }
         }
         Err(e) if uac_declined(&e) => {
             record_force_backoff(&app.repo, fingerprint,
@@ -3465,9 +4100,12 @@ fn force_update(shared: &SharedState, repo: &str,
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
     let Some(app) = app else { return ForceOutcome::not_landed() };
     if app.is_self() {
-        manual_install(shared, repo, None, false);
-        return ForceOutcome { landed: true,
-                              relaunch: RelaunchOutcome::NotRequired };
+        let outcome = manual_install(shared, repo, None, false);
+        return ForceOutcome {
+            landed: outcome.landed,
+            relaunch: outcome.relaunch,
+            self_restart: outcome.self_restart,
+        };
     }
     set_card_note(shared, repo, "");
     let force_start = std::time::Instant::now();
@@ -3534,7 +4172,7 @@ fn force_update(shared: &SharedState, repo: &str,
             return ForceOutcome::not_landed();
         }
     }
-    manual_install(shared, repo, None, false);
+    let manual = manual_install(shared, repo, None, false);
     service_control(repo, &app.name, "start");
     // Clear any deferred state and re-detect so the card
     // reflects the install, not the pre-force snapshot.
@@ -3548,7 +4186,8 @@ fn force_update(shared: &SharedState, repo: &str,
             a.name, a.installed, a.installed_version,
             a.update_needed, a.busy));
     }
-    let landed_pre = shared.lock().ok().and_then(|s|
+    let landed_pre = manual.landed
+        || shared.lock().ok().and_then(|s|
         s.apps.iter().find(|a| a.repo == repo)
             .map(|a| a.installed && !a.update_needed))
         .unwrap_or(false);
@@ -3559,7 +4198,8 @@ fn force_update(shared: &SharedState, repo: &str,
     } else {
         RelaunchOutcome::NotRequired
     };
-    let landed = shared.lock().ok().and_then(|s|
+    let landed = manual.landed
+        || shared.lock().ok().and_then(|s|
         s.apps.iter().find(|a| a.repo == repo)
             .map(|a| a.installed && !a.update_needed))
         .unwrap_or(false);
@@ -3569,17 +4209,537 @@ fn force_update(shared: &SharedState, repo: &str,
         "force update {}: lifecycle end {:.1}s result={} relaunch={:?}",
         app.name, force_start.elapsed().as_secs_f32(),
         if landed { "updated" } else { "not-landed" }, relaunch));
-    ForceOutcome { landed, relaunch }
+    ForceOutcome { landed, relaunch, self_restart: false }
 }
 
-fn manual_uninstall(shared: &SharedState, repo: &str) {
+
+// ---- remote command execution ----
+
+fn resolve_app(shared: &SharedState, name: &str) -> Option<AppInfo> {
+    let apps = shared.lock().ok()?.apps.clone();
+    apps.iter().find(|a| a.repo == name || a.name == name)
+        .cloned()
+        .or_else(|| apps.iter().find(|a|
+            a.repo.eq_ignore_ascii_case(name)
+                || a.name.eq_ignore_ascii_case(name)).cloned())
+}
+
+/// Would this action need a UAC prompt from an unelevated
+/// launcher? Remote commands report uac_needed instead of
+/// raising a prompt nobody remote can approve (and hanging
+/// on it). Manual desktop actions are unchanged.
+fn remote_uac_needed(app: &AppInfo, action: &str) -> Option<String> {
+    if self_elevated() || !cfg!(target_os = "windows") {
+        return None;
+    }
+    if service_owned_unelevated(&app.repo)
+        && matches!(action, "force" | "close" | "rollback"
+                    | "uninstall") {
+        return Some(format!(
+            "{} is owned by a SYSTEM service; administrator \
+             approval is needed on the desktop", app.name));
+    }
+    if matches!(action, "force" | "install" | "update"
+                | "uninstall" | "rollback")
+        && needs_elevation(app) {
+        return Some(format!(
+            "{} installs for all users; administrator \
+             approval is needed on the desktop", app.name));
+    }
+    if matches!(action, "force" | "close" | "rollback") {
+        // An elevated copy of the app cannot be closed from
+        // here without elevation.
+        for pid in matching_pids(&app.exe_path) {
+            if process_elevation(pid).contains("elevated=true") {
+                return Some(format!(
+                    "{} is running elevated (pid={pid}); \
+                     administrator approval is needed on the \
+                     desktop", app.name));
+            }
+        }
+    }
+    None
+}
+
+struct RemoteOutcome {
+    state: &'static str,
+    detail: String,
+    relaunch: bool,
+    self_restart: bool,
+    apps: Vec<remote::PerAppResult>,
+}
+impl RemoteOutcome {
+    fn landed(detail: String) -> Self {
+        Self { state: "landed", detail, relaunch: false,
+               self_restart: false, apps: Vec::new() }
+    }
+    fn failed(detail: String) -> Self {
+        Self { state: "failed", detail, relaunch: false,
+               self_restart: false, apps: Vec::new() }
+    }
+    fn uac(detail: String) -> Self {
+        Self { state: "uac_needed", detail, relaunch: false,
+               self_restart: false, apps: Vec::new() }
+    }
+}
+
+/// Execute one validated command, writing running + final
+/// results and audit lines. Returns true when the process
+/// must exit for a self-update restart (result already
+/// written by then).
+fn execute_remote(shared: &SharedState,
+                  cmd: &remote::CommandFile) -> bool {
+    let running = remote::CommandResult::new(
+        &cmd.id, "running", format!("{} running", cmd.action));
+    let _ = remote::write_result(&running);
+    diag::log(format!(
+        "command audit: id={} action={} app={:?} confirm={} \
+         state=running",
+        cmd.id, cmd.action, cmd.app, cmd.confirm));
+    let start = std::time::Instant::now();
+    let outcome = execute_remote_inner(shared, cmd);
+    let mut result = remote::CommandResult::new(
+        &cmd.id, outcome.state, outcome.detail.clone());
+    result.relaunch = outcome.relaunch;
+    result.apps = outcome.apps;
+    let _ = remote::write_result(&result);
+    diag::log(format!(
+        "command audit: id={} action={} app={:?} state={} \
+         relaunch={} detail={:?} elapsed={:.1}s",
+        cmd.id, cmd.action, cmd.app, outcome.state,
+        outcome.relaunch, outcome.detail,
+        start.elapsed().as_secs_f32()));
+    publish_state(shared, "remote-action");
+    outcome.self_restart
+}
+
+fn execute_remote_inner(shared: &SharedState,
+                        cmd: &remote::CommandFile)
+    -> RemoteOutcome {
+    match cmd.action.as_str() {
+        "refresh" => {
+            // Catalog-only explicit pass (bypasses dedupe,
+            // honors rate-limit backoff honestly): owed
+            // updates are reported in state, not installed
+            // behind the refresh verb.
+            match refresh_apps(shared, true) {
+                Ok((apps, stale, _network, note)) => {
+                    let meta = shared.lock()
+                        .map(|s| s.catalog_meta.clone())
+                        .unwrap_or_default();
+                    let owed = apps.iter().filter(|a|
+                        a.installed && a.update_needed).count();
+                    let age = remote::catalog_age_label(
+                        meta.last_success_at, now_epoch(),
+                        meta.stale_reason.as_deref());
+                    if stale {
+                        RemoteOutcome::failed(format!(
+                            "catalog stale: {note} · {age} · \
+                             {owed} update(s) owed from cache"))
+                    } else {
+                        RemoteOutcome::landed(format!(
+                            "catalog refreshed · {age} · \
+                             {owed} update(s) owed"))
+                    }
+                }
+                Err(e) => RemoteOutcome::failed(
+                    format!("catalog refresh failed: {e}")),
+            }
+        }
+        "update-all" => remote_update_all(shared),
+        action => {
+            let name = cmd.app.clone().unwrap_or_default();
+            // Update decisions get a fresh explicit catalog
+            // pass first (a stale catalog must not pronounce
+            // an app current); local actions re-detect.
+            if matches!(action, "install" | "update" | "force") {
+                let _ = refresh_apps(shared, true);
+            } else {
+                redetect_local(shared);
+            }
+            let Some(app) = resolve_app(shared, &name) else {
+                return RemoteOutcome::failed(format!(
+                    "unknown app {name:?} (not in catalog)"));
+            };
+            if let Some(detail) = remote_uac_needed(&app, action) {
+                diag::log(format!(
+                    "command {} {}: uac_needed, no prompt raised \
+                     remotely: {detail}", action, app.name));
+                return RemoteOutcome::uac(detail);
+            }
+            match action {
+                "open" => match open_app_remote(&app) {
+                    Ok(detail) => RemoteOutcome::landed(detail),
+                    Err(e) if e.starts_with("uac_needed:") =>
+                        RemoteOutcome::uac(
+                            e.trim_start_matches("uac_needed:")
+                             .trim().to_string()),
+                    Err(e) => RemoteOutcome::failed(e),
+                },
+                "close" => {
+                    if app.is_self() {
+                        return RemoteOutcome::failed(
+                            "Launching Reality cannot close \
+                             itself remotely".into());
+                    }
+                    if !app.installed || app.exe_path.is_empty() {
+                        return RemoteOutcome::failed(format!(
+                            "{} is not installed", app.name));
+                    }
+                    // Allowlisted catalog exe name only: the
+                    // tree kill matches this app's exe.
+                    let outcome = close_process_tree(
+                        &app.exe_path, &app.name);
+                    redetect_local(shared);
+                    if outcome.closed {
+                        RemoteOutcome::landed(format!(
+                            "{} closed ({} process(es) killed)",
+                            app.name, outcome.killed))
+                    } else if outcome.access_denied
+                        && !self_elevated() {
+                        RemoteOutcome::uac(format!(
+                            "{} would not close (access denied); \
+                             administrator approval is needed \
+                             on the desktop", app.name))
+                    } else {
+                        RemoteOutcome::failed(format!(
+                            "{} would not close", app.name))
+                    }
+                }
+                "install" | "update" => {
+                    if action == "update" && app.installed
+                        && !app.update_needed
+                        && !app.update_unknown {
+                        return RemoteOutcome::landed(format!(
+                            "{} is already current (v{})",
+                            app.name, app.version));
+                    }
+                    let outcome = manual_install(
+                        shared, &app.repo, None, true);
+                    RemoteOutcome {
+                        state: if outcome.landed {
+                            "landed" } else { "failed" },
+                        detail: outcome.detail,
+                        relaunch: outcome.relaunch
+                            == RelaunchOutcome::Confirmed,
+                        self_restart: outcome.self_restart,
+                        apps: Vec::new(),
+                    }
+                }
+                "force" => {
+                    if app.installed && !app.update_needed
+                        && !app.update_unknown && !app.is_self() {
+                        return RemoteOutcome::landed(format!(
+                            "{} is already current (v{})",
+                            app.name, app.version));
+                    }
+                    let outcome = force_update(
+                        shared, &app.repo,
+                        ForceOrigin::Manual, true);
+                    RemoteOutcome {
+                        state: if outcome.landed {
+                            "landed" } else { "failed" },
+                        detail: if outcome.landed {
+                            format!("{} force-updated to v{}",
+                                    app.name, app.version)
+                        } else {
+                            format!("{} force update did not land",
+                                    app.name)
+                        },
+                        relaunch: outcome.relaunch
+                            == RelaunchOutcome::Confirmed,
+                        self_restart: outcome.self_restart,
+                        apps: Vec::new(),
+                    }
+                }
+                "uninstall" => {
+                    let outcome = manual_uninstall(
+                        shared, &app.repo);
+                    RemoteOutcome {
+                        state: if outcome.landed {
+                            "landed" } else { "failed" },
+                        detail: outcome.detail,
+                        relaunch: false,
+                        self_restart: false,
+                        apps: Vec::new(),
+                    }
+                }
+                "rollback" => remote_rollback(shared, &app),
+                _ => RemoteOutcome::failed(format!(
+                    "action {action} is not allowlisted")),
+            }
+        }
+    }
+}
+
+/// Update-all: sequential per-app updates in plan order
+/// (self last), state published after each, per-app
+/// landed/relaunch results in the result detail + apps[].
+/// Running apps are not force-closed (that is the separate
+/// confirm-required force action); elevation needs report
+/// uac_needed per app instead of prompting remotely.
+fn remote_update_all(shared: &SharedState) -> RemoteOutcome {
+    // Fresh catalog first so the owed set is current; a
+    // stale catalog still updates what is known owed, and
+    // says so in the detail.
+    let catalog_note = match refresh_apps(shared, true) {
+        Ok((_, stale, _, note)) => if stale {
+            format!("catalog stale ({note}); updating known-owed")
+        } else {
+            "catalog refreshed".to_string()
+        },
+        Err(e) => format!(
+            "catalog refresh failed ({e}); updating known-owed"),
+    };
+    let (apps, prefs) = shared.lock()
+        .map(|s| (s.apps.clone(), s.prefs.clone()))
+        .unwrap_or_default();
+    let (queue, skipped) = plan_update_all(&apps, &prefs);
+    diag::log(format!(
+        "update-all: lifecycle start queue={queue:?} \
+         skipped_excluded={skipped:?} {catalog_note}"));
+    let mut per_app: Vec<remote::PerAppResult> = Vec::new();
+    for repo in &skipped {
+        per_app.push(remote::PerAppResult {
+            id: repo.clone(), state: "skipped".into(),
+            detail: "skipped: excluded from updater \
+                     (auto-update off / Lumpiacraft)".into(),
+            relaunch: false,
+        });
+    }
+    let mut landed = 0usize;
+    let mut failed = 0usize;
+    let mut uac = 0usize;
+    let mut self_restart = false;
+    for repo in &queue {
+        let Some(app) = resolve_app(shared, repo) else {
+            continue;
+        };
+        if let Some(detail) = remote_uac_needed(&app, "update") {
+            uac += 1;
+            per_app.push(remote::PerAppResult {
+                id: repo.clone(), state: "uac_needed".into(),
+                detail, relaunch: false,
+            });
+            publish_state(shared, "update-all");
+            continue;
+        }
+        if !app.is_self() && process_running(&app.exe_path) {
+            failed += 1;
+            per_app.push(remote::PerAppResult {
+                id: repo.clone(), state: "failed".into(),
+                detail: format!(
+                    "{} is running — use force to close, \
+                     update, and reopen", app.name),
+                relaunch: false,
+            });
+            publish_state(shared, "update-all");
+            continue;
+        }
+        let outcome = manual_install(shared, repo, None, true);
+        let relaunch = outcome.relaunch
+            == RelaunchOutcome::Confirmed;
+        if outcome.landed { landed += 1; } else { failed += 1; }
+        per_app.push(remote::PerAppResult {
+            id: repo.clone(),
+            state: if outcome.landed {
+                "landed".into()
+            } else {
+                "failed".into()
+            },
+            detail: outcome.detail.clone(),
+            relaunch,
+        });
+        diag::log(format!(
+            "update-all: {repo} landed={} relaunch={relaunch} \
+             detail={:?}", outcome.landed, outcome.detail));
+        publish_state(shared, "update-all");
+        if outcome.self_restart {
+            self_restart = true;
+            break;
+        }
+    }
+    let state = if failed > 0 {
+        "failed"
+    } else if uac > 0 {
+        "uac_needed"
+    } else {
+        "landed"
+    };
+    let detail = format!(
+        "update-all: {landed} landed, {failed} failed, \
+         {uac} need administrator approval, {} skipped \
+         excluded · {catalog_note} · per-app: {}",
+        skipped.len(),
+        per_app.iter().map(|r| format!(
+            "{}={} ({})", r.id, r.state, r.detail))
+            .collect::<Vec<_>>().join("; "));
+    diag::log(format!(
+        "update-all: lifecycle end state={state} {detail}"));
+    RemoteOutcome {
+        state, detail,
+        relaunch: per_app.iter().any(|r| r.relaunch),
+        self_restart,
+        apps: per_app,
+    }
+}
+
+/// Rollback to the previous installer kept in the shared
+/// cache. Confirm-required (validated in the poller),
+/// SHA-verified before reverting, never for Lumpiacraft /
+/// updater-excluded / self. The version rolled back from
+/// is held so scheduled passes do not reinstall it.
+fn remote_rollback(shared: &SharedState, app: &AppInfo)
+    -> RemoteOutcome {
+    let prefs = shared.lock().map(|s| s.prefs.clone())
+        .unwrap_or_default();
+    if rollback_excluded(&app.repo, &prefs) {
+        return RemoteOutcome::failed(format!(
+            "rollback is not available for {} (excluded)",
+            app.name));
+    }
+    if !app.installed {
+        return RemoteOutcome::failed(format!(
+            "{} is not installed", app.name));
+    }
+    let root = installcache::cache_root();
+    let Some(previous) =
+        installcache::previous_entry(&root, &app.repo)
+    else {
+        return RemoteOutcome::failed(format!(
+            "no previous installer kept for {}", app.name));
+    };
+    if !installcache::verify_entry(&root, &previous) {
+        diag::log(format!(
+            "rollback {}: previous installer {} failed SHA \
+             verification, refusing to revert",
+            app.name, previous.asset_name));
+        return RemoteOutcome::failed(format!(
+            "previous installer for {} failed SHA \
+             verification; not reverting", app.name));
+    }
+    let file = installcache::entry_path(&root, &previous);
+    let asset = Asset {
+        name: previous.asset_name.clone(),
+        url: String::new(),
+        size: previous.size,
+        updated_at: String::new(),
+        digest: format!("sha256:{}", previous.sha256),
+    };
+    let was_running = process_running(&app.exe_path);
+    let start_epoch = now_epoch();
+    diag::log(format!(
+        "rollback {}: lifecycle start from v{} to previous \
+         v{} asset={} sha256={}… was_running={was_running}",
+        app.name, app.installed_version, previous.version,
+        previous.asset_name,
+        &previous.sha256[..previous.sha256.len().min(12)]));
+    if was_running {
+        let svc = service_control(&app.repo, &app.name, "stop");
+        if svc == "not-stoppable" || svc == "denied" {
+            return RemoteOutcome::uac(format!(
+                "{} service cannot be stopped from here; \
+                 administrator approval is needed on the \
+                 desktop", app.name));
+        }
+        let outcome = kill_process_tree(&app.exe_path, &app.name);
+        if !outcome.closed {
+            service_control(&app.repo, &app.name, "start");
+            return if outcome.access_denied && !self_elevated() {
+                RemoteOutcome::uac(format!(
+                    "{} would not close (access denied); \
+                     administrator approval is needed on \
+                     the desktop", app.name))
+            } else {
+                RemoteOutcome::failed(format!(
+                    "{} would not close for rollback",
+                    app.name))
+            };
+        }
+    }
+    set_card_note(shared, &app.repo, "");
+    let install = install_from_file(
+        app, shared, &asset, &file, &previous.version);
+    service_control(&app.repo, &app.name, "start");
+    set_busy(shared, &app.repo, "");
+    match install {
+        Ok(_) => {
+            redetect_local(shared);
+            let verified = shared.lock().ok().and_then(|s|
+                s.apps.iter().find(|a| a.repo == app.repo)
+                    .map(|a| a.installed
+                        && (a.installed_version == previous.version
+                            || exe_mtime_epoch(&a.exe_path)
+                                >= start_epoch.saturating_sub(5))))
+                .unwrap_or(false);
+            if !verified {
+                diag::log(format!(
+                    "rollback {}: install not verified by \
+                     re-detection", app.name));
+                return RemoteOutcome::failed(format!(
+                    "{} rollback to v{} not verified by \
+                     re-detection", app.name, previous.version));
+            }
+            // Hold the fingerprint rolled back from, record
+            // the previous fingerprint as installed, swap
+            // cache slots so another rollback rolls forward.
+            if let Some(current) = app.platform_asset() {
+                record_rollback_hold(&app.repo,
+                    &current.fingerprint(), &app.version);
+            }
+            let mut tracked = load_tracked();
+            tracked.insert(app.repo.clone(), Tracked {
+                version: previous.version.clone(),
+                fingerprint: previous.fingerprint.clone(),
+                at_install: true,
+            });
+            save_tracked(&tracked);
+            record_last_updated(&app.repo, true);
+            installcache::swap_slots(&root, &app.repo);
+            redetect_local(shared);
+            let relaunch = confirm_relaunch(
+                shared, &app.repo, was_running, true);
+            record_history(shared, format!(
+                "{} rolled back to v{}", app.name,
+                previous.version));
+            diag::log(format!(
+                "rollback {}: lifecycle end landed=true \
+                 version={} relaunch={relaunch:?}",
+                app.name, previous.version));
+            RemoteOutcome {
+                state: "landed",
+                detail: format!(
+                    "{} rolled back to v{} (previous installer \
+                     SHA verified)",
+                    app.name, previous.version),
+                relaunch: relaunch
+                    == RelaunchOutcome::Confirmed,
+                self_restart: false,
+                apps: Vec::new(),
+            }
+        }
+        Err(e) => RemoteOutcome::failed(format!(
+            "{} rollback failed: {e}", app.name)),
+    }
+}
+
+fn manual_uninstall(shared: &SharedState, repo: &str)
+    -> ManualOutcome {
     let app = shared.lock().ok()
         .and_then(|s| s.apps.iter().find(|a| a.repo == repo).cloned());
-    let Some(app) = app else { return };
+    let Some(app) = app else {
+        return ManualOutcome::failed(
+            format!("unknown app {repo}"));
+    };
+    if app.is_self() {
+        return ManualOutcome::failed(
+            "Launching Reality cannot uninstall itself".into());
+    }
     if process_running(&app.exe_path) {
-        set_status(shared, format!(
-            "{} is running — close it to uninstall", app.name));
-        return;
+        let detail = format!(
+            "{} is running — close it to uninstall", app.name);
+        set_status(shared, detail.clone());
+        return ManualOutcome::failed(detail);
     }
     match uninstall_app(&app) {
         Ok(()) => {
@@ -3587,12 +4747,23 @@ fn manual_uninstall(shared: &SharedState, repo: &str) {
             tracked.remove(repo);
             save_tracked(&tracked);
             clear_last_updated(repo);
+            clear_rollback_hold(repo);
             record_history(shared, format!("{} uninstalled", app.name));
             redetect_local(shared);
             set_status(shared, format!("{} uninstalled", app.name));
+            ManualOutcome {
+                landed: true,
+                detail: format!("{} uninstalled", app.name),
+                relaunch: RelaunchOutcome::NotRequired,
+                self_restart: false,
+            }
         }
-        Err(e) => set_status(shared,
-            format!("{} uninstall failed: {e}", app.name)),
+        Err(e) => {
+            let detail = format!("{} uninstall failed: {e}",
+                                 app.name);
+            set_status(shared, detail.clone());
+            ManualOutcome::failed(detail)
+        }
     }
 }
 
@@ -3868,10 +5039,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fingerprint_baselines_not_updates() {
-        // Same version, no recorded fingerprint: never reinstall
-        // (the PaperTrail/self loop). A later fingerprint change
-        // against the baseline is a real same-version patch.
+    fn first_sighting_is_unknown_and_owed_not_baselined() {
+        // Same version, no recorded fingerprint: the copy on
+        // disk can be any patch of that version. Baselining
+        // it as current masked same-version patches; now it
+        // reads owed/unknown until a verified install
+        // records the fingerprint, after which a swap counts.
         let asset = Asset { name: "PaperTrail-v0.2.0.dmg".into(),
             url: "u".into(), size: 1, updated_at: "t".into(),
             digest: "sha256:a".into() };
@@ -3882,16 +5055,59 @@ mod tests {
             ..Default::default() };
         let mut tracked = HashMap::new();
         assess(&mut app, &mut tracked);
+        assert!(!app.update_needed,
+                "unknown does not auto-reinstall the fleet");
+        assert!(app.update_unknown);
+        assert!(!tracked.contains_key("PaperTrail"),
+                "no silent baseline");
+        // Verified install records it: current.
+        tracked.insert("PaperTrail".into(), Tracked {
+            version: "0.2.0".into(),
+            fingerprint: app.platform_asset().unwrap()
+                .fingerprint(),
+            at_install: true });
+        assess(&mut app, &mut tracked);
         assert!(!app.update_needed);
-        assert!(tracked.contains_key("PaperTrail"));
-        // Asset swapped under the same version: now it counts.
+        assert!(!app.update_unknown);
+        // Asset swapped under the same version: owed again.
         app.macos.as_mut().unwrap().digest = "sha256:b".into();
         app.windows.as_mut().unwrap().digest = "sha256:b".into();
         assess(&mut app, &mut tracked);
         assert!(app.update_needed);
     }
     #[test]
-    fn unknown_installed_version_baselines() {
+    fn exe_newer_than_asset_does_not_mask_patch() {
+        // An old installer run after the patch published
+        // leaves an exe newer than the asset. Re-baselining
+        // on mtime masked the patch; fingerprint mismatch
+        // is owed regardless of exe age.
+        let asset = Asset {
+            name: "Homestead-Setup-v2.9.0.exe".into(),
+            url: "u".into(), size: 1,
+            updated_at: "2020-01-01T00:00:00Z".into(),
+            digest: "sha256:new".into() };
+        let mut app = AppInfo { repo: "Homestead".into(),
+            version: "2.9.0".into(), installed: true,
+            installed_version: "2.9.0".into(),
+            exe_path: std::env::current_exe().unwrap()
+                .display().to_string(),
+            macos: Some(asset.clone()), windows: Some(asset),
+            ..Default::default() };
+        assert!(exe_newer_than_asset(&app.exe_path,
+                                     "2020-01-01T00:00:00Z"));
+        let mut tracked = HashMap::new();
+        tracked.insert("Homestead".into(), Tracked {
+            version: "2.9.0".into(),
+            fingerprint: "Homestead-Setup-v2.9.0.exe|1|                          2019-01-01T00:00:00Z|sha256:old".into(),
+            at_install: true });
+        assess(&mut app, &mut tracked);
+        assert!(app.update_needed,
+                "newer exe must not re-baseline over a patch");
+        assert!(tracked["Homestead"].fingerprint
+            .contains("sha256:old"), "baseline untouched");
+    }
+    #[test]
+    fn unknown_installed_version_is_unknown_not_fabricated() {
         let asset = Asset { name: "LevelingReality.dmg".into(),
             url: "u".into(), size: 1, updated_at: "t".into(),
             digest: String::new() };
@@ -3903,7 +5119,82 @@ mod tests {
         let mut tracked = HashMap::new();
         assess(&mut app, &mut tracked);
         assert!(!app.update_needed);
-        assert_eq!(app.installed_version, "0.1.0");
+        assert!(app.update_unknown);
+        assert_eq!(app.installed_version, "",
+                   "never fabricate the latest as installed");
+        assert!(tracked.is_empty());
+    }
+    #[test]
+    fn installed_newer_than_catalog_is_unknown_not_downgrade() {
+        let asset = Asset { name: "Picket-Setup.exe".into(),
+            url: "u".into(), size: 1, updated_at: "t".into(),
+            digest: String::new() };
+        let mut app = AppInfo { repo: "Picket".into(),
+            version: "1.3.0".into(), installed: true,
+            installed_version: "1.4.0".into(),
+            macos: Some(asset.clone()), windows: Some(asset),
+            ..Default::default() };
+        let mut tracked = HashMap::new();
+        assess(&mut app, &mut tracked);
+        assert!(!app.update_needed);
+        assert!(app.update_unknown);
+    }
+    #[test]
+    fn schedule_deadline_anchored_with_jitter() {
+        // 5-minute cadence + jitter, anchored to pass end.
+        assert_eq!(next_check_epoch(1000, 300, 30, 1000), 1330);
+        assert_eq!(next_check_epoch(1000, 300, -30, 1000), 1270);
+        // Server mode / backoff intervals pass through.
+        assert_eq!(next_check_epoch(1000, 1800, 0, 1000), 2800);
+        assert_eq!(next_check_epoch(1000, 630, 0, 1000), 1630);
+        // Never in the past (long action overran the slot).
+        assert_eq!(next_check_epoch(1000, 300, 0, 5000), 5000);
+        // Hidden does not stretch the interval.
+        assert_eq!(catalog::suggested_interval_secs(false, true),
+                   catalog::suggested_interval_secs(false, false));
+    }
+    #[test]
+    fn update_all_plan_sequential_self_last_excluded_skipped() {
+        let mk = |repo: &str, installed: bool, needed: bool| {
+            AppInfo { repo: repo.into(), name: repo.into(),
+                version: "1.0.0".into(), installed,
+                update_needed: needed,
+                windows: Some(Asset::default()),
+                macos: Some(Asset::default()),
+                ..Default::default() }
+        };
+        let apps = vec![
+            mk("LaunchingReality", true, true),
+            mk("Picket", true, true),
+            mk("Homestead", true, false),
+            mk("PaperTrail", false, true),
+            mk("Lumpiacraft", true, true),
+            mk("UtilityCloset", true, true),
+        ];
+        let mut prefs = Prefs::default();
+        prefs.auto_update.insert("UtilityCloset".into(), false);
+        let (queue, skipped) = plan_update_all(&apps, &prefs);
+        assert_eq!(queue, vec!["Picket", "LaunchingReality"],
+                   "catalog order, self last so its restart                     cannot strand the rest");
+        assert_eq!(skipped, vec!["Lumpiacraft", "UtilityCloset"]);
+    }
+    #[test]
+    fn rollback_hold_blocks_exact_fingerprint_only() {
+        let mut holds = HashMap::new();
+        holds.insert("Picket".into(), RollbackHold {
+            fingerprint: "fp-new".into(),
+            version: "1.3.0".into(), at_epoch: 1 });
+        assert!(rollback_hold_blocks(&holds, "Picket", "fp-new"));
+        // A newer patch resumes normal updating.
+        assert!(!rollback_hold_blocks(&holds, "Picket", "fp-newer"));
+        assert!(!rollback_hold_blocks(&holds, "Homestead", "fp-new"));
+        let mut prefs = Prefs::default();
+        assert!(rollback_excluded("Lumpiacraft", &prefs));
+        assert!(rollback_excluded("LaunchingReality", &prefs));
+        assert!(!rollback_excluded("Picket", &prefs));
+        prefs.auto_update.insert("Picket".into(), false);
+        assert!(rollback_excluded("Picket", &prefs),
+                "updater-excluded apps never roll back");
     }
     #[test]
     fn stamp_roundtrip() {

@@ -127,46 +127,67 @@ fn search_roots(app: &AppInfo) -> Vec<PathBuf> {
     roots
 }
 
+/// Generic folder names that sit between an app-data root
+/// and the app's own folder: Flutter's default company
+/// folder is literally com.example, and logs usually live
+/// in a logs/ subfolder. Neither contains the app name, so
+/// the old name-match descent never reached
+/// %APPDATA%\\com.example\\<product>\\logs\\*.log.
+fn generic_folder(name: &str) -> bool {
+    matches!(name, "comexample" | "comshawnrodis" | "logs"
+        | "log" | "diagnostics" | "flutter" | "data"
+        | "appdata" | "roaming" | "local")
+}
+
 fn scan(dir: &PathBuf, depth: usize, app: &AppInfo,
+        ours_ancestor: bool,
         seen: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let known = known_log_names(&app.repo);
     let repo_low = app.repo.to_lowercase();
     let name_low = app.name.to_lowercase().replace(' ', "");
+    let norm = |n: &str| n.to_lowercase()
+        .replace([' ', '-', '_', '.'], "");
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {
-            // Only descend into plausibly-ours folders past
-            // depth 1 (company/product), to stay fast.
-            if depth < 3 {
-                let dn = p.file_name().map(|n|
-                    n.to_string_lossy().to_lowercase()
-                        .replace([' ', '-', '_'], ""))
-                    .unwrap_or_default();
-                if depth == 0 || dn.contains(&repo_low)
+            if depth < 4 {
+                let dn = norm(&p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default());
+                let ours = ours_ancestor
+                    || dn.contains(&repo_low)
                     || dn.contains(&name_low)
-                    || repo_low.contains(&dn) && dn.len() > 3 {
-                    scan(&p, depth + 1, app, seen, files);
+                    || (repo_low.contains(&dn) && dn.len() > 3);
+                // Descend into our folders, generic company/
+                // log folders on the way to them, and (at the
+                // root) any company folder.
+                if depth == 0 || ours || generic_folder(&dn) {
+                    scan(&p, depth + 1, app, ours, seen, files);
                 }
             }
             continue;
         }
         let base = p.file_name().map(|n|
             n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if !base.ends_with(".log") { continue; }
-        let parent = p.parent().and_then(|d| d.file_name())
-            .map(|n| n.to_string_lossy().to_lowercase()
-                .replace([' ', '-', '_'], ""))
-            .unwrap_or_default();
-        let ours = known.iter().any(|k| base == *k
+        // Rotated logs (.log.old) are still the app's logs.
+        let stem = base.strip_suffix(".old").unwrap_or(&base);
+        if !stem.ends_with(".log") { continue; }
+        let parent = norm(&p.parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default());
+        let ours = ours_ancestor
+            || known.iter().any(|k| stem == *k
                 && (*k != "diagnostics.log"
                     || parent.contains(&repo_low)
                     || parent.contains(&name_low)))
-            || (base.contains("diagnostics")
+            || (stem.contains("diagnostics")
                 && (parent.contains(&repo_low)
                     || parent.contains(&name_low)))
-            || ((base.contains(&repo_low)
-                 || base.replace(['-', '_'], "").contains(&name_low))
+            || ((stem.contains(&repo_low)
+                 || stem.replace(['-', '_'], "")
+                     .contains(&name_low))
                 && depth > 0);
         if ours && seen.insert(p.clone()) {
             files.push(p);
@@ -181,7 +202,7 @@ fn app_log_files(app: &AppInfo) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     for root in search_roots(app) {
-        scan(&root, 0, app, &mut seen, &mut files);
+        scan(&root, 0, app, false, &mut seen, &mut files);
     }
     let needle = app.repo.to_lowercase();
     let needle2 = app.name.to_lowercase().replace(' ', "-");
@@ -481,6 +502,43 @@ mod tests {
         assert!(!s.contains("abc123"), "{s}");
         assert!(!s.contains("user:pass"), "{s}");
         assert!(s.contains("v1.2.3"), "{s}");
+    }
+    #[test]
+    fn exporter_descends_com_example_flutter_logs() {
+        // %APPDATA%\com.example\<product>\logs\*.log: the
+        // company folder and the logs folder carry no app
+        // name, so name-match descent missed these entirely.
+        let root = std::env::temp_dir().join(format!(
+            "lr-logexport-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let logs = root.join("com.example")
+            .join("utility_closet_flutter").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("utilitycloset.log"),
+                       "hello").unwrap();
+        std::fs::write(logs.join("utilitycloset.log.old"),
+                       "older").unwrap();
+        // Another app's folder must not leak in.
+        let other = root.join("com.example")
+            .join("someone_else").join("logs");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("theirs.log"), "no").unwrap();
+        let app = AppInfo { repo: "UtilityCloset".into(),
+            name: "Utility Closet".into(),
+            ..Default::default() };
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        scan(&root, 0, &app, false, &mut seen, &mut files);
+        let names: Vec<String> = files.iter().map(|f|
+            f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"utilitycloset.log".to_string()),
+                "{names:?}");
+        assert!(names.contains(
+            &"utilitycloset.log.old".to_string()), "{names:?}");
+        assert!(!names.contains(&"theirs.log".to_string()),
+                "{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn zip_roundtrip_header() {

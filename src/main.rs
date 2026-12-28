@@ -10,6 +10,7 @@ use launching_reality::catalog::{self, AppInfo};
 use launching_reality::engine::{self, Cmd, Shared, SharedState};
 use launching_reality::diag;
 use launching_reality::logexport;
+use launching_reality::remote;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -442,10 +443,11 @@ impl App {
                 info.driver, info.driver_info)
         }).unwrap_or_else(|| "none (no wgpu adapter)".into());
         diag::log(format!(
-            "startup: Launching Reality {} build={} os={} os_version=\"{}\" arch={} gpu=\"{gpu}\" display_ppp={:.3} boot={} pid={}",
+            "startup: Launching Reality {} build={} os={} os_version=\"{}\" arch={} elevated={} hidden={} gpu=\"{gpu}\" display_ppp={:.3} boot={} pid={}",
             catalog::VERSION, diag::BUILD_STAMP,
             std::env::consts::OS, diag::os_version_string(),
-            std::env::consts::ARCH, cc.egui_ctx.pixels_per_point(),
+            std::env::consts::ARCH, engine::self_elevated(),
+            start_hidden, cc.egui_ctx.pixels_per_point(),
             if start_hidden { "minimized-to-tray" } else { "window" },
             std::process::id()));
         let mut style = (*cc.egui_ctx.global_style()).clone();
@@ -476,6 +478,7 @@ impl App {
             status: "Checking for updates…".into(),
             history: engine::load_history(),
             prefs,
+            catalog_meta: catalog::load_catalog_meta(),
             window_hidden: start_hidden,
             ..Default::default()
         }));
@@ -558,13 +561,15 @@ impl App {
     }
 
     fn snapshot(&self) -> (Vec<AppInfo>, String, String, bool, Vec<String>,
-                           engine::Prefs) {
+                           engine::Prefs, catalog::CatalogMeta, u64) {
         match self.shared.lock() {
             Ok(s) => (s.apps.clone(), s.status.clone(),
                       s.last_check.clone(), s.checking,
-                      s.history.clone(), s.prefs.clone()),
+                      s.history.clone(), s.prefs.clone(),
+                      s.catalog_meta.clone(), s.next_check_at),
             Err(_) => (vec![], String::new(), String::new(), false,
-                       vec![], engine::Prefs::default()),
+                       vec![], engine::Prefs::default(),
+                       catalog::CatalogMeta::default(), 0),
         }
     }
 
@@ -994,7 +999,7 @@ impl eframe::App for App {
             ctx.request_screenshot(move |image| { let _ = tx.send(image); });
         }
 
-        let (apps, status, last_check, checking, _history, prefs) =
+        let (apps, status, last_check, checking, _history, prefs, catalog_meta, next_check_at) =
             self.snapshot();
         // Gentle refresh while visible so busy/status land;
         // nothing while hidden (near-zero idle, no GPU work).
@@ -1343,10 +1348,17 @@ impl eframe::App for App {
                             .map(|t| t.elapsed()
                                 < std::time::Duration::from_secs(2))
                             .unwrap_or(false);
-                        if checking || recent {
-                            diag::log(format!(
-                                "refresh click debounced (checking={checking} recent={recent})"));
+                        if recent {
+                            diag::log(
+                                "refresh click debounced (double-click)");
                         } else {
+                            // Explicit refresh is never swallowed
+                            // by a running pass: it queues and
+                            // runs a real pass after it.
+                            if checking {
+                                diag::log(
+                                    "refresh click queued behind running pass");
+                            }
                             self.last_refresh_click =
                                 Some(std::time::Instant::now());
                             diag::log("action: refresh -> CheckNow");
@@ -1372,7 +1384,7 @@ impl eframe::App for App {
             let body_h = (ui.available_height() - 44.0).max(80.0);
             ui.allocate_ui(egui::vec2(ui.available_width(), body_h),
                 |ui| {
-                self.apps_grid(ui, &ctx, &apps, &prefs);
+                self.apps_grid(ui, &ctx, &apps, &prefs, catalog_meta.stale() || catalog_meta.last_success_at.is_none());
             });
             }
 
@@ -1397,11 +1409,29 @@ impl eframe::App for App {
                                 "● SERVER MODE")
                                 .size(10.5).color(CYAN));
                         }
-                        if !last_check.is_empty() {
-                            ui.label(egui::RichText::new(format!(
-                                "Last check {last_check}"))
-                                .size(10.5).color(MUTED));
-                        }
+                        let age = remote::catalog_age_label(
+                            catalog_meta.last_success_at,
+                            remote::now_epoch(),
+                            catalog_meta.stale_reason.as_deref());
+                        let next = if next_check_at > 0 {
+                            format!(" · next check {}",
+                                catalog::fmt_local_epoch(
+                                    next_check_at))
+                        } else { String::new() };
+                        let stale = catalog_meta.stale();
+                        ui.label(egui::RichText::new(
+                            format!("{age}{next}"))
+                            .size(10.5)
+                            .color(if stale {
+                                egui::Color32::from_rgb(
+                                    0xf0, 0xb4, 0x29)
+                            } else { MUTED }))
+                            .on_hover_text(if last_check.is_empty() {
+                                "No verified catalog check yet"
+                                    .to_string()
+                            } else {
+                                format!("Last verified check {last_check}")
+                            });
                     });
                 });
             });
@@ -1824,7 +1854,8 @@ impl App {
         }
     }
     fn apps_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
-                 apps: &[AppInfo], prefs: &engine::Prefs) {
+                 apps: &[AppInfo], prefs: &engine::Prefs,
+                 catalog_stale: bool) {
         let query = self.search.to_lowercase();
         let mut visible: Vec<&AppInfo> = apps.iter().filter(|a| {
             let hidden = prefs.hidden.contains(&a.repo);
@@ -1889,7 +1920,7 @@ impl App {
                     ui.add_space(16.0);
                     for (i, app) in row.iter().enumerate() {
                         if i > 0 { ui.add_space(12.0); }
-                        self.card(ui, ctx, app, prefs, card_w);
+                        self.card(ui, ctx, app, prefs, card_w, catalog_stale);
                     }
                 });
                 ui.add_space(12.0);
@@ -1898,7 +1929,8 @@ impl App {
     }
 
     fn card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context,
-            app: &AppInfo, prefs: &engine::Prefs, width: f32) {
+            app: &AppInfo, prefs: &engine::Prefs, width: f32,
+            catalog_stale: bool) {
         let tex = self.icon_texture(ctx, &app.repo);
         let inner = width - 32.0;
         ui.allocate_ui_with_layout(egui::vec2(width, 172.0),
@@ -2159,6 +2191,16 @@ impl App {
                                     format!("Update · {}{patch} → {}",
                                         app.installed_version, app.version)
                                 },
+                                 egui::Color32::from_rgb(0xf0, 0xb4, 0x29))
+                            } else if app.installed
+                                && (app.update_unknown
+                                    || catalog_stale) {
+                                // Stale catalog / unprovable
+                                // copy: unknown, never current.
+                                (format!("v{}{patch} · status unknown",
+                                    if app.installed_version.is_empty() {
+                                        app.version.clone()
+                                    } else { app.installed_version.clone() }),
                                  egui::Color32::from_rgb(0xf0, 0xb4, 0x29))
                             } else if app.installed {
                                 (format!("v{}{patch}",
@@ -3074,8 +3116,11 @@ fn main() -> eframe::Result<()> {
     let start_hidden = std::env::args().any(|a| a == "--minimized");
     diag::init();
     diag::log(format!(
-        "session start: Launching Reality {} build={} pid={} boot={}",
-        catalog::VERSION, diag::BUILD_STAMP, std::process::id(),
+        "session start: Launching Reality {} build={} os={} arch={} elevated={} hidden={} pid={} boot={}",
+        catalog::VERSION, diag::BUILD_STAMP,
+        std::env::consts::OS, std::env::consts::ARCH,
+        engine::self_elevated(), start_hidden,
+        std::process::id(),
         if start_hidden { "minimized-to-tray" } else { "window" }));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Launching Reality")

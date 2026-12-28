@@ -11,6 +11,45 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-28 (v0.1.0):** I added the shared state
+and command channel for Companion: after every catalog
+pass, detection, and action I write `state.json` in
+Documents\\Launching Reality (schema 1: catalog last
+successful/attempted check, rate-limit and stale reason,
+next scheduled check, and per app installed/latest
+version, patch and updated times, current/owed/unknown,
+force backoff, and rollback availability), so Homestead
+and Companion read that instead of calling GitHub
+themselves. Commands dropped in `commands\\` (refresh,
+update, force, install, uninstall, open, close,
+update-all, rollback) are polled every few seconds even
+in the tray, allowlisted, audit-logged, and idempotent by
+id, with results in `results\\`; uninstall, force, and
+rollback need confirm=true, and anything that would need
+an administrator prompt remotely reports uac_needed
+instead of raising one. Update-all updates owed apps one
+at a time (itself last) with per-app landed/relaunch
+results. I keep one previous installer per app in a
+shared content-addressed cache (deduplicated by SHA-256,
+bounded, oldest pruned first); updates reuse a verified
+cached installer instead of downloading it again, and
+rollback verifies the previous installer's SHA before
+reverting and holds that newer version so the next
+scheduled pass does not reinstall it. Scheduled checks
+run quietly in the tray on a deadline with jitter,
+honoring rate-limit backoff, and the footer and tiles
+show the last successful check, its age, and
+stale/unknown instead of calling a cached catalog
+current. I also fixed detection holes that hid patches:
+cache fallbacks and unreachable feeds no longer read as
+verified, prereleases and old-branch hotfixes are never
+picked over stable, an installer rename still classifies,
+first sighting and a newer exe no longer baseline over a
+same-version patch, explicit refresh is never deduped
+away, log rotation deletes the old log first, and the
+log exporter descends into Flutter's com.example folders.
+Same v0.1.0, rebuilt in place.
+
 **Patched 2026-12-28 (v0.1.0):** Force means force.
 Homestead's desktop process belongs to its SYSTEM service,
 and force update used to defer to Homestead's own updater
@@ -131,6 +170,13 @@ reinstalling the same version.
   checks down for quiet machines.
 - Downloads are verified (size and SHA-256 digest) before
   anything installs, and interrupted downloads resume.
+  Verified installers are kept in one shared cache, so a
+  repeat update does not download the same file again and
+  the previous version stays available for rollback.
+- It publishes `state.json` for Companion/Homestead and
+  takes remote commands (update-all and rollback included)
+  from a commands folder next to it; see the patch note
+  above.
 
 ## Install
 

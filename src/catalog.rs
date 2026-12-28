@@ -71,6 +71,11 @@ pub struct AppInfo {
     pub exe_path: String,
     #[serde(skip)]
     pub update_needed: bool,
+    // Installed copy cannot be proven current (first
+    // sighting, unknown version, newer than catalog):
+    // state/tiles say unknown, never current.
+    #[serde(skip)]
+    pub update_unknown: bool,
     #[serde(skip)]
     pub busy: String, // "", "Downloading…", "Installing…", "Deferred (in use)"
     #[serde(skip)]
@@ -173,6 +178,29 @@ pub fn version_tuple(v: &str) -> (u64, u64, u64) {
     (p.next().unwrap_or(0), p.next().unwrap_or(0), p.next().unwrap_or(0))
 }
 
+/// Epoch secs for a GitHub RFC3339 timestamp; None when
+/// unparsable (never guessed).
+pub fn rfc3339_epoch(s: &str) -> Option<u64> {
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-');
+    let (y, m, day): (i64, u32, u32) = (
+        d.next()?.parse().ok()?, d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?);
+    let mut t = time.trim_end_matches('Z').split(':');
+    let (hh, mm, ss): (i64, i64, i64) = (
+        t.next()?.parse().ok()?, t.next()?.parse().ok()?,
+        t.next().unwrap_or("0").parse().unwrap_or(0));
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let epoch = days * 86400 + hh * 3600 + mm * 60 + ss;
+    (epoch > 0).then_some(epoch as u64)
+}
+
 /// Display names for known repos; new apps get a spaced-out name.
 pub fn display_name(repo: &str) -> String {
     match repo {
@@ -203,12 +231,30 @@ pub fn display_name(repo: &str) -> String {
 }
 
 fn classify(app: &mut AppInfo, assets: &[Asset]) {
+    // Windows: prefer a Setup exe, but an asset rename that
+    // drops "setup" must not make the app vanish from the
+    // catalog (it read as phone/web and current). Any
+    // non-uninstaller exe is a candidate; setup/x64 win.
+    let mut best_win: Option<(i32, Asset)> = None;
     for a in assets {
         let n = a.name.to_ascii_lowercase();
-        if n.ends_with(".exe") && n.contains("setup") {
-            app.windows = Some(a.clone());
+        if n.ends_with(".exe") && !n.contains("uninstall") {
+            let mut score = 0;
+            if n.contains("setup") { score += 4; }
+            if n.contains("x64") || n.contains("amd64") { score += 2; }
+            if n.contains("arm") { score -= 2; }
+            if best_win.as_ref().map(|(s, _)| score > *s)
+                .unwrap_or(true) {
+                best_win = Some((score, a.clone()));
+            }
         } else if n.ends_with(".dmg") {
-            app.macos = Some(a.clone());
+            let better = match &app.macos {
+                None => true,
+                Some(cur) => cur.name.to_ascii_lowercase()
+                        .contains("arm")
+                    && !n.contains("arm"),
+            };
+            if better { app.macos = Some(a.clone()); }
         } else if n.ends_with(".apk") {
             // Prefer the universal APK over per-ABI splits for QR.
             let better = match &app.android {
@@ -218,19 +264,45 @@ fn classify(app: &mut AppInfo, assets: &[Asset]) {
             if better { app.android = Some(a.clone()); }
         }
     }
+    if let Some((_, a)) = best_win {
+        app.windows = Some(a);
+    }
 }
 
-/// Pick the release that counts for an app: newest non-draft
-/// `vX.Y.Z` (Homestead's companion-* track is its own card).
+fn release_track(tag: &str, companion: bool) -> bool {
+    if companion { tag.starts_with("companion-v") }
+    else { tag.starts_with('v')
+        && tag[1..].chars().next()
+            .map(|c| c.is_ascii_digit()).unwrap_or(false) }
+}
+fn release_version(tag: &str) -> String {
+    tag.trim_start_matches("companion-")
+        .trim_start_matches('v').to_string()
+}
+/// Pick the release that counts for an app: highest stable
+/// (non-draft, non-prerelease) version on the track. The
+/// old first-in-list pick installed prereleases published
+/// ahead of stable, and a hotfix on an old branch published
+/// after a newer release masked/downgraded it.
 fn pick_release<'a>(releases: &'a [serde_json::Value], companion: bool)
     -> Option<&'a serde_json::Value> {
-    releases.iter().find(|r| {
-        if r["draft"].as_bool().unwrap_or(false) { return false; }
-        let tag = r["tag_name"].as_str().unwrap_or("");
-        if companion { tag.starts_with("companion-v") }
-        else { tag.starts_with('v')
-            && tag[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) }
-    })
+    releases.iter()
+        .filter(|r| {
+            !r["draft"].as_bool().unwrap_or(false)
+                && !r["prerelease"].as_bool().unwrap_or(false)
+                && release_track(
+                    r["tag_name"].as_str().unwrap_or(""), companion)
+        })
+        .max_by(|a, b| {
+            let va = version_tuple(&release_version(
+                a["tag_name"].as_str().unwrap_or("")));
+            let vb = version_tuple(&release_version(
+                b["tag_name"].as_str().unwrap_or("")));
+            va.cmp(&vb).then_with(|| {
+                a["published_at"].as_str().unwrap_or("")
+                    .cmp(b["published_at"].as_str().unwrap_or(""))
+            })
+        })
 }
 
 fn app_from(repo: &serde_json::Value, releases: &[serde_json::Value],
@@ -269,13 +341,18 @@ fn app_from(repo: &serde_json::Value, releases: &[serde_json::Value],
         classify(&mut app, &assets);
     }
     // Every release on this track, newest first (Choose version).
-    for rel in releases.iter().filter(|r| {
-        if r["draft"].as_bool().unwrap_or(false) { return false; }
-        let tag = r["tag_name"].as_str().unwrap_or("");
-        if companion { tag.starts_with("companion-v") }
-        else { tag.starts_with('v')
-            && tag[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) }
-    }) {
+    let mut track: Vec<&serde_json::Value> = releases.iter()
+        .filter(|r| {
+            !r["draft"].as_bool().unwrap_or(false)
+                && !r["prerelease"].as_bool().unwrap_or(false)
+                && release_track(
+                    r["tag_name"].as_str().unwrap_or(""), companion)
+        }).collect();
+    track.sort_by(|a, b| version_tuple(&release_version(
+            b["tag_name"].as_str().unwrap_or("")))
+        .cmp(&version_tuple(&release_version(
+            a["tag_name"].as_str().unwrap_or("")))));
+    for rel in track {
         let tag = rel["tag_name"].as_str().unwrap_or("");
         let assets: Vec<Asset> = rel["assets"].as_array().cloned()
             .unwrap_or_default().iter().map(|a| Asset {
@@ -343,6 +420,53 @@ fn save_etags(m: &HashMap<String, String>) {
     }
 }
 
+/// Catalog freshness, persisted across restarts and shared
+/// through state.json: when a check last fully succeeded,
+/// when one was last attempted, why the catalog is stale
+/// (and since when), and when rate-limit backoff ends. A
+/// stale catalog must never read as current.
+#[derive(Clone, Debug, Default)]
+pub struct CatalogMeta {
+    pub last_success_at: Option<u64>,
+    pub last_attempt_at: Option<u64>,
+    pub rate_limit_until: Option<u64>,
+    pub stale_reason: Option<String>,
+    pub stale_since: Option<u64>,
+    pub repo_list_at: Option<u64>,
+}
+impl CatalogMeta {
+    pub fn stale(&self) -> bool { self.stale_reason.is_some() }
+}
+fn meta_stamp(name: &str) -> Option<u64> {
+    let v = read_stamp(name);
+    (v > 0).then_some(v as u64)
+}
+pub fn load_catalog_meta() -> CatalogMeta {
+    let backoff_until = read_stamp("backoff-until.txt");
+    CatalogMeta {
+        last_success_at: meta_stamp("last-success.txt"),
+        last_attempt_at: meta_stamp("last-attempt.txt"),
+        rate_limit_until: (backoff_until > now_secs())
+            .then_some(backoff_until as u64),
+        stale_reason: std::fs::read_to_string(
+            stamp_path("stale-reason.txt")).ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+        stale_since: meta_stamp("stale-since.txt"),
+        repo_list_at: meta_stamp("last-repos.txt"),
+    }
+}
+fn save_catalog_meta(meta: &CatalogMeta) {
+    let stamp = |name: &str, v: Option<u64>| {
+        write_stamp(name, v.map(|x| x as i64).unwrap_or(0));
+    };
+    stamp("last-success.txt", meta.last_success_at);
+    stamp("last-attempt.txt", meta.last_attempt_at);
+    stamp("stale-since.txt", meta.stale_since);
+    write_atomic(&stamp_path("stale-reason.txt"),
+                 meta.stale_reason.as_deref().unwrap_or(""));
+}
+
 // Rate-limit backoff: unauthenticated 304s still count against
 // GitHub's 60/hr, so when remaining runs low (or 403/429 hits)
 // stop calling the API until reset and serve cache instead.
@@ -400,46 +524,84 @@ fn interval_secs(server_mode: bool, backoff: i64,
         _ => 5 * 60,
     }
 }
+/// Backoff decision (pure): low quota backs off to reset;
+/// a 403/429 with no reset header still backs off five
+/// minutes instead of hammering a secondary rate limit.
+fn backoff_until_for(status: u16, remaining: i64, reset: i64,
+                     now: i64) -> i64 {
+    if remaining <= 10 && reset > now {
+        reset
+    } else if status == 403 || status == 429 {
+        if reset > now { reset } else { now + 300 }
+    } else {
+        0
+    }
+}
 fn note_rate(resp: &ureq::Response) {
     let remaining: i64 = resp.header("x-ratelimit-remaining")
         .and_then(|v| v.parse().ok()).unwrap_or(99);
     let reset: i64 = resp.header("x-ratelimit-reset")
         .and_then(|v| v.parse().ok()).unwrap_or(0);
     RATE_REMAINING.store(remaining, std::sync::atomic::Ordering::Relaxed);
-    if (remaining <= 10 || resp.status() == 403 || resp.status() == 429)
-        && reset > now_secs() {
-        BACKOFF_UNTIL.store(reset, std::sync::atomic::Ordering::Relaxed);
-        write_stamp("backoff-until.txt", reset);
-        crate::diag::log(format!(
-            "catalog: rate limit low ({remaining} left), backing off {}s, serving cache",
-            reset - now_secs()));
+    let status = resp.status();
+    let until = backoff_until_for(status, remaining, reset,
+                                  now_secs());
+    if until > now_secs() {
+        BACKOFF_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
+        write_stamp("backoff-until.txt", until);
+        crate::diag::log_throttled("catalog-rate-limit", format!(
+            "catalog: rate limit low ({remaining} left, HTTP {status}), backing off {}s, serving cache",
+            until - now_secs()), 300);
     }
 }
 
-fn write_atomic(path: &PathBuf, contents: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, contents).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+fn write_atomic(path: &PathBuf, contents: &str) -> bool {
+    crate::remote::write_text_atomic(path, contents).is_ok()
 }
 fn read_cached_json(url: &str) -> Option<serde_json::Value> {
     std::fs::read_to_string(body_path(url)).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
 }
 
+/// One conditional GET outcome. `verified` is the honesty
+/// bit: a 200 or a 304 proves the value current; serving
+/// cache after an error does not, and the pass must say
+/// stale instead of claiming everything is current (the
+/// old bool conflated 304-unchanged with error-fallback,
+/// so rate-limit/offline passes read as fresh checks).
+pub struct JsonFetch {
+    pub value: serde_json::Value,
+    pub fresh_body: bool,
+    pub verified: bool,
+    pub stale_reason: Option<String>,
+}
+impl JsonFetch {
+    fn verified(value: serde_json::Value, fresh_body: bool)
+        -> Self {
+        Self { value, fresh_body, verified: true,
+               stale_reason: None }
+    }
+    fn fallback(value: serde_json::Value, reason: String)
+        -> Self {
+        Self { value, fresh_body: false, verified: false,
+               stale_reason: Some(reason) }
+    }
+}
+
 /// GET JSON with If-None-Match. ureq returns 304 as Ok (only
-/// 4xx/5xx are Err), so status is matched explicitly: a 304 has
-/// an empty body and must reuse the cached body, never be parsed.
-/// On any failure with a cache present, the cache wins — a good
-/// catalog is never overwritten with an empty one.
+/// 4xx/5xx are Err), so status is matched explicitly: a 304
+/// has an empty body and must reuse the cached body, never
+/// be parsed. On any failure with a cache present, the
+/// cache wins — a good catalog is never overwritten with an
+/// empty one — but it is marked unverified/stale. The ETag
+/// is stored only once the body is safely on disk: an ETag
+/// paired with an older body would 304-serve stale data as
+/// verified current forever.
 pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
-    -> Result<(serde_json::Value, bool), String> {
+    -> Result<JsonFetch, String> {
     if backoff_active() {
         if let Some(v) = read_cached_json(url) {
-            return Ok((v, false));
+            return Ok(JsonFetch::fallback(v, "rate-limit".into()));
         }
         return Err("GitHub rate limit, backing off".into());
     }
@@ -459,10 +621,11 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
                 note_rate(&resp);
                 match resp.status() {
                     304 => {
-                        crate::diag::log(format!(
-                            "catalog: 304 unchanged {url}"));
+                        crate::diag::log_throttled(
+                            &format!("catalog-304-{url}"), format!(
+                            "catalog: 304 unchanged {url}"), 3600);
                         if let Some(v) = read_cached_json(url) {
-                            return Ok((v, false));
+                            return Ok(JsonFetch::verified(v, false));
                         }
                         // ETag without a body (cache lost): retry
                         // once unconditional to rebuild it.
@@ -476,21 +639,30 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
                         let tag = resp.header("etag").map(|t| t.to_string());
                         match resp.into_json::<serde_json::Value>() {
                             Ok(v) => {
-                                // Body first, ETag only once the
-                                // body is safely on disk.
-                                if let Ok(text) = serde_json::to_string(&v) {
-                                    write_atomic(&body_path(url), &text);
+                                let persisted = serde_json::to_string(&v)
+                                    .map(|text| write_atomic(
+                                        &body_path(url), &text))
+                                    .unwrap_or(false);
+                                if persisted {
+                                    if let Some(tag) = tag {
+                                        etags.insert(url.to_string(), tag);
+                                    }
+                                } else {
+                                    // Body not on disk: keeping
+                                    // the new ETag would pair it
+                                    // with the old body.
+                                    etags.remove(url);
+                                    crate::diag::log(format!(
+                                        "catalog: could not persist body for {url}, ETag dropped"));
                                 }
-                                if let Some(tag) = tag {
-                                    etags.insert(url.to_string(), tag);
-                                }
-                                return Ok((v, true));
+                                return Ok(JsonFetch::verified(v, true));
                             }
                             Err(e) => {
                                 if let Some(v) = read_cached_json(url) {
                                     crate::diag::log(format!(
                                         "catalog: bad JSON for {url} ({e}), keeping cache"));
-                                    return Ok((v, false));
+                                    return Ok(JsonFetch::fallback(
+                                        v, "bad-response".into()));
                                 }
                                 return Err(e.to_string());
                             }
@@ -500,7 +672,8 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
                         if let Some(v) = read_cached_json(url) {
                             crate::diag::log(format!(
                                 "catalog: HTTP {other} for {url}, keeping cache"));
-                            return Ok((v, false));
+                            return Ok(JsonFetch::fallback(
+                                v, format!("http-{other}")));
                         }
                         return Err(format!("HTTP {other} for {url}"));
                     }
@@ -511,14 +684,17 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
                 note_rate(&resp);
                 if code == 304 {
                     if let Some(v) = read_cached_json(url) {
-                        return Ok((v, false));
+                        return Ok(JsonFetch::verified(v, false));
                     }
                     if attempt == 1 { etags.remove(url); continue; }
                 }
                 if let Some(v) = read_cached_json(url) {
                     crate::diag::log(format!(
                         "catalog: HTTP {code} for {url}, keeping cache"));
-                    return Ok((v, false));
+                    let reason = if code == 403 || code == 429 {
+                        "rate-limit".to_string()
+                    } else { format!("http-{code}") };
+                    return Ok(JsonFetch::fallback(v, reason));
                 }
                 return Err(format!("HTTP {code} for {url}"));
             }
@@ -526,7 +702,8 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
                 if let Some(v) = read_cached_json(url) {
                     crate::diag::log(format!(
                         "catalog: offline fallback for {url} ({e})"));
-                    return Ok((v, false));
+                    return Ok(JsonFetch::fallback(
+                        v, "offline".into()));
                 }
                 return Err(e.to_string());
             }
@@ -534,20 +711,28 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
     }
 }
 
-/// Has this repo's releases feed changed since last check? The
-/// atom feed lives outside the API rate limit, so a 5-minute
-/// pass normally costs zero API calls; the
+/// Atom-feed verdict. Unknown (feed unreachable) is not
+/// "unchanged": treating it as unchanged let an offline or
+/// rate-limited pass claim the catalog was verified current
+/// while a patch sat unseen.
+#[derive(Debug, PartialEq)]
+enum FeedStatus { Changed, Unchanged, Unknown }
+
+/// Has this repo's releases feed changed since last check?
+/// The atom feed lives outside the API rate limit, so a
+/// 5-minute pass normally costs zero API calls; the
 /// releases API is only hit for repos that actually changed
 /// (new release or same-version patch), on manual check, or
 /// when no cached releases exist yet.
-fn releases_changed(repo: &str, etags: &mut HashMap<String, String>) -> bool {
+fn releases_changed(repo: &str, etags: &mut HashMap<String, String>)
+    -> FeedStatus {
     let url = format!("https://github.com/{OWNER}/{repo}/releases.atom");
     let mut req = ureq::get(&url).set("User-Agent", "LaunchingReality");
     if let Some(tag) = etags.get(&url) {
         req = req.set("If-None-Match", tag);
     }
     match req.call() {
-        Ok(resp) if resp.status() == 304 => false,
+        Ok(resp) if resp.status() == 304 => FeedStatus::Unchanged,
         Ok(resp) if resp.status() == 200 => {
             let tag = resp.header("etag").map(|t| t.to_string());
             match resp.into_string() {
@@ -555,17 +740,25 @@ fn releases_changed(repo: &str, etags: &mut HashMap<String, String>) -> bool {
                     let old = std::fs::read_to_string(body_path(&url))
                         .unwrap_or_default();
                     let changed = old != body;
-                    write_atomic(&body_path(&url), &body);
-                    if let Some(tag) = tag {
-                        etags.insert(url.clone(), tag);
+                    // ETag only once the body it describes is
+                    // on disk (same stale-pairing trap as JSON).
+                    if write_atomic(&body_path(&url), &body) {
+                        if let Some(tag) = tag {
+                            etags.insert(url.clone(), tag);
+                        }
+                    } else {
+                        etags.remove(&url);
                     }
-                    changed
+                    if changed { FeedStatus::Changed }
+                    else { FeedStatus::Unchanged }
                 }
-                Err(_) => true,
+                Err(_) => FeedStatus::Unknown,
             }
         }
-        // Feed unreachable: don't burn API calls guessing.
-        _ => false,
+        // Feed unreachable: unknown, not unchanged. The
+        // caller decides whether to spend an API call or
+        // serve cache labeled stale.
+        _ => FeedStatus::Unknown,
     }
 }
 
@@ -577,36 +770,82 @@ fn diag_rate(resp: &ureq::Response, url: &str) {
         resp.status()));
 }
 
-/// Result of one catalog pass, with freshness for the footer.
-/// `stale` means the grid is cache, not a fresh check — the
-/// footer must say so instead of claiming everything is current.
+/// Result of one catalog pass, with freshness. `stale`
+/// means the grid is cache, not a verified check — tiles,
+/// footer, log, and state.json must say so (with the last
+/// successful check and its age) instead of claiming
+/// everything is current.
 pub struct CatalogFetch {
     pub apps: Vec<AppInfo>,
     pub stale: bool,
     pub network: bool, // a network pass actually ran
     pub note: String,  // why stale / how old, "" when fresh
+    pub meta: CatalogMeta,
 }
 
-fn cached_fetch(note: String) -> CatalogFetch {
+fn finish_meta(meta: &mut CatalogMeta, stale_reason: Option<String>,
+               now: i64) {
+    meta.last_attempt_at = Some(now as u64);
+    meta.rate_limit_until = {
+        let until = read_stamp("backoff-until.txt");
+        (until > now).then_some(until as u64)
+    };
+    match stale_reason {
+        None => {
+            meta.last_success_at = Some(now as u64);
+            meta.stale_reason = None;
+            meta.stale_since = None;
+        }
+        Some(reason) => {
+            if meta.stale_since.is_none() {
+                meta.stale_since = Some(now as u64);
+            }
+            meta.stale_reason = Some(reason);
+        }
+    }
+    save_catalog_meta(meta);
+    crate::diag::log(format!(
+        "catalog freshness: {} last_success_at={:?}          last_attempt_at={:?} stale_reason={:?}          stale_since={:?} rate_limit_until={:?}",
+        crate::remote::catalog_age_label(
+            meta.last_success_at, now as u64,
+            meta.stale_reason.as_deref()),
+        meta.last_success_at, meta.last_attempt_at,
+        meta.stale_reason, meta.stale_since,
+        meta.rate_limit_until));
+}
+
+fn cached_fetch(note: String, reason: &str) -> CatalogFetch {
+    let now = now_secs();
+    let mut meta = load_catalog_meta();
+    // Serving cache is an attempt that did not verify: the
+    // last-success stamp does not move, stale is labeled.
+    finish_meta(&mut meta, Some(reason.to_string()), now);
     CatalogFetch { apps: cached_catalog(), stale: true,
-                   network: false, note }
+                   network: false, note, meta }
 }
 
 /// One single pass, atom-feed-first:
-/// - backoff or a pass in the last 3 minutes (persisted, so a
-///   self-update restart counts) serves cache, zero calls;
-/// - repo list (1 API call) at most hourly, or on manual check
-///   if older than 15 minutes — new-app discovery doesn't need
-///   a 5-minute cadence;
-/// - releases API only for repos whose atom feed changed, with
-///   no cached releases, or on the 6-hour safety refresh.
-/// A manual check no longer refetches every repo's releases:
-/// that was 12 API calls a click, 304s included in the quota.
+/// - rate-limit backoff serves cache labeled stale, zero
+///   calls, last-success unchanged;
+/// - a scheduled pass within 3 minutes of the last one
+///   serves cache (restart double-pass guard), but an
+///   explicit check (force) always runs a real pass —
+///   dedupe must never swallow Shawn pressing refresh;
+/// - repo list (1 API call) at most hourly scheduled, every
+///   explicit check;
+/// - releases API only for repos whose atom feed changed,
+///   with no cached releases, when the feed is unreachable
+///   on an explicit/full pass, or on the hourly safety
+///   refresh (asset-only patch the feed missed) while quota
+///   allows. A manual check still does not refetch every
+///   repo's releases: that was 12 API calls a click.
 pub fn fetch_catalog(force: bool) -> Result<CatalogFetch, String> {
     use std::sync::atomic::Ordering;
     if PASS_RUNNING.swap(true, Ordering::SeqCst) {
-        crate::diag::log("catalog: pass already running, serving cache");
-        return Ok(cached_fetch("check already running".into()));
+        crate::diag::log(
+            "catalog: pass already running, serving cache");
+        return Ok(cached_fetch("check already running".into(),
+                               "check-already-running"));
     }
     let result = fetch_catalog_inner(force);
     PASS_RUNNING.store(false, Ordering::SeqCst);
@@ -614,64 +853,105 @@ pub fn fetch_catalog(force: bool) -> Result<CatalogFetch, String> {
 }
 
 fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
+    let now = now_secs();
     let backoff = backoff_secs();
     if backoff > 0 {
-        crate::diag::log(format!(
-            "catalog: GitHub rate-limit backoff {backoff}s, serving cache"));
+        crate::diag::log_throttled("catalog-backoff", format!(
+            "catalog: GitHub rate-limit backoff {backoff}s, serving cache labeled stale"), 300);
         return Ok(cached_fetch(format!(
             "GitHub rate limit — showing cached catalog, retry in {}m",
-            (backoff + 59) / 60)));
+            (backoff + 59) / 60), "rate-limit"));
     }
-    let now = now_secs();
     let last_pass = read_stamp("last-pass.txt");
     if !force && last_pass > 0 && now - last_pass < 180 {
+        // Scheduled double-pass guard only. Freshness is
+        // whatever the last real pass proved: a recent pass
+        // that failed stays stale, it does not turn current
+        // by being re-served.
+        let mut meta = load_catalog_meta();
+        let stale = meta.stale()
+            || meta.last_success_at
+                .map(|t| now - t as i64 >= 180).unwrap_or(true);
         crate::diag::log(format!(
-            "catalog: pass ran {}s ago, serving cache (no double pass)",
+            "catalog: scheduled pass ran {}s ago, serving cache (stale={stale})",
             now - last_pass));
+        meta.last_attempt_at = Some(now as u64);
+        save_catalog_meta(&meta);
         return Ok(CatalogFetch {
-            apps: cached_catalog(), stale: false, network: false,
-            note: format!("checked {}m ago", ((now - last_pass) / 60).max(1)),
+            apps: cached_catalog(), stale, network: false,
+            note: format!("checked {}m ago",
+                          ((now - last_pass) / 60).max(1)),
+            meta,
         });
     }
+    if force {
+        crate::diag::log(
+            "catalog: explicit check, bypassing pass dedupe");
+    }
     // Stamp at pass start so a crash/restart mid-pass can't
-    // immediately re-run it.
+    // immediately re-run a scheduled pass.
     write_stamp("last-pass.txt", now);
+    let mut meta = load_catalog_meta();
+    let mut stale_reason: Option<String> = None;
+    let mut note_failure = |reason: String| {
+        if stale_reason.is_none() {
+            stale_reason = Some(reason);
+        }
+    };
     let mut etags = load_etags();
     let repos_url = format!(
         "https://api.github.com/users/{OWNER}/repos?per_page=100&type=owner");
     let cached_repos = read_cached_json(&repos_url);
     let last_repos = read_stamp("last-repos.txt");
-    let repos_due = cached_repos.is_none()
-        || now - last_repos > 3600
-        || (force && now - last_repos > 900);
+    let repos_due = cached_repos.is_none() || force
+        || now - last_repos > 3600;
     let repos = if repos_due {
         match get_json_cached(&repos_url, &mut etags) {
-            Ok((v, fresh)) => {
+            Ok(fetched) => {
                 crate::diag::log(format!("catalog: repo list {}",
-                    if fresh { "fetched" } else { "unchanged (304/cache)" }));
-                write_stamp("last-repos.txt", now);
-                v
+                    if fetched.fresh_body { "fetched" }
+                    else if fetched.verified {
+                        "unchanged (304 verified)" }
+                    else { "cache fallback (stale)" }));
+                if fetched.verified {
+                    write_stamp("last-repos.txt", now);
+                    meta.repo_list_at = Some(now as u64);
+                } else if let Some(reason) = fetched.stale_reason {
+                    note_failure(reason);
+                }
+                fetched.value
             }
             Err(e) => match cached_repos {
                 Some(v) => {
                     crate::diag::log(format!(
                         "catalog: repo list failed ({e}), keeping cache"));
+                    note_failure("offline".into());
                     v
                 }
-                None => return Err(e),
+                None => {
+                    finish_meta(&mut meta,
+                                Some("offline".into()), now);
+                    return Err(e);
+                }
             },
         }
     } else {
-        crate::diag::log("catalog: repo list from cache (hourly refresh)");
+        crate::diag::log_throttled("catalog-repo-cache",
+            "catalog: repo list from cache (hourly refresh)",
+            3600);
+        meta.repo_list_at = meta_stamp("last-repos.txt");
         cached_repos.unwrap_or_default()
     };
-    // Safety net: full releases refresh every 6 hours even if
-    // feeds look unchanged (asset-only patch the feed missed).
+    // Safety net: full releases refresh hourly while quota
+    // allows, even if feeds look unchanged (asset-only
+    // same-version swap the feed missed).
     let last_full = read_stamp("last-full-check.txt");
-    let full = now - last_full > 6 * 3600;
+    let quota_ok = rate_remaining().map(|r| r > 25)
+        .unwrap_or(true);
+    let full = now - last_full > 3600 && quota_ok;
     let mut releases = HashMap::new();
     let mut api_calls = 0u32;
-    let mut any_failed = false;
+    let mut feed_unknown = 0u32;
     for repo in repos.as_array().cloned().unwrap_or_default() {
         let topics: Vec<&str> = repo["topics"].as_array().map(|t|
             t.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
@@ -680,25 +960,62 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         let url = format!(
             "https://api.github.com/repos/{OWNER}/{name}/releases?per_page=10");
         let cached = read_cached_json(&url);
-        let need = full || cached.is_none()
-            || releases_changed(&name, &mut etags);
-        if need && !backoff_active() {
+        let feed = if full || cached.is_none() {
+            FeedStatus::Changed
+        } else {
+            releases_changed(&name, &mut etags)
+        };
+        let need_api = match feed {
+            FeedStatus::Changed => true,
+            FeedStatus::Unchanged => false,
+            FeedStatus::Unknown => {
+                feed_unknown += 1;
+                // Explicit check: spend the API call to get a
+                // verified answer. Scheduled: serve cache
+                // labeled stale rather than burn quota
+                // guessing — but never call it unchanged.
+                force
+            }
+        };
+        if need_api && !backoff_active() {
             api_calls += 1;
             match get_json_cached(&url, &mut etags) {
-                Ok((v, _)) => { releases.insert(name, v); }
+                Ok(fetched) => {
+                    if !fetched.verified {
+                        if let Some(reason) =
+                            fetched.stale_reason.clone() {
+                            note_failure(reason);
+                        }
+                    }
+                    releases.insert(name, fetched.value);
+                }
                 Err(e) => {
-                    any_failed = true;
+                    note_failure("offline".into());
                     crate::diag::log(format!(
                         "catalog: releases for {name} failed: {e}"));
-                    if let Some(v) = cached { releases.insert(name, v); }
+                    if let Some(v) = cached {
+                        releases.insert(name, v);
+                    }
                 }
             }
         } else if let Some(v) = cached {
-            if need { any_failed = true; }
+            if need_api || feed == FeedStatus::Unknown {
+                note_failure(if backoff_active() {
+                    "rate-limit".into()
+                } else {
+                    "feed-unreachable".into()
+                });
+            }
             releases.insert(name, v);
+        } else {
+            note_failure("feed-unreachable".into());
         }
     }
-    if full && !backoff_active() && !any_failed {
+    if feed_unknown > 0 {
+        crate::diag::log(format!(
+            "catalog: {feed_unknown} release feed(s) unreachable this pass"));
+    }
+    if full && stale_reason.is_none() {
         write_stamp("last-full-check.txt", now);
     }
     save_etags(&etags);
@@ -715,15 +1032,21 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
             crate::diag::log(
                 "catalog: fresh pass empty, keeping cached catalog");
             return Ok(cached_fetch(
-                "check came back empty — showing cached catalog".into()));
+                "check came back empty — showing cached catalog".into(),
+                "empty-check"));
+        }
+        if stale_reason.is_none() {
+            stale_reason = Some("empty-check".into());
         }
     }
-    let stale = any_failed || backoff_active();
+    let stale = stale_reason.is_some();
+    finish_meta(&mut meta, stale_reason, now);
     Ok(CatalogFetch {
         apps, stale, network: true,
         note: if stale {
             "some checks failed — showing last known catalog".into()
         } else { String::new() },
+        meta,
     })
 }
 
@@ -1140,9 +1463,11 @@ mod tests {
                     b"HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\nContent-Length: 0\r\n\r\n");
             }
         });
-        let (v, fresh) = get_json_cached(&url, &mut etags).unwrap();
-        assert!(!fresh);
-        assert_eq!(v[0]["tag_name"], "v1.0.0");
+        let fetched = get_json_cached(&url, &mut etags).unwrap();
+        assert!(!fetched.fresh_body);
+        assert!(fetched.verified,
+                "304 with a cached body is verified current");
+        assert_eq!(fetched.value[0]["tag_name"], "v1.0.0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1250,6 +1575,78 @@ mod tests {
         prune_dir(&dir, u64::MAX, 1, None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn prerelease_and_old_hotfix_never_selected() {
+        let repos = serde_json::json!([
+            {"name":"Picket","description":"","homepage":"",
+             "html_url":"","topics":["shawnrodis-app"]}]);
+        let mut releases = HashMap::new();
+        // Newest first as GitHub returns: a prerelease ahead
+        // of stable, then a hotfix on the old branch
+        // published after the current stable.
+        releases.insert("Picket".into(), serde_json::json!([
+            {"tag_name":"v2.0.0","draft":false,"prerelease":true,
+             "published_at":"2026-12-28T00:00:00Z","assets":[]},
+            {"tag_name":"v1.2.1","draft":false,"prerelease":false,
+             "published_at":"2026-12-27T00:00:00Z","assets":[]},
+            {"tag_name":"v1.3.0","draft":false,"prerelease":false,
+             "published_at":"2026-12-20T00:00:00Z","assets":[
+                {"name":"Picket-Setup-v1.3.0.exe",
+                 "browser_download_url":"u","size":1,
+                 "updated_at":"t","digest":""}]},
+            {"tag_name":"v1.4.0","draft":true,"prerelease":false,
+             "published_at":"2026-12-28T00:00:00Z","assets":[]}
+        ]));
+        let apps = build_catalog(&repos, &releases);
+        assert_eq!(apps[0].version, "1.3.0");
+        assert_eq!(apps[0].releases[0].version, "1.3.0");
+        assert!(apps[0].releases.iter()
+            .all(|r| r.version != "2.0.0"));
+    }
+    #[test]
+    fn asset_rename_without_setup_still_classifies() {
+        // A same-version asset swap that renames the
+        // installer must not make the app read as
+        // phone/web-only and current.
+        let mut app = AppInfo::default();
+        classify(&mut app, &[
+            Asset { name: "Picket-v1.3.0.exe".into(),
+                    url: "u1".into(), size: 1,
+                    updated_at: "t2".into(), digest: "sha256:b".into() },
+            Asset { name: "Picket-Uninstall.exe".into(),
+                    url: "u2".into(), size: 1,
+                    updated_at: "t".into(), digest: String::new() },
+        ]);
+        assert_eq!(app.windows.as_ref().unwrap().url, "u1");
+        // Setup still wins when both exist.
+        classify(&mut app, &[
+            Asset { name: "Picket-v1.3.0.exe".into(),
+                    url: "u1".into(), size: 1,
+                    updated_at: "t".into(), digest: String::new() },
+            Asset { name: "Picket-Setup-v1.3.0.exe".into(),
+                    url: "u3".into(), size: 1,
+                    updated_at: "t".into(), digest: String::new() },
+        ]);
+        assert_eq!(app.windows.as_ref().unwrap().url, "u3");
+        // Fingerprint changes on a rename alone, so the swap
+        // is detected as a patch owed.
+        let a = Asset { name: "Picket-Setup.exe".into(),
+            url: "u".into(), size: 1, updated_at: "t".into(),
+            digest: "sha256:a".into() };
+        let b = Asset { name: "Picket-v1.3.0.exe".into(),
+            ..a.clone() };
+        assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+    #[test]
+    fn rate_limit_backoff_decision() {
+        // Low quota: back off to reset.
+        assert_eq!(backoff_until_for(200, 5, 2000, 1000), 2000);
+        // 403/429 without a reset: five minutes, not hammering.
+        assert_eq!(backoff_until_for(403, 99, 0, 1000), 1300);
+        assert_eq!(backoff_until_for(429, 99, 0, 1000), 1300);
+        // Healthy: no backoff.
+        assert_eq!(backoff_until_for(200, 99, 2000, 1000), 0);
     }
     #[test]
     fn tile_timestamp_formats_local_cleanly() {
