@@ -45,7 +45,12 @@ Quarantine-suspected, blocked spawns and update failures
 also drop a timestamped LaunchingReality-diagnostic-*.log
 (sanitized tail, newest 10 kept) in the real Downloads
 folder for upload, naming the affected app; Export all
-logs remains the manual path. Same v0.1.0, rebuilt in
+logs remains the manual path. Partial downloads are
+stem.download in the cache (never .exe.part in Temp,
+which Defender blocked as a trojan on 2026-12-28); the
+real exe name appears only after size+SHA-256 verify,
+and a download that vanishes logs quarantine_suspected.
+Same v0.1.0, rebuilt in
 place.
 
 **Patched 2026-12-28 (v0.1.0):** a self-update can no

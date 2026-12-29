@@ -2092,7 +2092,16 @@ fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
     let dir = installcache::cache_root().join("downloads");
     std::fs::create_dir_all(&dir).map_err(io_err)?;
     let file = dir.join(&asset.name);
-    let part = dir.join(format!("{}.part", asset.name));
+    // Partial download carries NO exe suffix:
+    // "Homestead-Setup-v2.11.0.exe.part" in Temp was blocked
+    // as Trojan:Win32 (Protection History 2026-12-28 18:51).
+    // Stem + .download only; the real exe name appears after
+    // size+SHA-256 verification, via rename.
+    let stem = asset.name.rsplit_once('.')
+        .map(|(s, _)| s).unwrap_or(&asset.name);
+    let part = dir.join(format!("{stem}.download"));
+    let _ = std::fs::remove_file(
+        dir.join(format!("{}.part", asset.name)));
     // Already have the exact file? Verify and reuse.
     if file.exists() && verify_file(&file, asset).is_ok() {
         diag::log(format!(
@@ -2116,6 +2125,13 @@ fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
         }
         match download_once(asset, &part) {
             Ok(()) => {
+                if !part.exists() {
+                    diag::log(format!(
+                        "defender-check: download {} vanished                          after download quarantine_suspected=true",
+                        asset.name));
+                    last_err = "download vanished (quarantine                                 suspected)".into();
+                    continue;
+                }
                 match verify_file(&part, asset) {
                     Ok(()) => {
                         std::fs::rename(&part, &file)
@@ -2128,6 +2144,11 @@ fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
                         return Ok(file);
                     }
                     Err(e) => {
+                        if !part.exists() {
+                            diag::log(format!(
+                                "defender-check: download {}                                  vanished at verify                                  quarantine_suspected=true",
+                                asset.name));
+                        }
                         last_err = e;
                         let _ = std::fs::remove_file(&part);
                     }
