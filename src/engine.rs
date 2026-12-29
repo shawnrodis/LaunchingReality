@@ -1611,9 +1611,8 @@ fn detect_installed_body_common(app: &mut AppInfo,
 fn process_matches(exe_path: &str, proc_name: &str,
                    proc_exe: &str) -> bool {
     if exe_path.is_empty() { return false; }
-    let base = PathBuf::from(exe_path).file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let base = exe_path.rsplit(['/', '\\']).next()
+        .unwrap_or_default().to_lowercase();
     if base.is_empty() { return false; }
     let name = proc_name.to_lowercase();
     if name == base { return true; }
