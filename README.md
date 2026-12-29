@@ -41,7 +41,12 @@ inside the .app bundle now (a hidden/menu-bar Homestead
 read as not running and could never confirm), and an
 already-running bundle confirms as already-running
 hidden instead of failing. Remote commands unchanged.
-Same v0.1.0, rebuilt in place.
+Quarantine-suspected, blocked spawns and update failures
+also drop a timestamped LaunchingReality-diagnostic-*.log
+(sanitized tail, newest 10 kept) in the real Downloads
+folder for upload, naming the affected app; Export all
+logs remains the manual path. Same v0.1.0, rebuilt in
+place.
 
 **Patched 2026-12-28 (v0.1.0):** a self-update can no
 longer leave Launching Reality missing. My installer
