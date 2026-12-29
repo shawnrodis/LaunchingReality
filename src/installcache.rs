@@ -246,8 +246,10 @@ pub fn find_reusable(root: &PathBuf, asset: &Asset)
     save_index(root, &index);
     diag::log(format!(
         "installer cache: reusing verified {} (sha256 {}…, \
-         {} bytes) instead of downloading",
-        asset.name, &sha[..sha.len().min(12)], entry.size));
+         {} bytes) at {} instead of downloading",
+        asset.name, &sha[..sha.len().min(12)], entry.size,
+        diag::sanitize_spawn_arg(
+            &entry_path(root, &entry).to_string_lossy())));
     Some(entry_path(root, &entry))
 }
 
@@ -326,6 +328,11 @@ pub fn store_pending(root: &PathBuf, src: &PathBuf, repo: &str,
             return None;
         }
     }
+    diag::log(format!(
+        "installer cache: stored {} v{version} ({} bytes, \
+         sha256 {}…) at {} pending promotion",
+        asset.name, size, &sha[..sha.len().min(12)],
+        diag::sanitize_spawn_arg(&dest.to_string_lossy())));
     index.entries.insert(sha.clone(), entry);
     index.slots.entry(repo.to_string()).or_default()
         .pending_sha = Some(sha.clone());

@@ -299,7 +299,8 @@ fn pick_release<'a>(releases: &'a [serde_json::Value], companion: bool)
     releases.iter()
         .filter(|r| {
             !r["draft"].as_bool().unwrap_or(false)
-                && !r["prerelease"].as_bool().unwrap_or(false)
+                && (companion
+                    || !r["prerelease"].as_bool().unwrap_or(false))
                 && release_track(
                     r["tag_name"].as_str().unwrap_or(""), companion)
         })
@@ -354,7 +355,8 @@ fn app_from(repo: &serde_json::Value, releases: &[serde_json::Value],
     let mut track: Vec<&serde_json::Value> = releases.iter()
         .filter(|r| {
             !r["draft"].as_bool().unwrap_or(false)
-                && !r["prerelease"].as_bool().unwrap_or(false)
+                && (companion
+                    || !r["prerelease"].as_bool().unwrap_or(false))
                 && release_track(
                     r["tag_name"].as_str().unwrap_or(""), companion)
         }).collect();
@@ -1505,8 +1507,10 @@ mod tests {
                 {"name":"Toolbox_v1.0.0.html","browser_download_url":"u3","size":5,"updated_at":"t","digest":""}
             ]}]));
         releases.insert("Homestead".into(), serde_json::json!([
-            {"tag_name":"companion-v0.12.0","body":"","draft":false,"assets":[
+            {"tag_name":"companion-v0.12.0","body":"","draft":false,"prerelease":false,"assets":[
                 {"name":"Homestead-Companion-v0.12.0.apk","browser_download_url":"uc","size":9,"updated_at":"t","digest":""}]},
+            {"tag_name":"companion-v0.14.0","body":"","draft":false,"prerelease":true,"assets":[
+                {"name":"Homestead-Companion-v0.14.0.apk","browser_download_url":"uc14","size":9,"updated_at":"t","digest":""}]},
             {"tag_name":"v2.9.0","body":"","draft":false,"assets":[
                 {"name":"Homestead-Setup-v2.9.0.exe","browser_download_url":"uw","size":9,"updated_at":"t","digest":""}]}
         ]));
@@ -1519,7 +1523,10 @@ mod tests {
         assert_eq!(hs.version, "2.9.0");
         assert!(hs.windows.is_some());
         let comp = apps.iter().find(|a| a.repo == "HomesteadCompanion").unwrap();
-        assert_eq!(comp.version, "0.12.0");
+        // Companion releases are prerelease-flagged; the
+        // newest on its track counts (field: stuck at
+        // 0.12.0 while 0.14.0 was published).
+        assert_eq!(comp.version, "0.14.0");
         assert!(comp.android.is_some());
     }
     #[test]

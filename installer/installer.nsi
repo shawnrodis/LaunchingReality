@@ -4,6 +4,18 @@
 !define PUBLISHER "Shawn Rodis"
 
 Name "${APP_NAME} ${APP_VERSION}"
+; Version info on the installer exe itself: an unsigned
+; installer with no CompanyName/ProductName/FileVersion is
+; a Defender/SmartScreen false-positive shape.
+VIProductVersion "0.1.0.0"
+VIAddVersionKey "CompanyName" "${PUBLISHER}"
+VIAddVersionKey "FileDescription" "Launching Reality installer"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "InternalName" "LaunchingReality-Setup"
+VIAddVersionKey "LegalCopyright" "Copyright (c) ${PUBLISHER}"
+VIAddVersionKey "OriginalFilename" "LaunchingReality-Setup-${APP_VERSION}.exe"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 OutFile "LaunchingReality-Setup-${APP_VERSION}.exe"
 Unicode True
 RequestExecutionLevel user

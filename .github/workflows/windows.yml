@@ -21,7 +21,11 @@ jobs:
           $bytes = [IO.File]::ReadAllBytes("target/release/launching_reality.exe")
           $text = [Text.Encoding]::ASCII.GetString($bytes)
           if (-not $text.Contains(".rsrc")) { throw "No .rsrc section - icon not embedded" }
-          Write-Host "Icon resource verified"
+          $uni = [Text.Encoding]::Unicode.GetString($bytes)
+          foreach ($s in "Shawn Rodis","Launching Reality","LaunchingReality.exe","FileVersion") {
+            if (-not $uni.Contains($s)) { throw "VERSIONINFO missing '$s' in exe" }
+          }
+          Write-Host "Icon + VERSIONINFO verified"
       - name: Stage
         shell: pwsh
         run: |
@@ -32,6 +36,15 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: '& "C:\Program Files (x86)\NSIS\makensis.exe" installer/installer.nsi'
+      - name: Verify installer VERSIONINFO
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem installer/LaunchingReality-Setup-*.exe | Select-Object -First 1
+          $vi = $exe.VersionInfo
+          Write-Host "installer CompanyName=$($vi.CompanyName) ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion)"
+          if ($vi.CompanyName -ne "Shawn Rodis") { throw "installer CompanyName wrong" }
+          if ($vi.ProductName -ne "Launching Reality") { throw "installer ProductName wrong" }
+          if (-not $vi.FileVersion) { throw "installer FileVersion missing" }
       - uses: actions/upload-artifact@v4
         with:
           name: launching-reality-windows

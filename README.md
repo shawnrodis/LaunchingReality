@@ -11,6 +11,34 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-28 (v0.1.0):** Defender false-positive
+audit, second pass. The recovery build still spawned
+reg.exe at startup for the OS version and on every
+detection pass for the uninstall registry, and PowerShell
+to read exe versions and shortcut targets — I replaced all
+of those with the registry API, the version-resource API,
+and IShellLink COM, so no reg/PowerShell/cmd/taskkill/
+sc/rundll32 child is ever spawned. Service stop/start and
+process-tree kills go through the SCM and TerminateProcess
+APIs, uninstalls run their exe directly instead of through
+cmd, URLs open through ShellExecute, downloads land in the
+LocalAppData installer cache instead of Temp, and the
+self-update helper copy is LaunchingRealityUpdateHelper.exe
+in that cache with no detached flag. The installer exe
+itself carries version info now too. Logs name the
+Defender-shaped states: an app the registry calls
+installed whose exe is gone (Utility Closet, shortcut
+remaining) logs quarantine_suspected, as do a missing
+Startup shortcut target, a missing installer/uninstaller,
+and blocked spawns (access denied, bad image, UAC
+declined); startup logs the exe, recorded fingerprint,
+and cache path, and autostart/cache changes are logged.
+Homestead Companion also read as v0.12.0 while v0.14.0 was
+published, because Companion releases are
+prerelease-flagged and I filtered prereleases out — its
+track counts them now. Remote commands unchanged. Same
+v0.1.0, rebuilt in place.
+
 **Patched 2026-12-28 (v0.1.0):** a self-update can no
 longer leave Launching Reality missing. My installer
 renamed the live exe aside before extracting the new one,

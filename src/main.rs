@@ -849,7 +849,7 @@ impl eframe::App for App {
                     self.frame_hist_n += 1;
                     if self.frame_hist_n >= 600 {
                         diag::log(format!(
-                            "frame histogram (600 frames, ms): <8={} 8-16={} 16-33={} 33-50={} 50-100={} >100={}",
+                            "frame histogram (600 visible frames, ms; hidden excluded): <8={} 8-16={} 16-33={} 33-50={} 50-100={} >100={}",
                             self.frame_hist[0], self.frame_hist[1],
                             self.frame_hist[2], self.frame_hist[3],
                             self.frame_hist[4], self.frame_hist[5]));
@@ -3185,11 +3185,6 @@ fn main() -> eframe::Result<()> {
     if engine::run_apply_update_helper_if_requested() {
         return Ok(());
     }
-    // Elevated console helper mode likewise: no GUI, no
-    // single-instance mutex, no console (GUI subsystem).
-    if engine::run_elevated_helper_if_requested() {
-        return Ok(());
-    }
     // Elevated force-update helper likewise: no GUI, no
     // single-instance mutex; it exits with the landed verdict.
     if engine::run_force_update_helper_if_requested() {
@@ -3207,6 +3202,7 @@ fn main() -> eframe::Result<()> {
         engine::self_elevated(), start_hidden,
         std::process::id(),
         if start_hidden { "minimized-to-tray" } else { "window" }));
+    engine::log_startup_state();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Launching Reality")
         .with_inner_size([1280.0, 820.0])

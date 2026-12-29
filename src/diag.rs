@@ -168,7 +168,7 @@ pub fn log_spawn(context: &str, pid: Option<u32>, program: &str,
         exe_basename(program),
         flags.map(|f| format!("0x{f:08x}"))
             .unwrap_or_else(|| "none".into()));
-    // Detection spawns (reg/powershell probes) repeat every
+    // Detection spawns repeat every
     // pass per app; throttle those lines to one per kind
     // per 5 minutes (suppressed count rides the next line).
     // Install/helper spawns always log.
@@ -304,34 +304,52 @@ pub fn os_version_string() -> String {
     CACHE.get_or_init(|| {
         #[cfg(target_os = "windows")]
         {
+            // Registry API, never a reg.exe child: a tray app
+            // spawning reg.exe at startup is a Defender
+            // false-positive shape (quarantined 2026-12-28).
             let read = |name: &str| -> Option<String> {
-                let mut cmd = std::process::Command::new("reg");
-                cmd.args(["query",
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                    "/v", name]);
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                cmd.stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                let child = cmd.spawn().ok()?;
-                log_spawn("startup:os-version", Some(child.id()),
-                    "reg", &["query".into(), name.into()],
-                    Some(0x0800_0000));
-                let out = child.wait_with_output().ok()?;
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.lines().find_map(|l| {
-                    let l = l.trim();
-                    let rest = l.strip_prefix(name)?.trim_start();
-                    let rest = rest.strip_prefix("REG_SZ")
-                        .or_else(|| rest.strip_prefix("REG_DWORD"))?.trim();
-                    (!rest.is_empty()).then(|| rest.to_string())
-                })
+                use windows::core::HSTRING;
+                use windows::Win32::System::Registry::{
+                    RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+                    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+                    REG_VALUE_TYPE,
+                };
+                unsafe {
+                    let mut key = Default::default();
+                    let sub = HSTRING::from(
+                        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+                    if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &sub,
+                                     Some(0), KEY_QUERY_VALUE,
+                                     &mut key).0 != 0 {
+                        return None;
+                    }
+                    let mut ty = REG_VALUE_TYPE(0);
+                    let mut buf = vec![0u8; 512];
+                    let mut len = buf.len() as u32;
+                    let rc = RegQueryValueExW(
+                        key, &HSTRING::from(name), None,
+                        Some(&mut ty), Some(buf.as_mut_ptr()),
+                        Some(&mut len));
+                    let _ = RegCloseKey(key);
+                    if rc.0 != 0 { return None; }
+                    buf.truncate(len as usize);
+                    // REG_DWORD (UBR) is 4 raw bytes.
+                    if ty.0 == 4 && buf.len() >= 4 {
+                        return Some(u32::from_le_bytes(
+                            [buf[0], buf[1], buf[2], buf[3]])
+                            .to_string());
+                    }
+                    let units: Vec<u16> = buf.chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|u| *u != 0).collect();
+                    let s = String::from_utf16_lossy(&units)
+                        .trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                }
             };
             let product = read("ProductName").unwrap_or_else(|| "Windows".into());
             let build = read("CurrentBuild").unwrap_or_default();
-            let ubr_raw = read("UBR").unwrap_or_default();
-            let ubr = u32::from_str_radix(ubr_raw.trim_start_matches("0x"), 16)
-                .map(|v| v.to_string()).unwrap_or(ubr_raw);
+            let ubr = read("UBR").unwrap_or_default();
             let display = read("DisplayVersion").unwrap_or_default();
             return format!("{product} {display} build {build}.{ubr}")
                 .split_whitespace().collect::<Vec<_>>().join(" ");
@@ -400,8 +418,8 @@ mod tests {
         assert_eq!(sanitize_spawn_arg(&long).chars().count(), 91);
         // Short plain args pass through.
         assert_eq!(sanitize_spawn_arg("/S"), "/S");
-        assert_eq!(exe_basename(r"C:\Windows\System32\taskkill.exe"),
-                   "taskkill.exe");
+        assert_eq!(exe_basename(r"C:\Windows\System32\explorer.exe"),
+                   "explorer.exe");
         assert_eq!(exe_basename("/usr/bin/open"), "open");
     }
     #[test]

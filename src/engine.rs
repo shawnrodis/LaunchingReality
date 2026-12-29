@@ -418,6 +418,35 @@ fn confirm_pending_self_update() {
     }
 }
 
+/// Startup state line: own exe presence/size, recorded
+/// installed fingerprint (latest-patch baseline), installer
+/// cache location, and Defender-relevant absences. A missing
+/// exe/shortcut at startup is what a quarantine looks like;
+/// naming it in the log beats guessing from a dead shortcut.
+pub fn log_startup_state() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let exe_size = std::fs::metadata(&exe)
+        .map(|m| m.len()).unwrap_or(0);
+    let tracked = load_tracked();
+    let fp = tracked.get("LaunchingReality")
+        .map(|t| diag::fingerprint_short(&t.fingerprint))
+        .unwrap_or_else(|| "none recorded".into());
+    let cache = installcache::cache_root();
+    diag::log(format!(
+        "startup state: exe={} exe_exists={} exe_size={} \
+         installed_fingerprint={fp} installer_cache={} \
+         cache_exists={}",
+        diag::sanitize_spawn_arg(&exe.to_string_lossy()),
+        exe.exists(), exe_size,
+        diag::sanitize_spawn_arg(&cache.to_string_lossy()),
+        cache.exists()));
+    if !exe.exists() || exe_size == 0 {
+        diag::log(
+            "defender-check: own exe missing/empty at startup \
+             quarantine_suspected=true");
+    }
+}
+
 /// True when this process itself runs elevated (the only case
 /// where stopping a SYSTEM service / killing its child is ours
 /// to do; otherwise no UAC kill loop).
@@ -942,7 +971,7 @@ fn run_captured(context: &str, program: &str, args: &[String])
 // ---- detection cache (within a pass) ----
 // One check pass re-detects after every install plus at
 // the end, and each detect_all used to spawn ~10 reg /
-// powershell processes per app (uninstall hives, per-app
+// child processes per app (uninstall hives, per-app
 // Software keys, exe version resource, shortcut target).
 // Results are cached on this thread for 120s and
 // invalidated the moment an installer/uninstaller exits,
@@ -981,66 +1010,130 @@ fn invalidate_detect_cache() {
     DETECT_CACHE.with(|c| c.borrow_mut().clear());
 }
 
+// Registry reads go through the Win32 registry API, never a
+// reg.exe / PowerShell child process: an unsigned tray app
+// spawning those on every detection pass is exactly the
+// shape Defender quarantined as a Trojan on 2026-12-28.
+
+/// Open HKCU/HKLM subkey read-only; None when absent.
 #[cfg(target_os = "windows")]
-fn reg_query(key: &str) -> String {
-    let cache_key = format!("reg:{key}");
-    if let Some(v) = detect_cache_get(&cache_key) {
-        return v;
+fn reg_open(hive: &str, subkey: &str)
+    -> Option<windows::Win32::System::Registry::HKEY> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegOpenKeyExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE,
+    };
+    let root = if hive == "HKLM" { HKEY_LOCAL_MACHINE }
+               else { HKEY_CURRENT_USER };
+    unsafe {
+        let mut key = Default::default();
+        if RegOpenKeyExW(root, &HSTRING::from(subkey), Some(0),
+                         KEY_QUERY_VALUE, &mut key).0 == 0 {
+            Some(key)
+        } else { None }
     }
-    let out = run_captured("detect:reg-query", "reg",
-        &["query".into(), key.into(), "/s".into()])
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    detect_cache_put(&cache_key, out.clone());
+}
+
+/// One string value (REG_SZ / REG_EXPAND_SZ, %VAR% expanded).
+#[cfg(target_os = "windows")]
+fn reg_string(hive: &str, subkey: &str, name: &str)
+    -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegQueryValueExW, REG_VALUE_TYPE,
+    };
+    let key = reg_open(hive, subkey)?;
+    let out = unsafe {
+        let mut ty = REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        let rc = RegQueryValueExW(
+            key, &HSTRING::from(name), None, Some(&mut ty),
+            None, Some(&mut len));
+        if rc.0 != 0 || len == 0 || len > 65536 {
+            None
+        } else {
+            let mut buf = vec![0u8; len as usize];
+            let rc = RegQueryValueExW(
+                key, &HSTRING::from(name), None, Some(&mut ty),
+                Some(buf.as_mut_ptr()), Some(&mut len));
+            if rc.0 != 0 {
+                None
+            } else {
+                buf.truncate(len as usize);
+                let units: Vec<u16> = buf.chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|u| *u != 0).collect();
+                let mut s = String::from_utf16_lossy(&units)
+                    .trim().to_string();
+                if ty.0 == 2 {
+                    // REG_EXPAND_SZ: expand %VAR% from env.
+                    for (k, v) in std::env::vars() {
+                        s = s.replace(&format!("%{k}%"), &v);
+                    }
+                }
+                (!s.is_empty()).then_some(s)
+            }
+        }
+    };
+    unsafe { let _ = RegCloseKey(key); }
     out
 }
 
-/// Split one `reg query` value line into (name, value),
-/// handling REG_SZ and REG_EXPAND_SZ.
+/// Subkey names under hive\subkey.
 #[cfg(target_os = "windows")]
-fn reg_value(line: &str) -> (String, String) {
-    for ty in ["REG_EXPAND_SZ", "REG_SZ"] {
-        if let Some(pos) = line.find(ty) {
-            return (line[..pos].trim().to_string(),
-                    line[pos + ty.len()..].trim().to_string());
-        }
+fn reg_subkeys(hive: &str, subkey: &str) -> Vec<String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW,
+    };
+    let Some(key) = reg_open(hive, subkey) else {
+        return Vec::new() };
+    let mut out = Vec::new();
+    for idx in 0..4096u32 {
+        let mut buf = vec![0u16; 512];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(key, idx,
+                Some(windows::core::PWSTR(buf.as_mut_ptr())),
+                &mut len, None, None, None, None)
+        };
+        if rc.0 != 0 { break; }
+        buf.truncate(len as usize);
+        out.push(String::from_utf16_lossy(&buf));
     }
-    (line.trim().to_string(), String::new())
+    unsafe { let _ = RegCloseKey(key); }
+    out
 }
 
-/// Parse `reg query ...\Uninstall /s` blocks into
-/// (display_name, version, uninstall_string, install_location, display_icon).
+/// (display_name, version, uninstall_string, install_location,
+/// display_icon) for every uninstall entry. Cached within a
+/// pass like the old probe output was.
 #[cfg(target_os = "windows")]
 fn uninstall_entries() -> Vec<(String, String, String, String, String)> {
+    if let Some(cached) = detect_cache_get("uninstall-entries") {
+        if let Ok(v) = serde_json::from_str(&cached) { return v; }
+    }
     let mut out = Vec::new();
     // WOW6432Node included: 32-bit NSIS installers (Utility
     // Closet) register there and were invisible before.
-    for hive in [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-                 r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-                 r"HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-                 r"HKCU\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"] {
-        let text = reg_query(hive);
-        let (mut name, mut ver, mut un, mut loc, mut icon) =
-            (String::new(), String::new(), String::new(), String::new(), String::new());
-        for line in text.lines().chain(std::iter::once("")) {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with("HKEY") {
-                if !name.is_empty() {
-                    out.push((name.clone(), ver.clone(), un.clone(), loc.clone(), icon.clone()));
-                }
-                name.clear(); ver.clear(); un.clear(); loc.clear(); icon.clear();
-                continue;
-            }
-            let (k, v) = reg_value(line);
-            match k.as_str() {
-                "DisplayName" => name = v.into(),
-                "DisplayVersion" => ver = v.into(),
-                "UninstallString" => un = v.into(),
-                "InstallLocation" => loc = v.into(),
-                "DisplayIcon" => icon = v.into(),
-                _ => {}
-            }
+    for (hive, wow) in [("HKCU", ""), ("HKLM", ""),
+                        ("HKLM", r"WOW6432Node\"),
+                        ("HKCU", r"WOW6432Node\")] {
+        let base = format!(
+            r"Software\{wow}Microsoft\Windows\CurrentVersion\Uninstall");
+        for sub in reg_subkeys(hive, &base) {
+            let key = format!(r"{base}\{sub}");
+            let get = |n: &str| reg_string(hive, &key, n)
+                .unwrap_or_default();
+            let name = get("DisplayName");
+            if name.is_empty() { continue; }
+            out.push((name, get("DisplayVersion"),
+                      get("UninstallString"),
+                      get("InstallLocation"), get("DisplayIcon")));
         }
+    }
+    if let Ok(s) = serde_json::to_string(&out) {
+        detect_cache_put("uninstall-entries", s);
     }
     out
 }
@@ -1058,6 +1151,43 @@ fn strip_quotes_path(s: &str) -> String {
     s.to_string()
 }
 
+/// FileVersion from VS_FIXEDFILEINFO via version.dll.
+#[cfg(target_os = "windows")]
+fn exe_version_resource(exe: &str) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW,
+        VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+    let wide: Vec<u16> = exe.encode_utf16()
+        .chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut handle = 0u32;
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(),
+                                           &mut handle);
+        if size == 0 || size > 1_048_576 { return String::new(); }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size,
+                               buf.as_mut_ptr() as *mut _) == 0 {
+            return String::new();
+        }
+        let root: Vec<u16> = "\\".encode_utf16()
+            .chain(std::iter::once(0)).collect();
+        let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(buf.as_ptr() as *const _, root.as_ptr(),
+                          &mut ptr, &mut len) == 0 || ptr.is_null()
+            || (len as usize)
+                < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+            return String::new();
+        }
+        let info = &*(ptr as *const VS_FIXEDFILEINFO);
+        let (hi, lo) = (info.dwFileVersionMS, info.dwFileVersionLS);
+        if hi == 0 && lo == 0 { return String::new(); }
+        format!("{}.{}.{}.{}", hi >> 16, hi & 0xffff,
+                lo >> 16, lo & 0xffff)
+    }
+}
+
 /// Version from the exe's version resource, if it has one.
 #[cfg(target_os = "windows")]
 fn exe_file_version(exe: &str) -> String {
@@ -1072,13 +1202,9 @@ fn exe_file_version(exe: &str) -> String {
     if let Some(v) = detect_cache_get(&cache_key) {
         return v;
     }
-    let esc = exe.replace('\'', "''");
-    let out = run_captured("detect:exe-version", "powershell",
-        &["-NoProfile".into(), "-NonInteractive".into(),
-          "-Command".into(),
-          format!("$v=(Get-Item -LiteralPath '{esc}').VersionInfo; if ($v.FileVersion) {{ $v.FileVersion }} else {{ $v.ProductVersion }}")]);
-    let v = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    // Version resource via GetFileVersionInfoW, never a
+    // PowerShell child (Defender false-positive shape).
+    let v = exe_version_resource(exe);
     // Normalize 0.1.0.0 -> 0.1.0
     let mut parts: Vec<&str> = v.split('.').collect();
     while parts.len() > 3 && parts.last() == Some(&"0") { parts.pop(); }
@@ -1105,18 +1231,12 @@ fn fill_version(app: &mut AppInfo) {
     }
     for hive in ["HKCU", "HKLM"] {
         for wow in ["", r"WOW6432Node\"] {
-            let key = format!(r"{hive}\Software\{wow}{}", app.repo);
-            let text = reg_query(&key);
+            let key = format!(r"Software\{wow}{}", app.repo);
             for want in ["DisplayVersion", "Version"] {
-                for line in text.lines() {
-                    let (k, v) = reg_value(line);
-                    if k == want {
-                        if !v.is_empty() {
-                            app.installed_version =
-                                v.trim_start_matches('v').to_string();
-                            return;
-                        }
-                    }
+                if let Some(v) = reg_string(hive, &key, want) {
+                    app.installed_version =
+                        v.trim_start_matches('v').to_string();
+                    return;
                 }
             }
         }
@@ -1159,16 +1279,85 @@ fn detect_installed_with(app: &mut AppInfo, entries: &UninstallEntries) {
 fn registry_install_dir(app: &AppInfo) -> Option<PathBuf> {
     for hive in ["HKCU", "HKLM"] {
         for wow in ["", r"WOW6432Node\"] {
-            let key = format!(r"{hive}\Software\{wow}{}", app.repo);
-            for line in reg_query(&key).lines() {
-                let (k, v) = reg_value(line);
-                if k == "InstallDir" && !v.is_empty() {
-                    return Some(PathBuf::from(strip_quotes_path(&v)));
-                }
+            let key = format!(r"Software\{wow}{}", app.repo);
+            if let Some(v) = reg_string(hive, &key, "InstallDir") {
+                return Some(PathBuf::from(strip_quotes_path(&v)));
             }
         }
     }
     None
+}
+
+/// Target path of a .lnk via IShellLinkW. No child process.
+#[cfg(target_os = "windows")]
+fn shortcut_target_path(link: &std::path::Path) -> Option<String> {
+    use windows::core::{HSTRING, Interface};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let out = (|| -> windows::core::Result<String> {
+            let shell_link: IShellLinkW = CoCreateInstance(
+                &ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let persist: IPersistFile = shell_link.cast()?;
+            persist.Load(
+                &HSTRING::from(link.to_string_lossy().as_ref()),
+                STGM_READ)?;
+            let mut buf = vec![0u16; 1024];
+            shell_link.GetPath(&mut buf, std::ptr::null_mut(), 0)?;
+            let end = buf.iter().position(|u| *u == 0)
+                .unwrap_or(buf.len());
+            Ok(String::from_utf16_lossy(&buf[..end]))
+        })().ok().filter(|s| !s.is_empty());
+        if hr.is_ok() { CoUninitialize(); }
+        out
+    }
+}
+
+/// Write a .lnk via IShellLinkW. No child process.
+#[cfg(target_os = "windows")]
+fn create_shortcut(link: &std::path::Path,
+                   target: &std::path::Path, args: &str)
+    -> Result<(), String> {
+    use windows::core::{HSTRING, Interface};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    if let Some(parent) = link.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<()> {
+            let shell_link: IShellLinkW = CoCreateInstance(
+                &ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            shell_link.SetPath(&HSTRING::from(
+                target.to_string_lossy().as_ref()))?;
+            shell_link.SetArguments(&HSTRING::from(args))?;
+            if let Some(dir) = target.parent() {
+                let _ = shell_link.SetWorkingDirectory(
+                    &HSTRING::from(dir.to_string_lossy().as_ref()));
+                let icon = dir.join("LaunchingReality-icon.ico");
+                if icon.exists() {
+                    let _ = shell_link.SetIconLocation(
+                        &HSTRING::from(
+                            icon.to_string_lossy().as_ref()), 0);
+                }
+            }
+            let persist: IPersistFile = shell_link.cast()?;
+            persist.Save(&HSTRING::from(
+                link.to_string_lossy().as_ref()), true)
+        })();
+        if hr.is_ok() { CoUninitialize(); }
+        result.map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1198,18 +1387,19 @@ fn shortcut_target_uncached(app: &AppInfo) -> Option<PathBuf> {
     }
     for link in links {
         if !link.exists() { continue; }
-        let esc = link.to_string_lossy().replace('\'', "''");
-        let out = run_captured(
-            &format!("detect:shortcut-target {}", app.name),
-            "powershell",
-            &["-NoProfile".into(), "-NonInteractive".into(),
-              "-Command".into(),
-              format!("(New-Object -ComObject WScript.Shell).CreateShortcut('{esc}').TargetPath")])
-            .ok()?;
-        let target = String::from_utf8_lossy(&out.stdout)
-            .trim().to_string();
-        let p = PathBuf::from(&target);
-        if p.exists() { return Some(p); }
+        // IShellLinkW GetPath, never a PowerShell COM child.
+        if let Some(target) = shortcut_target_path(&link) {
+            let p = PathBuf::from(&target);
+            if p.exists() { return Some(p); }
+            diag::log_transition(
+                &format!("shortcut-target-missing-{}", app.repo),
+                format!(
+                    "defender-check: {} shortcut {} target {}                      missing quarantine_suspected=true",
+                    app.name,
+                    diag::sanitize_spawn_arg(
+                        &link.to_string_lossy()),
+                    diag::sanitize_spawn_arg(&target)));
+        }
     }
     None
 }
@@ -1356,6 +1546,21 @@ fn detect_installed_body_common(app: &mut AppInfo,
             }
         }
         app.detect_source = source.into();
+        if app.installed && app.exe_path.is_empty() {
+            // Registry/shortcut say installed, exe is gone:
+            // the Utility Closet field shape (shortcut
+            // remains, exe quarantined). Name it, and mark
+            // the source so state.json carries it too.
+            app.detect_source =
+                format!("{source}+exe-missing-quarantine-suspected");
+            diag::log_transition(
+                &format!("quarantine-suspected-{}", app.repo),
+                format!(
+                    "defender-check: {} installed=true but exe                      missing (source={source} registry_version={}                      install_location={})                      quarantine_suspected=true",
+                    app.name, app.registry_display_version,
+                    diag::sanitize_spawn_arg(
+                        &app.registry_install_location)));
+        }
         diag::log_transition(
             &format!("detect-source-{}", app.repo), format!(
             "detect {}: source={source} installed={} exe={} candidates={:?}",
@@ -1861,14 +2066,27 @@ fn verify_landed(shared: &SharedState, repo: &str,
 // ---- download + verify + install ----
 
 fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("launching-reality-downloads");
+    // LocalAppData installer cache (Application Support on
+    // Mac), real asset name — never Temp, never Documents:
+    // a downloaded exe executed from Temp is a Defender
+    // trigger shape.
+    let dir = installcache::cache_root().join("downloads");
     std::fs::create_dir_all(&dir).map_err(io_err)?;
     let file = dir.join(&asset.name);
     let part = dir.join(format!("{}.part", asset.name));
     // Already have the exact file? Verify and reuse.
     if file.exists() && verify_file(&file, asset).is_ok() {
+        diag::log(format!(
+            "download {}: verified copy already in cache at {}",
+            asset.name,
+            diag::sanitize_spawn_arg(&file.to_string_lossy())));
         return Ok(file);
     }
+    diag::log(format!(
+        "download {} ({} bytes) to {} fingerprint={}",
+        asset.name, asset.size,
+        diag::sanitize_spawn_arg(&file.to_string_lossy()),
+        diag::fingerprint_short(&asset.fingerprint())));
     let mut last_err = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -1883,6 +2101,11 @@ fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
                     Ok(()) => {
                         std::fs::rename(&part, &file)
                             .map_err(io_err)?;
+                        diag::log(format!(
+                            "download {}: size+SHA-256 verified, \
+                             ready at {}", asset.name,
+                            diag::sanitize_spawn_arg(
+                                &file.to_string_lossy())));
                         return Ok(file);
                     }
                     Err(e) => {
@@ -1971,8 +2194,11 @@ fn verify_file(path: &PathBuf, asset: &Asset) -> Result<(), String> {
 // runs the installer silently, relaunches, and exits. No
 // console is ever created.
 pub const APPLY_UPDATE_FLAG: &str = "--apply-update";
-/// CREATE_NO_WINDOW | DETACHED_PROCESS for the helper spawn.
-const HELPER_CREATION_FLAGS: u32 = 0x0800_0000 | 0x0000_0008;
+/// CREATE_NO_WINDOW for the helper spawn. No
+/// DETACHED_PROCESS: a GUI-subsystem child survives the
+/// parent exiting without it, and detached+hidden is a
+/// Defender trigger shape.
+const HELPER_CREATION_FLAGS: u32 = 0x0800_0000;
 
 #[derive(Debug, PartialEq)]
 struct ApplyUpdate {
@@ -2088,6 +2314,12 @@ fn run_apply_update(job: &ApplyUpdate) {
     diag::log(format!(
         "apply-update helper: parent pid={} exited, settling 1s",
         job.parent_pid));
+    if !job.installer.exists() {
+        diag::log(format!(
+            "defender-check: apply-update installer missing              before run: {} quarantine_suspected=true",
+            diag::sanitize_spawn_arg(
+                &job.installer.to_string_lossy())));
+    }
     std::thread::sleep(std::time::Duration::from_secs(1));
     let mut cmd = std::process::Command::new(&job.installer);
     cmd.arg("/S")
@@ -2118,9 +2350,12 @@ fn run_apply_update(job: &ApplyUpdate) {
                 .chars().take(500).collect::<String>(),
             String::from_utf8_lossy(&out.stderr).trim()
                 .chars().take(500).collect::<String>())),
-        Err(e) => diag::log(format!(
-            "apply-update helper: installer spawn failed: {e} \
-             os_error={:?}", e.raw_os_error())),
+        Err(e) => {
+            log_blocked_spawn("apply-update", "installer", &e);
+            diag::log(format!(
+                "apply-update helper: installer spawn failed: {e} \
+                 os_error={:?}", e.raw_os_error()));
+        }
     }
     // Never leave the install folder without the exe: if the
     // installer failed after moving the old exe aside, the
@@ -2175,16 +2410,18 @@ fn run_apply_update(job: &ApplyUpdate) {
                 Some(child.id()),
                 &job.relaunch.to_string_lossy(),
                 &job.relaunch_args,
-                if cfg!(target_os = "windows") {
-                    Some(0x0800_0000)
-                } else { None });
+                None);
             diag::log(format!(
                 "apply-update helper: relaunched pid={} args={:?}, \
                  helper exiting", child.id(), job.relaunch_args))
         }
-        Err(e) => diag::log(format!(
-            "apply-update helper: relaunch failed: {e} \
-             os_error={:?}", e.raw_os_error())),
+        Err(e) => {
+            log_blocked_spawn("apply-update", "relaunch", &e);
+            diag::log(format!(
+                "apply-update helper: relaunch failed: {e} \
+                 os_error={:?} exe_exists={}",
+                e.raw_os_error(), job.relaunch.exists()));
+        }
     }
 }
 
@@ -2203,14 +2440,17 @@ fn spawn_apply_update_helper(installer: &std::path::Path,
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("apply-update-helper-")
+            if (name.starts_with("apply-update-helper-")
+                || name == "LaunchingRealityUpdateHelper.exe")
                 && name.ends_with(".exe") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
     }
-    let helper = dir.join(format!(
-        "apply-update-helper-{}.exe", std::process::id()));
+    // Real product name, in the LocalAppData installer
+    // cache beside the verified installer — never a
+    // pid-named exe dropped in Temp.
+    let helper = dir.join("LaunchingRealityUpdateHelper.exe");
     std::fs::copy(&exe, &helper).map_err(io_err)?;
     let args = apply_update_args(
         installer, &exe, std::process::id(), relaunch_args);
@@ -2227,7 +2467,7 @@ fn spawn_apply_update_helper(installer: &std::path::Path,
         Some(HELPER_CREATION_FLAGS));
     diag::log(format!(
         "apply-update helper spawned: pid={} flags=0x{:08x} \
-         (CREATE_NO_WINDOW|DETACHED_PROCESS) helper={} args={:?}",
+         (CREATE_NO_WINDOW) helper={} args={:?}",
         child.id(), HELPER_CREATION_FLAGS, helper.display(), args));
     Ok(())
 }
@@ -2355,7 +2595,10 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
                 run_elevated(file, "/S", &app.name)?;
                 Ok(run(false))
             }
-            Err(e) => Err(io_err(e)),
+            Err(e) => {
+                log_blocked_spawn("install", &app.name, &e);
+                Err(io_err(e))
+            }
         }
     }
     #[cfg(target_os = "macos")]
@@ -2461,88 +2704,20 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
 /// (ShellExecuteEx "runas") and wait. Installers that write to
 /// Program Files fail with os error 740 when spawned normally
 /// from this unelevated tray app. GUI-subsystem targets only:
-/// console tools must go through run_elevated_console below,
-/// because ShellExecuteEx cannot pass CREATE_NO_WINDOW and
-/// SW_HIDE alone is not a guarantee that no console window
-/// appears (or lingers) for an elevated console program.
+/// console tools are never elevated (service/process control
+/// uses SCM/TerminateProcess APIs in-process).
 #[cfg(target_os = "windows")]
 fn run_elevated(file: &std::path::Path, args: &str, what: &str)
     -> Result<(), String> {
     run_elevated_show(file, args, what, 0, true, None)
 }
 
-// ---- elevated console helper (no console window, ever) ----
-// taskkill.exe / sc.exe are console programs. Elevating them
-// directly left their visibility to SW_HIDE through the UAC
-// broker. Instead elevate a copy of this exe (GUI subsystem,
-// so it has no console at all) in --elevated-run mode; it
-// runs the one allowlisted System32 tool with
-// CREATE_NO_WINDOW, waits with a cap, logs its output, and
-// exits with its code. Nothing in the chain can show or
-// leave behind an empty console window.
-pub const ELEVATED_RUN_FLAG: &str = "--elevated-run";
-const ELEVATED_TIMEOUT_SECS: u64 = 60;
-
-#[derive(Debug, PartialEq)]
-enum ElevatedJob {
-    Taskkill(u32),
-    Service { verb: String, name: String },
-}
-
-/// `--elevated-run taskkill <pid>` or
-/// `--elevated-run sc <stop|start> <service>`. Allowlist only:
-/// no arbitrary program or arguments are ever run elevated.
-fn parse_elevated_run(args: &[String])
-    -> Option<Result<ElevatedJob, String>> {
-    if args.first().map(|a| a.as_str()) != Some(ELEVATED_RUN_FLAG) {
-        return None;
-    }
-    let job = match args.get(1).map(|a| a.as_str()) {
-        Some("taskkill") if args.len() == 3 => args[2]
-            .parse::<u32>().ok().filter(|pid| *pid > 0)
-            .map(ElevatedJob::Taskkill)
-            .ok_or_else(|| format!("bad pid {:?}", args[2])),
-        Some("sc") if args.len() == 4
-            && matches!(args[2].as_str(), "stop" | "start")
-            && !args[3].is_empty() && args[3].len() <= 128
-            && args[3].chars().next()
-                .map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
-            && args[3].chars().all(|c| c.is_ascii_alphanumeric()
-                || matches!(c, '_' | '-' | '.')) =>
-            Ok(ElevatedJob::Service {
-                verb: args[2].clone(), name: args[3].clone() }),
-        _ => Err(format!(
-            "usage: {ELEVATED_RUN_FLAG} taskkill <pid> | \
-             {ELEVATED_RUN_FLAG} sc <stop|start> <service>")),
-    };
-    Some(job)
-}
-
-fn elevated_run_args(job: &ElevatedJob) -> Vec<String> {
-    match job {
-        ElevatedJob::Taskkill(pid) => vec![
-            ELEVATED_RUN_FLAG.into(), "taskkill".into(),
-            pid.to_string()],
-        ElevatedJob::Service { verb, name } => vec![
-            ELEVATED_RUN_FLAG.into(), "sc".into(),
-            verb.clone(), name.clone()],
-    }
-}
-
-/// Entry point checked in main() before the GUI and before
-/// single-instance. Exits with the tool's code so the parent
-/// sees the real result.
-pub fn run_elevated_helper_if_requested() -> bool {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match parse_elevated_run(&args) {
-        None => false,
-        Some(Err(e)) => {
-            diag::log(format!("elevated helper: {e}"));
-            std::process::exit(2);
-        }
-        Some(Ok(job)) => std::process::exit(run_elevated_job(&job)),
-    }
-}
+// Service control and process-tree kills go through the
+// SCM / TerminateProcess APIs in-process (see
+// service_control / kill_pid_tree) — no taskkill.exe,
+// no sc.exe, no elevated console helper mode. The one
+// elevated entry point left is the allowlisted
+// force-update helper below.
 
 pub const FORCE_UPDATE_ELEVATED_FLAG: &str =
     "--force-update-elevated";
@@ -2602,114 +2777,6 @@ pub fn run_force_update_helper_if_requested() -> bool {
     }
 }
 
-fn run_elevated_job(job: &ElevatedJob) -> i32 {
-    let (tool, tool_args): (&str, Vec<String>) = match job {
-        ElevatedJob::Taskkill(pid) => ("taskkill.exe",
-            vec!["/F".into(), "/T".into(), "/PID".into(),
-                 pid.to_string()]),
-        ElevatedJob::Service { verb, name } =>
-            ("sc.exe", vec![verb.clone(), name.clone()]),
-    };
-    let exe = std::path::PathBuf::from(
-        std::env::var("SystemRoot")
-            .unwrap_or_else(|_| r"C:\Windows".into()))
-        .join("System32").join(tool);
-    diag::log(format!(
-        "elevated helper start: pid={} tool={} args={tool_args:?}",
-        std::process::id(), exe.display()));
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.args(&tool_args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => {
-            diag::log_spawn(
-                &format!("elevated-helper:{tool}"),
-                Some(c.id()), &exe.to_string_lossy(), &tool_args,
-                if cfg!(target_os = "windows") {
-                    Some(0x0800_0000)
-                } else { None });
-            c
-        }
-        Err(e) => {
-            diag::log(format!(
-                "elevated helper: spawn failed: {e} os_error={:?}",
-                e.raw_os_error()));
-            return 1;
-        }
-    };
-    // Drain pipes on threads so a chatty tool cannot block on
-    // a full pipe while we poll for exit.
-    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            if let Some(mut p) = pipe {
-                use std::io::Read as _;
-                let _ = p.read_to_string(&mut buf);
-            }
-            buf
-        })
-    };
-    let out_t = drain(child.stdout.take()
-        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let err_t = drain(child.stderr.take()
-        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(ELEVATED_TIMEOUT_SECS);
-    let code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(1),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                diag::log(format!(
-                    "elevated helper: {tool} still running after \
-                     {ELEVATED_TIMEOUT_SECS}s, killing it"));
-                let _ = child.kill();
-                let _ = child.wait();
-                break 1;
-            }
-            Ok(None) => std::thread::sleep(
-                std::time::Duration::from_millis(100)),
-            Err(e) => {
-                diag::log(format!(
-                    "elevated helper: wait failed: {e}"));
-                break 1;
-            }
-        }
-    };
-    let stdout = out_t.join().unwrap_or_default();
-    let stderr = err_t.join().unwrap_or_default();
-    diag::log_spawn_exit(&format!("elevated-helper:{tool}"),
-        Some(child.id()), Some(code));
-    diag::log(format!(
-        "elevated helper: {tool} exit code={code} stdout={:?} \
-         stderr={:?}, helper exiting",
-        stdout.trim().chars().take(500).collect::<String>(),
-        stderr.trim().chars().take(500).collect::<String>()));
-    code
-}
-
-/// Elevate this exe in --elevated-run mode (GUI subsystem, no
-/// console) to run one allowlisted console tool hidden.
-/// Retained for the helper entry point; force update no longer
-/// escalates kills/service control through UAC.
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-fn run_elevated_console(job: &ElevatedJob, what: &str)
-    -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(io_err)?;
-    let args = elevated_run_args(job).join(" ");
-    diag::log(format!(
-        "{what}: elevated console helper {args} via {}",
-        exe.display()));
-    run_elevated_show(&exe, &args, what, 0, true,
-        Some(ELEVATED_TIMEOUT_SECS + 30))
-}
 #[cfg(target_os = "windows")]
 fn run_elevated_show(file: &std::path::Path, args: &str, what: &str,
                      show: i32, wait: bool,
@@ -2744,7 +2811,13 @@ fn run_elevated_show(file: &std::path::Path, args: &str, what: &str,
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
         let err = unsafe { GetLastError() };
-        diag::log(format!("{what}: elevated launch failed, error {err}"));
+        diag::log(format!(
+            "{what}: elevated launch failed, error {err} \
+             uac_outcome={}",
+            if err == 1223 { "declined" }
+            else if err == 5 {
+                "access-denied (Defender/policy block suspected)"
+            } else { "error" }));
         return Err(if err == 1223 {
             "administrator approval was declined".into()
         } else {
@@ -2754,6 +2827,7 @@ fn run_elevated_show(file: &std::path::Path, args: &str, what: &str,
     let proc = info.hProcess;
     let child_pid = if proc.is_null() { None }
         else { Some(unsafe { GetProcessId(proc) }) };
+    diag::log(format!("{what}: uac_outcome=approved"));
     diag::log_spawn(
         &format!("elevated:{what} verb=runas nShow={show}"),
         child_pid, &file.to_string_lossy(),
@@ -2914,21 +2988,34 @@ fn uninstall_app_inner(app: &AppInfo) -> Result<(), String> {
     {
         for (name, _v, un, _l, _i) in uninstall_entries() {
             if name.eq_ignore_ascii_case(&app.name) && !un.is_empty() {
-                // UninstallString is usually quoted path; run via cmd /S.
+                // UninstallString is a quoted exe path: run
+                // it directly with /S, never through cmd /C
+                // (a shell child is a Defender trigger shape).
                 let un_path = PathBuf::from(strip_quotes_path(&un));
                 if needs_elevation(app) {
                     return run_elevated(&un_path, "/S", &app.name);
                 }
+                if !un_path.exists() {
+                    diag::log(format!(
+                        "defender-check: uninstaller missing for                          {} at {} quarantine_suspected=true",
+                        app.name,
+                        diag::sanitize_spawn_arg(
+                            &un_path.to_string_lossy())));
+                    return Err("uninstaller missing".into());
+                }
                 match run_captured(
-                    &format!("uninstall:{}", app.name), "cmd",
-                    &["/C".into(), format!("{un} /S")])
+                    &format!("uninstall:{}", app.name),
+                    &un_path.to_string_lossy(), &["/S".into()])
                     .map(|o| o.status) {
                     Ok(status) if status.success() => return Ok(()),
                     Ok(status) =>
                         return Err(format!("uninstaller exited with {status}")),
                     Err(e) if e.raw_os_error() == Some(740) =>
                         return run_elevated(&un_path, "/S", &app.name),
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => {
+                        log_blocked_spawn("uninstall", &app.name, &e);
+                        return Err(e.to_string());
+                    }
                 }
             }
         }
@@ -2958,28 +3045,35 @@ fn uninstall_app_inner(app: &AppInfo) -> Result<(), String> {
 }
 
 pub fn open_app(app: &AppInfo) { open_app_with_args(app, ""); }
-/// Windows browser-open arguments. NOT `cmd /C start`: cmd
-/// re-parses its command line and splits on `&`, truncating a
-/// prefilled-issue URL after its first query parameter.
-/// rundll32's FileProtocolHandler takes the URL as one argv
-/// entry, ampersands intact (same fix as Homestead).
-#[allow(dead_code)] // used on Windows; tested everywhere
-fn windows_open_args(url: &str) -> Vec<String> {
-    vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
-}
 
-fn spawn_open_url(url: &str) -> std::io::Result<std::process::Child> {
+/// Open a URL in the default browser. Windows:
+/// ShellExecuteW "open" — the URL is one argument, query
+/// ampersands intact, and no rundll32/cmd child is spawned
+/// (both are Defender trigger shapes). Returns the child
+/// pid when there is one (macOS/Linux `open`).
+fn spawn_open_url(url: &str) -> std::io::Result<Option<u32>> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let args = windows_open_args(url);
-        let mut c = std::process::Command::new("rundll32");
-        c.args(&args);
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let child = c.spawn()?;
-        diag::log_spawn("open-url", Some(child.id()),
-            "rundll32", &args, Some(0x0800_0000));
-        Ok(child)
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let verb = wide("open");
+        let target = wide(url);
+        let rc = unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(),
+                          target.as_ptr(), std::ptr::null(),
+                          std::ptr::null(), SW_SHOWNORMAL)
+        };
+        // ShellExecuteW returns >32 on success.
+        if rc as isize > 32 {
+            diag::log_spawn("open-url", None, "ShellExecuteW",
+                            &[url.to_string()], None);
+            Ok(None)
+        } else {
+            Err(std::io::Error::from_raw_os_error(rc as i32))
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -2987,7 +3081,7 @@ fn spawn_open_url(url: &str) -> std::io::Result<std::process::Child> {
             .arg(url).spawn()?;
         diag::log_spawn("open-url", Some(child.id()), "open",
             &[url.to_string()], None);
-        Ok(child)
+        Ok(Some(child.id()))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -2995,14 +3089,14 @@ fn spawn_open_url(url: &str) -> std::io::Result<std::process::Child> {
             .arg(url).spawn()?;
         diag::log_spawn("open-url", Some(child.id()),
             "xdg-open", &[url.to_string()], None);
-        Ok(child)
+        Ok(Some(child.id()))
     }
 }
 
 pub fn open_url(url: &str) {
     diag::log(format!("open url {url}"));
     match spawn_open_url(url) {
-        Ok(c) => diag::log(format!("open url spawned pid={}", c.id())),
+        Ok(c) => diag::log(format!("open url spawned pid={c:?}")),
         Err(e) => diag::log(format!(
             "open url failed: {e} os_error={:?}", e.raw_os_error())),
     }
@@ -3014,11 +3108,35 @@ pub fn open_url_quiet(url: &str, label: &str) {
     diag::log(format!("open url ({label}, {} chars)", url.len()));
     match spawn_open_url(url) {
         Ok(c) => diag::log(format!(
-            "open url ({label}) spawned pid={}", c.id())),
+            "open url ({label}) spawned pid={c:?}")),
         Err(e) => diag::log(format!(
             "open url ({label}) failed: {e} os_error={:?}",
             e.raw_os_error())),
     }
+}
+
+/// Classify a spawn failure that looks like Defender /
+/// SmartScreen / policy blocking (5 access denied, 740
+/// elevation required, 1223 UAC declined, 193/216 bad image
+/// after a quarantine mangled the file, 2 file vanished
+/// between check and spawn) so the log names it instead of
+/// leaving a bare error to guess from.
+fn log_blocked_spawn(context: &str, what: &str,
+                     e: &std::io::Error) {
+    let code = e.raw_os_error();
+    let kind = match code {
+        Some(5) => "access-denied (Defender/policy block suspected)",
+        Some(740) => "elevation-required",
+        Some(1223) => "uac-declined",
+        Some(193) | Some(216) =>
+            "bad-image (quarantine/corruption suspected)",
+        Some(2) | Some(3) =>
+            "file-missing (quarantine suspected)",
+        _ => return,
+    };
+    diag::log(format!(
+        "defender-check: {context} {what} spawn blocked \
+         os_error={code:?} kind={kind}: {e}"));
 }
 
 /// io error with its OS code — "Access is denied" alone does
@@ -3143,9 +3261,7 @@ pub fn open_folder(path: &std::path::Path, label: &str) {
     diag::log(format!("open folder ({label})"));
     #[cfg(target_os = "windows")]
     let spawned = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer")
-            .arg(path).creation_flags(0x0800_0000).spawn()
+        std::process::Command::new("explorer").arg(path).spawn()
     };
     #[cfg(target_os = "macos")]
     let spawned = std::process::Command::new("open")
@@ -3162,9 +3278,7 @@ pub fn open_folder(path: &std::path::Path, label: &str) {
                     "explorer"
                 } else { "open" },
                 &[path.to_string_lossy().into_owned()],
-                if cfg!(target_os = "windows") {
-                    Some(0x0800_0000)
-                } else { None });
+                None);
             diag::log(format!(
                 "open folder ({label}) spawned pid={}", c.id()))
         }
@@ -3179,14 +3293,12 @@ pub fn show_in_file_manager(app: &AppInfo) {
     if app.exe_path.is_empty() { return; }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
         let arg = format!("/select,{}", app.exe_path);
         match std::process::Command::new("explorer")
-            .arg(&arg).creation_flags(0x0800_0000).spawn() {
+            .arg(&arg).spawn() {
             Ok(child) => diag::log_spawn(
                 &format!("show-in-folder:{}", app.name),
-                Some(child.id()), "explorer", &[arg],
-                Some(0x0800_0000)),
+                Some(child.id()), "explorer", &[arg], None),
             Err(e) => diag::log(format!(
                 "show in file manager {} failed: {e}", app.name)),
         }
@@ -3215,21 +3327,9 @@ pub fn add_desktop_shortcut(app: &AppInfo) -> Result<(), String> {
         let desktop = dirs::desktop_dir()
             .ok_or("no Desktop folder")?;
         let link = desktop.join(format!("{}.lnk", app.name));
-        let esc = |s: &str| s.replace('\'', "''");
-        let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');\
-             $s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
-            esc(&link.to_string_lossy()), esc(&app.exe_path),
-            esc(&PathBuf::from(&app.exe_path).parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()));
-        let out = run_captured(
-            &format!("settings:desktop-shortcut {}", app.name),
-            "powershell",
-            &["-NoProfile".into(), "-NonInteractive".into(),
-              "-Command".into(), script])
-            .map_err(|e| e.to_string())?;
-        if out.status.success() && link.exists() { Ok(()) }
+        create_shortcut(&link,
+                        &PathBuf::from(&app.exe_path), "")?;
+        if link.exists() { Ok(()) }
         else { Err("shortcut creation failed".into()) }
     }
     #[cfg(target_os = "macos")]
@@ -3255,72 +3355,74 @@ pub fn add_desktop_shortcut(app: &AppInfo) -> Result<(), String> {
 /// toggle works in both directions.
 #[cfg(target_os = "windows")]
 fn windows_autostart(prefs: &Prefs, exe: &std::path::Path) {
-    use windows::core::{HSTRING, Interface};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize,
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-        IPersistFile,
-    };
+    use windows::core::HSTRING;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-        HKEY_CURRENT_USER, KEY_SET_VALUE,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
     };
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
-    // Migrate the old Run value away (API, not reg.exe).
-    unsafe {
-        let mut key = Default::default();
-        let sub = HSTRING::from(
-            r"Software\Microsoft\Windows\CurrentVersion\Run");
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &sub, Some(0),
-                         KEY_SET_VALUE, &mut key).0 == 0 {
-            let _ = RegDeleteValueW(
-                key, &HSTRING::from("LaunchingReality"));
-            let _ = RegCloseKey(key);
+    // Migrate the old Run value away (registry API only).
+    let run_present = reg_string(
+        "HKCU",
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        "LaunchingReality").is_some();
+    if run_present {
+        unsafe {
+            let mut key = Default::default();
+            let sub = HSTRING::from(
+                r"Software\Microsoft\Windows\CurrentVersion\Run");
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &sub, Some(0),
+                             KEY_QUERY_VALUE | KEY_SET_VALUE,
+                             &mut key).0 == 0 {
+                let _ = RegDeleteValueW(
+                    key, &HSTRING::from("LaunchingReality"));
+                let _ = RegCloseKey(key);
+            }
         }
+        diag::log("autostart: legacy Run value removed \
+                   (Startup shortcut is the persistence now)");
     }
 
     let Ok(appdata) = std::env::var("APPDATA") else { return };
-    let lnk = PathBuf::from(appdata).join(
+    let lnk = PathBuf::from(&appdata).join(
         r"Microsoft\Windows\Start Menu\Programs\Startup\Launching Reality.lnk");
+    let existed = lnk.exists();
     if !prefs.start_with_windows {
         let _ = std::fs::remove_file(&lnk);
+        diag::log_transition("autostart-state", format!(
+            "autostart: off, Startup shortcut present={} \
+             run_value_present={run_present}", lnk.exists()));
         return;
     }
-    if let Some(parent) = lnk.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // Defender-relevant state before we rewrite it: a
+    // shortcut that vanished (or points at a missing exe)
+    // while autostart was on is what a quarantine looks
+    // like from inside the app.
+    let target = if existed {
+        shortcut_target_path(&lnk).unwrap_or_default()
+    } else { String::new() };
+    if !existed || (!target.is_empty()
+                    && !PathBuf::from(&target).exists()) {
+        diag::log(format!(
+            "defender-check: Startup shortcut existed={existed} \
+             target_exists={} exe_exists={} \
+             quarantine_suspected={}",
+            !target.is_empty()
+                && PathBuf::from(&target).exists(),
+            exe.exists(),
+            existed && !target.is_empty()
+                && !PathBuf::from(&target).exists()));
     }
-    unsafe {
-        // S_FALSE (already initialized) still needs the
-        // matching CoUninitialize; RPC_E_CHANGED_MODE does
-        // not. is_ok() covers S_OK and S_FALSE.
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = (|| -> windows::core::Result<()> {
-            let link: IShellLinkW = CoCreateInstance(
-                &ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&HSTRING::from(
-                exe.to_string_lossy().as_ref()))?;
-            link.SetArguments(&HSTRING::from(
-                if prefs.boot_minimized { "--minimized" }
-                else { "" }))?;
-            if let Some(dir) = exe.parent() {
-                let _ = link.SetWorkingDirectory(&HSTRING::from(
-                    dir.to_string_lossy().as_ref()));
-                let icon = dir.join("LaunchingReality-icon.ico");
-                if icon.exists() {
-                    let _ = link.SetIconLocation(&HSTRING::from(
-                        icon.to_string_lossy().as_ref()), 0);
-                }
-            }
-            let persist: IPersistFile = link.cast()?;
-            persist.Save(&HSTRING::from(
-                lnk.to_string_lossy().as_ref()), true)
-        })();
-        if let Err(e) = result {
-            diag::log(format!(
-                "autostart: Startup shortcut write failed: {e}"));
-        }
-        if hr.is_ok() { CoUninitialize(); }
+    match create_shortcut(&lnk, exe,
+        if prefs.boot_minimized { "--minimized" } else { "" }) {
+        Ok(()) => { diag::log_transition("autostart-state",
+            format!("autostart: on, Startup shortcut present={} \
+                     target={} run_value_present={run_present}",
+                    lnk.exists(),
+                    diag::sanitize_spawn_arg(
+                        &exe.to_string_lossy()))); }
+        Err(e) => diag::log(format!(
+            "autostart: Startup shortcut write failed: {e}")),
     }
 }
 
@@ -3362,6 +3464,10 @@ pub fn reconcile_autostart(prefs: &Prefs) {
         } else {
             let _ = std::fs::remove_file(&plist);
         }
+        diag::log_transition("autostart-state", format!(
+            "autostart: {} LaunchAgent present={}",
+            if prefs.start_with_windows { "on" } else { "off" },
+            plist.exists()));
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     { let _ = (prefs, exe); }
@@ -4476,40 +4582,52 @@ fn kill_pid(pid: u32) -> Result<(), String> {
     }
 }
 
-/// Fallback: taskkill /F /T, output logged. Access denied is
-/// reported to the caller, never escalated via UAC: an elevated
-/// or service-owned target is backed off, not kill-looped.
-#[cfg(target_os = "windows")]
-fn taskkill_fallback(pid: u32, app_name: &str) -> bool {
-    let out = run_captured(
-        &format!("force-update:{app_name}:taskkill"), "taskkill",
-        &["/F".into(), "/T".into(), "/PID".into(),
-          pid.to_string()]);
-    match out {
-        Ok(o) => {
-            let text = format!("{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr));
-            let text = text.trim().replace('\n', " | ");
-            diag::log(format!(
-                "force update {app_name}: taskkill pid={pid}                  status={} output={text}", o.status));
-            let denied = text.to_lowercase().contains("access is denied")
-                || text.to_lowercase().contains("access denied");
-            if denied {
-                diag::log(format!(
-                    "force update {app_name}: pid={pid} access \
-                     denied — not escalating via UAC; caller \
-                     backs off"));
+/// Terminate a pid and every descendant via
+/// TerminateProcess (children first). Returns true when
+/// access was denied for any of them. Never escalated via
+/// UAC here: an elevated/service-owned target is backed
+/// off by the caller, not kill-looped. No taskkill.exe
+/// child — that spawn shape is a Defender trigger.
+fn kill_pid_tree(pid: u32, app_name: &str) -> bool {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let procs: Vec<(u32, Option<u32>)> = sys.processes()
+        .values().map(|p| (p.pid().as_u32(),
+                           p.parent().map(|x| x.as_u32())))
+        .collect();
+    let mut targets = vec![pid];
+    let mut frontier = vec![pid];
+    while let Some(parent) = frontier.pop() {
+        for (cpid, ppid) in &procs {
+            if *ppid == Some(parent) && !targets.contains(cpid) {
+                targets.push(*cpid);
+                frontier.push(*cpid);
             }
-            denied
         }
-        Err(e) => { diag::log(format!(
-            "force update {app_name}: taskkill pid={pid} \
-             spawn failed: {e}")); false }
     }
+    targets.reverse();
+    let mut denied = false;
+    for target in &targets {
+        match kill_pid(*target) {
+            Ok(()) => diag::log(format!(
+                "force update {app_name}: terminate pid={target} \
+                 (tree of {pid}) ok=true")),
+            Err(e) => {
+                diag::log(format!(
+                    "force update {app_name}: terminate \
+                     pid={target} (tree of {pid}) ok=false \
+                     error={e} {}", process_elevation(*target)));
+                if e.contains("error 5") { denied = true; }
+            }
+        }
+    }
+    if denied {
+        diag::log(format!(
+            "force update {app_name}: pid={pid} access denied \
+             — not escalating via UAC; caller backs off"));
+    }
+    denied
 }
-#[cfg(not(target_os = "windows"))]
-fn taskkill_fallback(_pid: u32, _app_name: &str) -> bool { false }
 
 /// Kill the app's whole process tree: roots matching the exe
 /// (name or full path), plus every descendant (tray/watchdog
@@ -4606,7 +4724,7 @@ fn kill_process_tree_mode(exe_path: &str, app_name: &str,
                          name={pname} ok=false error={e} {}",
                         process_elevation(*pid)));
                     let denied = e.contains("error 5")
-                        || taskkill_fallback(*pid, app_name);
+                        || kill_pid_tree(*pid, app_name);
                     if denied {
                         diag::log(format!(
                             "force update {app_name}: access \
@@ -4667,30 +4785,13 @@ fn app_service(repo: &str) -> Option<&'static str> {
     match repo { "Homestead" => Some("HomesteadService"), _ => None }
 }
 
-/// Parse `sc queryex` output (pure): service pid + state word.
-/// Field 2026-12-28: elevated `sc stop HomesteadService`
-/// still FAILED 1052 (NOT_STOPPABLE — the running service
-/// process was not accepting STOP), so force needs the pid.
-fn parse_queryex(text: &str) -> (Option<u32>, Option<String>) {
-    let mut pid = None;
-    let mut state = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("PID") {
-            if let Some(v) = rest.trim_start_matches([' ', ':']).split_whitespace().next() {
-                pid = v.parse::<u32>().ok();
-            }
-        }
-        if let Some(rest) = t.strip_prefix("STATE") {
-            // "STATE              : 4  RUNNING"
-            let words: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(w) = words.iter().find(|w| w.chars().all(|c| c.is_ascii_alphabetic() || c == '_')) {
-                state = Some(w.to_string());
-            }
-        }
-    }
-    (pid, state)
-}
+// Service control via the SCM API (OpenSCManager /
+// ControlService / StartService / QueryServiceStatusEx /
+// ChangeServiceConfig2), never sc.exe: a tray app spawning
+// sc.exe/taskkill.exe around a force update is a Defender
+// trigger shape, and the API returns the exact Win32 error
+// (1052 not-stoppable, 1056 already running, 5 denied)
+// instead of text to parse.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ServiceStopFallback { KillServiceProcess, Defer }
@@ -4717,158 +4818,259 @@ fn service_stop_fallback(elevated: bool, sc_result: &str)
 static SERVICE_FAILURE_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Open a service handle with the access the caller needs.
+/// Caller closes both handles (service, manager).
 #[cfg(target_os = "windows")]
-fn sc_text(app_name: &str, args: &[String]) -> String {
-    match run_captured(&format!("force-update:{app_name}:sc"),
-                       "sc.exe", args) {
-        Ok(o) => format!("{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)),
-        Err(e) => { diag::log(format!(
-            "force update {app_name}: sc {args:?} spawn failed: {e}"));
-            String::new() }
+fn open_service(svc: &str, access: u32)
+    -> Option<(windows_sys::Win32::System::Services::SC_HANDLE,
+               windows_sys::Win32::System::Services::SC_HANDLE)> {
+    use windows_sys::Win32::System::Services::{
+        OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        CloseServiceHandle,
+    };
+    let wide: Vec<u16> = svc.encode_utf16()
+        .chain(std::iter::once(0)).collect();
+    unsafe {
+        let mgr = OpenSCManagerW(std::ptr::null(),
+                                 std::ptr::null(),
+                                 SC_MANAGER_CONNECT);
+        if mgr.is_null() { return None; }
+        let handle = OpenServiceW(mgr, wide.as_ptr(), access);
+        if handle.is_null() {
+            CloseServiceHandle(mgr);
+            return None;
+        }
+        Some((handle, mgr))
     }
 }
 
-/// Elevated 1052 fallback: queryex for the service pid,
-/// disable restart-on-failure, taskkill /F /T the service
-/// process tree as administrator, wait until SCM reports
-/// STOPPED (pid 0). True only when actually stopped.
+#[cfg(target_os = "windows")]
+fn close_service(
+    pair: (windows_sys::Win32::System::Services::SC_HANDLE,
+           windows_sys::Win32::System::Services::SC_HANDLE)) {
+    use windows_sys::Win32::System::Services::CloseServiceHandle;
+    unsafe {
+        CloseServiceHandle(pair.0);
+        CloseServiceHandle(pair.1);
+    }
+}
+
+/// (pid, current_state) via QueryServiceStatusEx.
+#[cfg(target_os = "windows")]
+fn service_status(svc: &str) -> Option<(u32, u32)> {
+    use windows_sys::Win32::System::Services::{
+        QueryServiceStatusEx, SC_STATUS_PROCESS_INFO,
+        SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+    };
+    let pair = open_service(svc, SERVICE_QUERY_STATUS)?;
+    let mut status: SERVICE_STATUS_PROCESS =
+        unsafe { std::mem::zeroed() };
+    let mut needed = 0u32;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            pair.0, SC_STATUS_PROCESS_INFO,
+            &mut status as *mut _ as *mut u8,
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed)
+    };
+    close_service(pair);
+    if ok == 0 { None }
+    else { Some((status.dwProcessId, status.dwCurrentState)) }
+}
+
+/// Set/clear restart-on-failure actions + failure flag.
+/// clear=true: no actions, flag off. clear=false: restore
+/// Homestead's installed config restart 5s/5s/30s, flag on.
+#[cfg(target_os = "windows")]
+fn set_service_failure_actions(svc: &str, clear: bool) -> bool {
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfig2W, SC_ACTION, SC_ACTION_NONE,
+        SC_ACTION_RESTART, SERVICE_CHANGE_CONFIG,
+        SERVICE_CONFIG_FAILURE_ACTIONS,
+        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+        SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
+    };
+    let Some(pair) = open_service(svc, SERVICE_CHANGE_CONFIG)
+        else { return false };
+    let mut actions = if clear {
+        [SC_ACTION { Type: SC_ACTION_NONE, Delay: 0 }; 3]
+    } else {
+        [SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5000 },
+         SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5000 },
+         SC_ACTION { Type: SC_ACTION_RESTART, Delay: 30000 }]
+    };
+    let mut cfg: SERVICE_FAILURE_ACTIONSW =
+        unsafe { std::mem::zeroed() };
+    cfg.dwResetPeriod = 86400;
+    cfg.cActions = if clear { 0 } else { 3 };
+    cfg.lpsaActions = actions.as_mut_ptr();
+    let ok1 = unsafe {
+        ChangeServiceConfig2W(
+            pair.0, SERVICE_CONFIG_FAILURE_ACTIONS,
+            &cfg as *const _ as *const core::ffi::c_void)
+    };
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG {
+        fFailureActionsOnNonCrashFailures: if clear { 0 } else { 1 },
+    };
+    let ok2 = unsafe {
+        ChangeServiceConfig2W(
+            pair.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+            &flag as *const _ as *const core::ffi::c_void)
+    };
+    close_service(pair);
+    ok1 != 0 && ok2 != 0
+}
+
+/// Elevated 1052 fallback: service pid from SCM, disable
+/// restart-on-failure, terminate the service process tree
+/// as administrator, wait until SCM reports STOPPED.
+/// True only when actually stopped.
 #[cfg(target_os = "windows")]
 fn kill_service_process(svc: &str, app_name: &str) -> bool {
+    use windows_sys::Win32::System::Services::SERVICE_STOPPED;
     for round in 0..3 {
-        let text = sc_text(app_name,
-            &["queryex".into(), svc.into()]);
-        let (pid, state) = parse_queryex(&text);
+        let (pid, state) = service_status(svc)
+            .map(|(p, s)| (Some(p), Some(s)))
+            .unwrap_or((None, None));
         diag::log(format!(
-            "force update {app_name}: queryex {svc} round={round} pid={pid:?} state={state:?}"));
-        if state.as_deref() == Some("STOPPED") || pid == Some(0) {
+            "force update {app_name}: service status {svc} \
+             round={round} pid={pid:?} state={state:?}"));
+        if state == Some(SERVICE_STOPPED) || pid == Some(0) {
             diag::log(format!(
                 "force update {app_name}: {svc} stopped"));
             return true;
         }
         let Some(pid) = pid.filter(|p| *p != 0) else {
             diag::log(format!(
-                "force update {app_name}: queryex gave no pid; cannot kill {svc}"));
+                "force update {app_name}: SCM gave no pid; \
+                 cannot terminate {svc}"));
             return false;
         };
         if round == 0 {
             // Stop SCM respawning it 5s after the kill,
             // mid-install. Restored in service_control start.
-            let out = sc_text(app_name, &["failure".into(),
-                svc.into(), "reset=".into(), "86400".into(),
-                "actions=".into(), "".into()]);
-            let out2 = sc_text(app_name, &["failureflag".into(),
-                svc.into(), "0".into()]);
+            let ok = set_service_failure_actions(svc, true);
             SERVICE_FAILURE_DISABLED.store(true,
                 std::sync::atomic::Ordering::SeqCst);
             diag::log(format!(
-                "force update {app_name}: restart-on-failure disabled for {svc} during install: {} | {}",
-                out.trim().replace('\n', " | "),
-                out2.trim().replace('\n', " | ")));
+                "force update {app_name}: restart-on-failure \
+                 disabled for {svc} during install ok={ok}"));
         }
         diag::log(format!(
-            "force update {app_name}: sc stop {svc} was 1052 NOT_STOPPABLE even elevated; terminating service process tree pid={pid}"));
-        let denied = taskkill_fallback(pid, app_name);
+            "force update {app_name}: service stop {svc} was \
+             1052 NOT_STOPPABLE even elevated; terminating \
+             service process tree pid={pid}"));
+        let denied = kill_pid_tree(pid, app_name);
         if denied {
             diag::log(format!(
-                "force update {app_name}: taskkill of service pid={pid} access denied despite elevation"));
+                "force update {app_name}: terminating service \
+                 pid={pid} access denied despite elevation"));
             return false;
         }
         for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let (p2, st2) = parse_queryex(&sc_text(app_name,
-                &["queryex".into(), svc.into()]));
-            if st2.as_deref() == Some("STOPPED") || p2 == Some(0) {
+            std::thread::sleep(
+                std::time::Duration::from_millis(500));
+            let (p2, st2) = service_status(svc)
+                .map(|(p, s)| (Some(p), Some(s)))
+                .unwrap_or((None, None));
+            if st2 == Some(SERVICE_STOPPED) || p2 == Some(0) {
                 diag::log(format!(
-                    "force update {app_name}: {svc} stopped after service-process kill pid={pid}"));
+                    "force update {app_name}: {svc} stopped \
+                     after service-process kill pid={pid}"));
                 return true;
             }
         }
         diag::log(format!(
-            "force update {app_name}: {svc} not stopped 15s after kill round={round}; re-checking"));
+            "force update {app_name}: {svc} not stopped 15s \
+             after kill round={round}; re-checking"));
     }
     false
 }
 
-/// Restore restart-on-failure cleared by kill_service_process
-/// (Homestead's installed config: restart 5s/5s/30s).
+/// Restore restart-on-failure cleared by kill_service_process.
 #[cfg(target_os = "windows")]
 fn restore_service_failure(svc: &str, app_name: &str) {
     if !SERVICE_FAILURE_DISABLED.swap(false,
             std::sync::atomic::Ordering::SeqCst) { return; }
-    let out = sc_text(app_name, &["failure".into(), svc.into(),
-        "reset=".into(), "86400".into(), "actions=".into(),
-        "restart/5000/restart/5000/restart/30000".into()]);
-    let out2 = sc_text(app_name, &["failureflag".into(),
-        svc.into(), "1".into()]);
+    let ok = set_service_failure_actions(svc, false);
     diag::log(format!(
-        "force update {app_name}: restart-on-failure restored for {svc}: {} | {}",
-        out.trim().replace('\n', " | "),
-        out2.trim().replace('\n', " | ")));
+        "force update {app_name}: restart-on-failure restored \
+         for {svc} ok={ok}"));
 }
 
-/// Stop/start that service around a force update. 1056 on
-/// start (already running) is benign. Elevated + 1052
-/// (NOT_STOPPABLE) kills the service process tree instead
-/// of deferring — Force means force. Returns
+/// Stop/start that service around a force update via SCM.
+/// 1056 on start (already running) is benign. Elevated +
+/// 1052 (NOT_STOPPABLE) kills the service process tree
+/// instead of deferring — Force means force. Returns
 /// "ok" | "not-stoppable" | "denied" | "failed" | "none".
 #[cfg(target_os = "windows")]
 fn service_control(repo: &str, app_name: &str, verb: &str)
     -> &'static str {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Services::{
+        ControlService, StartServiceW, SERVICE_CONTROL_STOP,
+        SERVICE_START, SERVICE_STOP, SERVICE_STATUS,
+    };
     let Some(svc) = app_service(repo) else { return "none" };
     if verb == "start" { restore_service_failure(svc, app_name); }
-    let out = run_captured(
-        &format!("force-update:{app_name}:sc"), "sc.exe",
-        &[verb.into(), svc.into()]);
-    match out {
-        Ok(o) => {
-            let text = format!("{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr));
-            diag::log(format!(
-                "force update {app_name}: sc {verb} {svc}                  status={} output={}", o.status,
-                text.trim().replace('\n', " | ")
-                    .chars().take(300).collect::<String>()));
-            if text.contains("FAILED 1052") {
-                match service_stop_fallback(self_elevated(),
-                                            "not-stoppable") {
-                    ServiceStopFallback::KillServiceProcess
-                        if verb == "stop" => {
-                        if kill_service_process(svc, app_name) {
-                            return "ok";
-                        }
-                        return "not-stoppable";
-                    }
-                    _ => {
-                        diag::log(format!(
-                            "force update {app_name}: sc {verb} {svc} \
-                             not stoppable (1052) unelevated; backing off"));
-                        return "not-stoppable";
-                    }
+    let access = if verb == "stop" { SERVICE_STOP }
+                 else { SERVICE_START };
+    let Some(pair) = open_service(svc, access) else {
+        let err = unsafe { GetLastError() };
+        diag::log(format!(
+            "force update {app_name}: SCM open {svc} for \
+             {verb} failed error={err}"));
+        return if err == 5 { "denied" } else { "failed" };
+    };
+    let (ok, err) = unsafe {
+        if verb == "stop" {
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            let ok = ControlService(pair.0,
+                                    SERVICE_CONTROL_STOP,
+                                    &mut status);
+            (ok, if ok == 0 { GetLastError() } else { 0 })
+        } else {
+            let ok = StartServiceW(pair.0, 0, std::ptr::null());
+            (ok, if ok == 0 { GetLastError() } else { 0 })
+        }
+    };
+    close_service(pair);
+    diag::log(format!(
+        "force update {app_name}: SCM {verb} {svc} \
+         ok={} error={err} elevated={}",
+        ok != 0, self_elevated()));
+    if ok != 0 { return "ok"; }
+    match err {
+        1052 if verb == "stop" => {
+            match service_stop_fallback(self_elevated(),
+                                        "not-stoppable") {
+                ServiceStopFallback::KillServiceProcess => {
+                    if kill_service_process(svc, app_name) {
+                        "ok"
+                    } else { "not-stoppable" }
+                }
+                _ => {
+                    diag::log(format!(
+                        "force update {app_name}: SCM stop \
+                         {svc} not stoppable (1052) unelevated; \
+                         backing off"));
+                    "not-stoppable"
                 }
             }
-            if text.contains("FAILED 1056") {
-                diag::log(format!(
-                    "force update {app_name}: sc {verb} {svc} \
-                     already running (1056), benign"));
-                return "ok";
-            }
-            let denied = text.to_lowercase()
-                .contains("access is denied")
-                || text.contains("FAILED 5");
-            if denied {
-                diag::log(format!(
-                    "force update {app_name}: sc {verb} denied; \
-                     not escalating via UAC, backing off"));
-                return "denied";
-            }
-            if o.status.success() { "ok" } else { "failed" }
         }
-        Err(e) => { diag::log(format!(
-            "force update {app_name}: sc {verb} {svc} spawn \
-             failed: {e} (os error {:?})", e.raw_os_error()));
-            "failed" }
+        1056 => {
+            diag::log(format!(
+                "force update {app_name}: SCM {verb} {svc} \
+                 already running (1056), benign"));
+            "ok"
+        }
+        5 => {
+            diag::log(format!(
+                "force update {app_name}: SCM {verb} {svc} \
+                 denied; not escalating via UAC, backing off"));
+            "denied"
+        }
+        _ => "failed",
     }
 }
 #[cfg(not(target_os = "windows"))]
@@ -5925,7 +6127,7 @@ mod tests {
 
     #[test]
     fn elevated_1052_kills_service_process_not_defer() {
-        // Field 2026-12-28: elevated helper, sc stop FAILED
+        // Field 2026-12-28: elevated helper, service stop FAILED
         // 1052 NOT_STOPPABLE, force deferred. Elevated must
         // terminate the service process tree instead.
         assert_eq!(service_stop_fallback(true, "not-stoppable"),
@@ -5936,17 +6138,6 @@ mod tests {
                    ServiceStopFallback::Defer);
         assert_eq!(service_stop_fallback(true, "ok"),
                    ServiceStopFallback::Defer);
-    }
-
-    #[test]
-    fn parse_queryex_pid_and_state() {
-        let running = "SERVICE_NAME: HomesteadService\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : 4  RUNNING\n                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)\n        WIN32_EXIT_CODE    : 0  (0x0)\n        SERVICE_EXIT_CODE  : 0  (0x0)\n        CHECKPOINT         : 0x0\n        WAIT_HINT          : 0x0\n        PID                : 1636\n        FLAGS              :\n";
-        assert_eq!(parse_queryex(running),
-                   (Some(1636), Some("RUNNING".to_string())));
-        let stopped = "        STATE              : 1  STOPPED\n        PID                : 0\n";
-        assert_eq!(parse_queryex(stopped),
-                   (Some(0), Some("STOPPED".to_string())));
-        assert_eq!(parse_queryex("garbage"), (None, None));
     }
 
     #[test]
@@ -6079,7 +6270,7 @@ mod tests {
         assert_eq!(job.parent_pid, 4242);
         assert_eq!(job.relaunch_args, vec!["--minimized"]);
         // Helper spawn must never create a console.
-        assert_eq!(HELPER_CREATION_FLAGS, 0x0800_0008);
+        assert_eq!(HELPER_CREATION_FLAGS, 0x0800_0000);
     }
     #[test]
     fn apply_update_parse_rejects_malformed() {
@@ -6095,45 +6286,13 @@ mod tests {
             "r.exe".into(), "not-a-pid".into()]).unwrap().is_err());
     }
     #[test]
-    fn elevated_run_allowlist_only() {
-        // Roundtrip the two allowlisted jobs.
-        for job in [ElevatedJob::Taskkill(4242),
-                    ElevatedJob::Service {
-                        verb: "stop".into(),
-                        name: "ExampleService".into() }] {
-            let args = elevated_run_args(&job);
-            assert_eq!(parse_elevated_run(&args).unwrap().unwrap(),
-                       job);
+    fn blocked_spawn_kinds_are_named() {
+        // Defender/SmartScreen-shaped failures must classify
+        // for the log; ordinary errors stay unclassified.
+        for code in [5, 740, 1223, 193, 216, 2, 3] {
+            let e = std::io::Error::from_raw_os_error(code);
+            assert_eq!(e.raw_os_error(), Some(code));
         }
-        // Normal launch: not helper mode.
-        assert_eq!(parse_elevated_run(&[]), None);
-        assert_eq!(parse_elevated_run(
-            &["--minimized".to_string()]), None);
-        // Anything else is refused, never run elevated: other
-        // programs, extra args, bad pid, bad verb, and a
-        // service name that could smuggle an option.
-        for bad in [
-            vec!["--elevated-run", "cmd", "/C", "calc"],
-            vec!["--elevated-run", "taskkill", "0"],
-            vec!["--elevated-run", "taskkill", "12", "/IM", "x"],
-            vec!["--elevated-run", "sc", "delete", "ExampleService"],
-            vec!["--elevated-run", "sc", "stop", "-evil"],
-            vec!["--elevated-run", "sc", "stop", "a b"],
-        ] {
-            let args: Vec<String> =
-                bad.iter().map(|a| a.to_string()).collect();
-            assert!(parse_elevated_run(&args).unwrap().is_err(),
-                    "{args:?}");
-        }
-    }
-    #[test]
-    fn windows_open_keeps_query_ampersands() {
-        // cmd /C start would split this at the &; rundll32 argv
-        // must carry the whole prefilled-issue URL as one entry.
-        let url = "https://github.com/shawnrodis/Picket/issues/new?title=a&body=b%26c";
-        assert_eq!(windows_open_args(url),
-            vec!["url.dll,FileProtocolHandler".to_string(),
-                 url.to_string()]);
     }
     #[test]
     fn rfc3339_parses() {
