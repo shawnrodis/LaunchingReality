@@ -53,15 +53,84 @@ pub fn rotate_log_if_needed(path: &PathBuf, max_bytes: u64) {
 
 pub fn log(msg: impl AsRef<str>) {
     if !enabled() { return; }
-    let _guard = LOCK.lock();
-    let _ = std::fs::create_dir_all(app_dir());
-    let path = log_path();
-    rotate_log_if_needed(&path, 1024 * 1024);
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{secs}] {}", msg.as_ref());
+    {
+        let _guard = LOCK.lock();
+        let _ = std::fs::create_dir_all(app_dir());
+        let path = log_path();
+        rotate_log_if_needed(&path, 1024 * 1024);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "[{secs}] {}", msg.as_ref());
+        }
     }
+    // Downloads diagnostic copy on the events Shawn needs to
+    // upload: quarantine suspected, blocked spawns, update
+    // failures. Deduped per reason per session, pruned to
+    // the newest 10, sanitized log tail only.
+    let m = msg.as_ref();
+    let reason = if m.contains("quarantine_suspected=true") {
+        Some("quarantine-suspected")
+    } else if m.contains("blocked_suspected=true") {
+        Some("blocked-spawn")
+    } else if m.contains("update failed") || m.contains("install failed")
+        || m.contains("relaunch failed") {
+        Some("update-failure")
+    } else { None };
+    if let Some(reason) = reason {
+        write_downloads_diagnostic(reason, m);
+    }
+}
+
+static DOWNLOADS_DIAG_SEEN: std::sync::LazyLock<Mutex<
+    std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(
+        std::collections::HashSet::new()));
+
+/// Timestamped diagnostic copy in the real Downloads known
+/// folder: LaunchingReality-diagnostic-<reason>-<epoch>.log
+/// with the triggering line + sanitized log tail. One per
+/// reason per session; newest 10 kept. Also the manual
+/// export path (reason "manual").
+pub fn write_downloads_diagnostic(reason: &str, trigger: &str)
+    -> Option<PathBuf> {
+    if reason != "manual" {
+        let Ok(mut seen) = DOWNLOADS_DIAG_SEEN.lock() else {
+            return None };
+        // Key includes the trigger's app name when present so
+        // two different quarantined apps each get a file.
+        let key = format!("{reason}:{}",
+            trigger.split_whitespace().take(3)
+                .collect::<Vec<_>>().join(" "));
+        if !seen.insert(key) { return None; }
+    }
+    let dir = downloads_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let name = format!(
+        "LaunchingReality-diagnostic-{reason}-{secs}.log");
+    let path = dir.join(&name);
+    let body = format!(
+        "Launching Reality diagnostic ({reason})\n         trigger: {}\n\n{}\n",
+        sanitize_spawn_arg(trigger), copy_log_text());
+    if std::fs::write(&path, body).is_err() { return None; }
+    // Prune to newest 10 diagnostic copies.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut files: Vec<PathBuf> = entries.flatten()
+            .map(|e| e.path())
+            .filter(|f| f.file_name().map(|n| n.to_string_lossy()
+                .starts_with("LaunchingReality-diagnostic-"))
+                .unwrap_or(false))
+            .collect();
+        files.sort();
+        while files.len() > 10 {
+            let _ = std::fs::remove_file(files.remove(0));
+        }
+    }
+    log(format!("diagnostic copy written to Downloads: {name}"));
+    Some(path)
 }
 
 static THROTTLE: std::sync::LazyLock<Mutex<std::collections::HashMap<String,
