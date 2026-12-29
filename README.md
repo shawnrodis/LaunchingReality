@@ -36,8 +36,12 @@ and cache path, and autostart/cache changes are logged.
 Homestead Companion also read as v0.12.0 while v0.14.0 was
 published, because Companion releases are
 prerelease-flagged and I filtered prereleases out — its
-track counts them now. Remote commands unchanged. Same
-v0.1.0, rebuilt in place.
+track counts them now. Mac relaunch confirmation also matches the process
+inside the .app bundle now (a hidden/menu-bar Homestead
+read as not running and could never confirm), and an
+already-running bundle confirms as already-running
+hidden instead of failing. Remote commands unchanged.
+Same v0.1.0, rebuilt in place.
 
 **Patched 2026-12-28 (v0.1.0):** a self-update can no
 longer leave Launching Reality missing. My installer

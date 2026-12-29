@@ -1600,18 +1600,38 @@ fn detect_installed_body_common(app: &mut AppInfo,
     { let _ = exe_candidates(app); }
 }
 
-fn process_running(exe_path: &str) -> bool {
+/// Does a process belong to the app at exe_path? Windows:
+/// exe name match. macOS: exe_path is the .app bundle, and
+/// the running process is Contents/MacOS/<name> inside it —
+/// comparing the process name to "Homestead.app" never
+/// matched, so a hidden/menu-bar Homestead read as not
+/// running and its relaunch could never confirm (field
+/// 2026-12-28). Match the bundle path prefix, the bundle
+/// stem, or the inner binary name. Pure.
+fn process_matches(exe_path: &str, proc_name: &str,
+                   proc_exe: &str) -> bool {
     if exe_path.is_empty() { return false; }
-    let name = PathBuf::from(exe_path).file_name()
-        .map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if name.is_empty() { return false; }
-    let mut sys = sysinfo::System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let my_pid = std::process::id();
-    sys.processes().values().any(|p| {
-        p.pid().as_u32() != my_pid
-            && p.name().to_string_lossy().to_lowercase() == name
-    })
+    let base = PathBuf::from(exe_path).file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if base.is_empty() { return false; }
+    let name = proc_name.to_lowercase();
+    if name == base { return true; }
+    if let Some(stem) = base.strip_suffix(".app") {
+        if name == stem { return true; }
+        let bundle = exe_path.trim_end_matches('/');
+        if proc_exe == bundle
+            || proc_exe.starts_with(&format!("{bundle}/")) {
+            return true;
+        }
+    }
+    // Full-path match (Windows custom locations).
+    !proc_exe.is_empty()
+        && proc_exe.to_lowercase() == exe_path.to_lowercase()
+}
+
+fn process_running(exe_path: &str) -> bool {
+    !matching_pids(exe_path).is_empty()
 }
 
 /// Decide update_needed honestly. Same-version patches are
@@ -4482,14 +4502,15 @@ fn manual_install(shared: &SharedState, repo: &str,
 }
 
 fn matching_pids(exe_path: &str) -> Vec<u32> {
-    let name = PathBuf::from(exe_path).file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
     let mut sys = sysinfo::System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     sys.processes().values()
         .filter(|p| p.pid().as_u32() != std::process::id()
-            && p.name().to_string_lossy().to_lowercase() == name)
+            && process_matches(
+                exe_path,
+                &p.name().to_string_lossy(),
+                &p.exe().map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default()))
         .map(|p| p.pid().as_u32()).collect()
 }
 
@@ -5140,6 +5161,23 @@ fn relaunch_gui(shared: &SharedState, repo: &str) -> bool {
         open_app(&fresh);
         for _ in 0..30 {
             let pids = matching_pids(&fresh.exe_path);
+            // macOS bundle already running hidden/menu-bar:
+            // `open` just activates it, no new pid is ever
+            // coming. A bundle-matched pid from before the
+            // open, still alive after it, is the proof —
+            // distinct from not launched at all (no pids).
+            // Bundle-only: on Windows a same-name service
+            // pid must not false-confirm the GUI.
+            if fresh.exe_path.ends_with(".app")
+                && !before.is_empty()
+                && pids.iter().any(|p| before.contains(p)) {
+                diag::log(format!(
+                    "force update {}: relaunch confirmed \
+                     already-running-hidden pids={pids:?} \
+                     pids_before={before:?} attempt={attempt}",
+                    fresh.name));
+                return true;
+            }
             if let Some(new_pid) =
                 pids.iter().find(|p| !before.contains(p)) {
                 diag::log(format!(
@@ -6284,6 +6322,23 @@ mod tests {
         assert!(parse_apply_update(&[
             "--apply-update".into(), "i.exe".into(),
             "r.exe".into(), "not-a-pid".into()]).unwrap().is_err());
+    }
+    #[test]
+    fn mac_bundle_process_matches() {
+        // Field 2026-12-28: Homestead relaunch never
+        // confirmed — exe_path is the bundle, the process
+        // is the binary inside it.
+        assert!(process_matches(
+            "/Applications/Homestead.app", "Homestead",
+            "/Applications/Homestead.app/Contents/MacOS/Homestead"));
+        assert!(process_matches(
+            "/Applications/Homestead.app", "Homestead", ""));
+        assert!(!process_matches(
+            "/Applications/Homestead.app", "Picket",
+            "/Applications/Picket.app/Contents/MacOS/Picket"));
+        assert!(process_matches(
+            r"C:\Apps\Picket.exe", "Picket.exe", ""));
+        assert!(!process_matches("", "Homestead", ""));
     }
     #[test]
     fn blocked_spawn_kinds_are_named() {
