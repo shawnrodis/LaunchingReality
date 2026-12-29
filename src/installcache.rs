@@ -1,5 +1,10 @@
 //! One content-addressed installer cache shared by updates
-//! and rollback. Files live at installer-cache\<sha256>.<ext>;
+//! and rollback. Files live under the app-local data dir
+//! (%LOCALAPPDATA%\Launching Reality\installer-cache on
+//! Windows, ~/Library/Application Support on Mac) at
+//! installer-cache\<repo>\<real installer name>.<short
+//! hash>.<ext> — never Documents, never a bare SHA filename
+//! (Defender quarantined both shapes on 2026-12-28).
 //! index.json maps each app to its current / previous /
 //! pending installer by SHA, so the previous installer for
 //! rollback is just a cache entry — the same bytes are never
@@ -22,6 +27,25 @@ pub const CACHE_CAP_BYTES: u64 = 768 * 1024 * 1024;
 pub const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
 
 pub fn cache_root() -> PathBuf {
+    // Not Documents: a folder of executables under Documents
+    // reads as dropped payloads to Defender (field
+    // 2026-12-28, cached Homestead installer quarantined).
+    // App-local data is where installer caches belong.
+    #[cfg(target_os = "windows")]
+    if let Ok(d) = std::env::var("LOCALAPPDATA") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d)
+                .join("Launching Reality").join("installer-cache");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(d) = std::env::var("HOME") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d)
+                .join("Library/Application Support")
+                .join("Launching Reality").join("installer-cache");
+        }
+    }
     diag::app_dir().join("installer-cache")
 }
 fn index_path(root: &PathBuf) -> PathBuf { root.join("index.json") }
@@ -69,8 +93,24 @@ fn ext_of(asset_name: &str) -> String {
     else { "exe".into() }
 }
 pub fn entry_path(root: &PathBuf, entry: &Entry) -> PathBuf {
-    root.join(format!("{}.{}", entry.sha256,
-                      ext_of(&entry.asset_name)))
+    // Keep the installer's real name, with a short hash
+    // suffix to tell same-version patches apart. A bare
+    // 64-hex-char .exe name is exactly what Defender
+    // quarantined on 2026-12-28 (Homestead-Setup-v2.11.0
+    // cached as df1ea43a….exe in Documents).
+    let ext = ext_of(&entry.asset_name);
+    let stem = entry.asset_name
+        .strip_suffix(&format!(".{ext}"))
+        .unwrap_or(&entry.asset_name);
+    // Index data is local, but never let a name escape the
+    // cache root.
+    let clean = |s: &str| s.chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':') { '_' }
+                 else { c })
+        .collect::<String>();
+    let short = &entry.sha256[..entry.sha256.len().min(8)];
+    root.join(clean(&entry.repo))
+        .join(format!("{}.{short}.{ext}", clean(stem)))
 }
 
 pub fn load_index(root: &PathBuf) -> Index {
@@ -238,12 +278,23 @@ pub fn store_pending(root: &PathBuf, src: &PathBuf, repo: &str,
     }
     let mut index = load_index(root);
     let now = now_epoch();
+    // Identical bytes already cached keep their original
+    // entry identity (name/repo define the path); storing
+    // the same SHA under a renamed asset must not write a
+    // second copy.
+    let existing = index.entries.get(&sha)
+        .filter(|e| verify_entry(root, e)).cloned();
     let entry = Entry {
         sha256: sha.clone(), size,
-        asset_name: asset.name.clone(),
-        repo: repo.to_string(), version: version.to_string(),
+        asset_name: existing.as_ref()
+            .map(|e| e.asset_name.clone())
+            .unwrap_or_else(|| asset.name.clone()),
+        repo: existing.as_ref()
+            .map(|e| e.repo.clone())
+            .unwrap_or_else(|| repo.to_string()),
+        version: version.to_string(),
         fingerprint: asset.fingerprint(),
-        stored_at: index.entries.get(&sha)
+        stored_at: existing.as_ref()
             .map(|e| e.stored_at).unwrap_or(now),
         last_used_at: now,
     };
@@ -254,8 +305,11 @@ pub fn store_pending(root: &PathBuf, src: &PathBuf, repo: &str,
              (dedupe, no second copy)", asset.name));
     } else {
         let _ = std::fs::create_dir_all(root);
-        let tmp = root.join(format!("{sha}.tmp-{}",
-                                   std::process::id()));
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = dest.with_extension(
+            format!("tmp-{}", std::process::id()));
         if std::fs::copy(src, &tmp).is_err()
             || std::fs::rename(&tmp, &dest).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -375,6 +429,34 @@ mod tests {
     }
 
     #[test]
+    fn entry_path_keeps_real_name_never_bare_sha() {
+        // Defender quarantined a cached installer stored as
+        // <64-hex>.exe in Documents (2026-12-28). The cached
+        // name must carry the real installer name.
+        let entry = Entry {
+            sha256: "df1ea43a8abfaab35125f091a692a5c86fbd1642\
+                     475ae7d06274f467ac3625a8".replace(' ', ""),
+            asset_name: "Homestead-Setup-v2.11.0.exe".into(),
+            repo: "Homestead".into(),
+            ..Default::default()
+        };
+        let root = PathBuf::from("cache");
+        let path = entry_path(&root, &entry);
+        assert_eq!(path, root.join("Homestead").join(
+            "Homestead-Setup-v2.11.0.df1ea43a.exe"));
+        // A hostile index entry cannot escape the root.
+        let evil = Entry {
+            asset_name: "..\\..\\evil.exe".into(),
+            repo: "../evil".into(),
+            ..entry.clone()
+        };
+        let path = entry_path(&root, &evil);
+        assert!(path.starts_with(&root), "{path:?}");
+        assert!(!path.to_string_lossy().contains("..\\"),
+                "{path:?}");
+    }
+
+    #[test]
     fn dedupe_same_bytes_one_entry_and_reuse() {
         let root = test_root("dedupe");
         let bytes = b"installer-bytes-v1".to_vec();
@@ -390,10 +472,14 @@ mod tests {
         assert_eq!(sha, sha2);
         let index = load_index(&root);
         assert_eq!(index.entries.len(), 1);
-        let cached: Vec<_> = std::fs::read_dir(&root).unwrap()
-            .flatten().filter(|e| e.file_name()
-                .to_string_lossy().starts_with(&sha)).collect();
-        assert_eq!(cached.len(), 1, "one content-addressed file");
+        // One file, keeping the installer's real name (a
+        // bare SHA-named .exe is what Defender quarantined).
+        let entry = index.entries.get(&sha).unwrap();
+        let path = entry_path(&root, entry);
+        assert!(path.exists(), "cached file at {path:?}");
+        assert!(path.file_name().unwrap().to_string_lossy()
+            .starts_with("Picket-Setup-v1.3.0."),
+            "real installer name kept: {path:?}");
         // Update download reuse: verified cache hit by digest.
         let reused = find_reusable(&root, &a).unwrap();
         assert_eq!(std::fs::read(&reused).unwrap(), bytes);

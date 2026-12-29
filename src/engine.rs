@@ -3247,24 +3247,97 @@ pub fn add_desktop_shortcut(app: &AppInfo) -> Result<(), String> {
 
 // ---- autostart (default on, boot minimized) ----
 
+/// Windows autostart: Startup-folder shortcut, never the
+/// Run key, and never via a reg.exe child process. The Run
+/// value left by older builds is deleted through the
+/// registry API; the shortcut is written with IShellLinkW
+/// (the same mechanism Explorer uses) so the settings
+/// toggle works in both directions.
+#[cfg(target_os = "windows")]
+fn windows_autostart(prefs: &Prefs, exe: &std::path::Path) {
+    use windows::core::{HSTRING, Interface};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        IPersistFile,
+    };
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+        HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    // Migrate the old Run value away (API, not reg.exe).
+    unsafe {
+        let mut key = Default::default();
+        let sub = HSTRING::from(
+            r"Software\Microsoft\Windows\CurrentVersion\Run");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &sub, Some(0),
+                         KEY_SET_VALUE, &mut key).0 == 0 {
+            let _ = RegDeleteValueW(
+                key, &HSTRING::from("LaunchingReality"));
+            let _ = RegCloseKey(key);
+        }
+    }
+
+    let Ok(appdata) = std::env::var("APPDATA") else { return };
+    let lnk = PathBuf::from(appdata).join(
+        r"Microsoft\Windows\Start Menu\Programs\Startup\Launching Reality.lnk");
+    if !prefs.start_with_windows {
+        let _ = std::fs::remove_file(&lnk);
+        return;
+    }
+    if let Some(parent) = lnk.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    unsafe {
+        // S_FALSE (already initialized) still needs the
+        // matching CoUninitialize; RPC_E_CHANGED_MODE does
+        // not. is_ok() covers S_OK and S_FALSE.
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> windows::core::Result<()> {
+            let link: IShellLinkW = CoCreateInstance(
+                &ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&HSTRING::from(
+                exe.to_string_lossy().as_ref()))?;
+            link.SetArguments(&HSTRING::from(
+                if prefs.boot_minimized { "--minimized" }
+                else { "" }))?;
+            if let Some(dir) = exe.parent() {
+                let _ = link.SetWorkingDirectory(&HSTRING::from(
+                    dir.to_string_lossy().as_ref()));
+                let icon = dir.join("LaunchingReality-icon.ico");
+                if icon.exists() {
+                    let _ = link.SetIconLocation(&HSTRING::from(
+                        icon.to_string_lossy().as_ref()), 0);
+                }
+            }
+            let persist: IPersistFile = link.cast()?;
+            persist.Save(&HSTRING::from(
+                lnk.to_string_lossy().as_ref()), true)
+        })();
+        if let Err(e) = result {
+            diag::log(format!(
+                "autostart: Startup shortcut write failed: {e}"));
+        }
+        if hr.is_ok() { CoUninitialize(); }
+    }
+}
+
 pub fn reconcile_autostart(prefs: &Prefs) {
     let exe = std::env::current_exe().unwrap_or_default();
     #[cfg(target_os = "windows")]
     {
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        if prefs.start_with_windows {
-            let cmd = if prefs.boot_minimized {
-                format!("\"{}\" --minimized", exe.display())
-            } else { format!("\"{}\"", exe.display()) };
-            let _ = run_captured("autostart", "reg",
-                &["add".into(), key.into(), "/v".into(),
-                  "LaunchingReality".into(), "/t".into(),
-                  "REG_SZ".into(), "/d".into(), cmd, "/f".into()]);
-        } else {
-            let _ = run_captured("autostart", "reg",
-                &["delete".into(), key.into(), "/v".into(),
-                  "LaunchingReality".into(), "/f".into()]);
-        }
+        // Autostart is a Startup-folder shortcut now. The
+        // old path spawned reg.exe on every launch to
+        // rewrite the Run key — unsigned exe + Run
+        // persistence + remote command channel is exactly
+        // the shape Defender quarantined as a Trojan on
+        // 2026-12-28. The Run value is deleted through the
+        // registry API (no reg.exe spawn), and the shortcut
+        // is created/removed to match the pref, so toggling
+        // autostart back on works without a reinstall.
+        windows_autostart(prefs, &exe);
     }
     #[cfg(target_os = "macos")]
     {

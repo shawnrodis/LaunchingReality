@@ -68,7 +68,12 @@ Section "Launching Reality"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LaunchingReality" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LaunchingReality" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LaunchingReality" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LaunchingReality" '"$INSTDIR\LaunchingReality.exe" --minimized' 
+  ; Tray autostart via Startup shortcut, not the Run key:
+  ; unsigned exe + Run-key persistence + remote commands
+  ; reads as a RAT to Defender (quarantined 2026-12-28).
+  ; Remove the old Run value on upgrade.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LaunchingReality"
+  CreateShortcut "$SMSTARTUP\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "--minimized" "$INSTDIR\LaunchingReality-icon.ico"
   CreateDirectory "$SMPROGRAMS\Launching Reality"
   CreateShortcut "$SMPROGRAMS\Launching Reality\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "" "$INSTDIR\LaunchingReality-icon.ico"
   CreateShortcut "$DESKTOP\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "" "$INSTDIR\LaunchingReality-icon.ico"
@@ -85,6 +90,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Launching Reality\Launching Reality.lnk"
   RMDir "$SMPROGRAMS\Launching Reality"
   Delete "$DESKTOP\Launching Reality.lnk"
+  Delete "$SMSTARTUP\Launching Reality.lnk"
   DeleteRegKey HKCU "Software\LaunchingReality"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LaunchingReality"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LaunchingReality"

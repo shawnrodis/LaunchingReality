@@ -25,7 +25,17 @@ on Launching Reality itself now actually exits so the
 helper can install, the uninstall path refuses itself at
 every layer, and the Mac install stages the new bundle
 before swapping instead of deleting the old app first.
-Same v0.1.0, rebuilt in place.
+Defender also quarantined this build as a Trojan the
+same evening: an unsigned exe with no version info,
+Run-key autostart rewritten via reg.exe on every launch,
+a remote command channel, and cached installers stored
+in Documents under bare SHA-256 filenames. The exe now
+carries proper version info, autostart is a Startup
+shortcut (the Run value is migrated away), and the
+installer cache lives in LocalAppData (Application
+Support on Mac) keeping each installer's real filename. Remote update/force/install/
+uninstall/open/close/rollback from Companion is
+unchanged. Same v0.1.0, rebuilt in place.
 
 **Patched 2026-12-28 (v0.1.0):** same-version patches
 actually land now. Mastering Reality, PaperTrail, and
