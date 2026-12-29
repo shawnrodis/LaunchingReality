@@ -23,13 +23,43 @@ InstallDirRegKey HKCU "Software\LaunchingReality" "InstallDir"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+  ; One installer at a time: concurrent silent self-updates
+  ; racing the exe swap can leave no exe behind at all
+  ; (field 2026-12-28, shortcut target gone). A second
+  ; installer aborts; the update helper retries once.
+  System::Call 'kernel32::CreateMutex(p 0, i 0, t "LaunchingReality.Installer") p .r0'
+  System::Call 'kernel32::GetLastError() i .r1'
+  StrCmp $1 183 0 done
+    Abort
+  done:
+FunctionEnd
+
 Section "Launching Reality"
   SetOutPath "$INSTDIR"
-  ; Locked exe (silent update race): rename the running copy away
-  ; first so the new file always lands.
-  IfFileExists "$INSTDIR\LaunchingReality.exe" 0 +2
+  ; Stage the new exe beside the live one FIRST and only
+  ; swap once it is fully extracted. The old order renamed
+  ; the live exe away, then extracted: any extraction
+  ; failure after the rename left no LaunchingReality.exe
+  ; for the shortcut to find (field 2026-12-28).
+  Delete "$INSTDIR\LaunchingReality.exe.new"
+  File "/oname=LaunchingReality.exe.new" "..\bundle\LaunchingReality.exe"
+  IfFileExists "$INSTDIR\LaunchingReality.exe.new" staged 0
+    Abort
+  staged:
+  Delete "$INSTDIR\LaunchingReality.exe.old"
+  IfFileExists "$INSTDIR\LaunchingReality.exe" 0 swap
     Rename "$INSTDIR\LaunchingReality.exe" "$INSTDIR\LaunchingReality.exe.old"
-  File "..\bundle\LaunchingReality.exe"
+  swap:
+  ClearErrors
+  Rename "$INSTDIR\LaunchingReality.exe.new" "$INSTDIR\LaunchingReality.exe"
+  IfErrors 0 swapped
+    ; Swap failed: put the previous exe back, never leave
+    ; the install folder without one.
+    IfFileExists "$INSTDIR\LaunchingReality.exe.old" 0 +2
+      Rename "$INSTDIR\LaunchingReality.exe.old" "$INSTDIR\LaunchingReality.exe"
+    Abort
+  swapped:
   Delete "$INSTDIR\LaunchingReality.exe.old"
   File /oname=LaunchingReality-icon.ico "..\assets\icon.ico"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -48,6 +78,7 @@ SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\LaunchingReality.exe"
   Delete "$INSTDIR\LaunchingReality.exe.old"
+  Delete "$INSTDIR\LaunchingReality.exe.new"
   Delete "$INSTDIR\LaunchingReality-icon.ico"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

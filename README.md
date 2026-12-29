@@ -11,6 +11,22 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-28 (v0.1.0):** a self-update can no
+longer leave Launching Reality missing. My installer
+renamed the live exe aside before extracting the new one,
+so a failed or racing install could leave the shortcut
+pointing at nothing. It now extracts the new exe beside
+the old one first, swaps only once that succeeds, puts
+the previous exe back if the swap fails, and refuses to
+run two installers at once; the update helper also
+checks the exe exists after the installer and restores
+the previous copy or retries once if it does not. Force
+on Launching Reality itself now actually exits so the
+helper can install, the uninstall path refuses itself at
+every layer, and the Mac install stages the new bundle
+before swapping instead of deleting the old app first.
+Same v0.1.0, rebuilt in place.
+
 **Patched 2026-12-28 (v0.1.0):** same-version patches
 actually land now. Mastering Reality, PaperTrail, and
 Utility Closet installers were exiting fine with their

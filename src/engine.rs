@@ -2041,6 +2041,23 @@ pub fn run_apply_update_helper_if_requested() -> bool {
     }
 }
 
+/// The installer's rename-aside copy of the previous exe.
+fn old_exe_path(relaunch: &std::path::Path) -> PathBuf {
+    let mut s = relaunch.as_os_str().to_owned();
+    s.push(".old");
+    PathBuf::from(s)
+}
+
+/// Put the previous exe back when an installer left none.
+/// True only when the exe exists afterwards.
+fn restore_old_exe(relaunch: &std::path::Path) -> bool {
+    if relaunch.exists() { return true; }
+    let old = old_exe_path(relaunch);
+    old.exists()
+        && std::fs::rename(&old, relaunch).is_ok()
+        && relaunch.exists()
+}
+
 fn run_apply_update(job: &ApplyUpdate) {
     diag::log(format!(
         "apply-update helper start: pid={} parent_pid={} \
@@ -2104,6 +2121,38 @@ fn run_apply_update(job: &ApplyUpdate) {
         Err(e) => diag::log(format!(
             "apply-update helper: installer spawn failed: {e} \
              os_error={:?}", e.raw_os_error())),
+    }
+    // Never leave the install folder without the exe: if the
+    // installer failed after moving the old exe aside, the
+    // shortcut target is simply gone (field 2026-12-28).
+    // Restore the .old copy, and if there is none, run the
+    // installer once more before giving up.
+    if !job.relaunch.exists() {
+        diag::log(format!(
+            "apply-update helper: relaunch exe missing after \
+             installer: {}", job.relaunch.display()));
+        if restore_old_exe(&job.relaunch) {
+            diag::log(
+                "apply-update helper: restored previous exe \
+                 from .old");
+        } else {
+            diag::log(
+                "apply-update helper: no .old to restore, \
+                 retrying installer once");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let retry = std::process::Command::new(&job.installer)
+                .arg("/S")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            diag::log(format!(
+                "apply-update helper: installer retry {retry:?} \
+                 exe_exists={}", job.relaunch.exists()));
+            if !job.relaunch.exists() {
+                let _ = restore_old_exe(&job.relaunch);
+            }
+        }
     }
     // Relaunch either way: on installer failure this brings
     // the previous build back instead of leaving nothing.
@@ -2333,16 +2382,50 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
                 if p.extension().map(|x| x == "app").unwrap_or(false) {
                     let dest = PathBuf::from("/Applications")
                         .join(p.file_name().unwrap_or_default());
-                    let _ = std::fs::remove_dir_all(&dest);
+                    // Stage beside the live bundle and swap
+                    // only after the copy succeeds: deleting
+                    // dest first left no app at all when the
+                    // copy failed (same class as the Windows
+                    // self-removal, field 2026-12-28).
+                    let staged = dest.with_extension(
+                        format!("app.new-{}", std::process::id()));
+                    let backup = dest.with_extension(
+                        format!("app.old-{}", std::process::id()));
+                    let _ = std::fs::remove_dir_all(&staged);
+                    let _ = std::fs::remove_dir_all(&backup);
                     result = run_captured(
                         &format!("install:{}:copy", app.name), "cp",
                         &["-R".into(),
                           p.to_string_lossy().into_owned(),
-                          dest.to_string_lossy().into_owned()])
+                          staged.to_string_lossy().into_owned()])
                         .map(|o| o.status).map_err(io_err)
                         .and_then(|s| if s.success() { Ok(()) }
                             else { Err(format!(
-                                "copy failed (cp exit {:?})", s.code())) });
+                                "copy failed (cp exit {:?})", s.code())) })
+                        .and_then(|()| {
+                            if dest.exists() {
+                                std::fs::rename(&dest, &backup)
+                                    .map_err(io_err)?;
+                            }
+                            match std::fs::rename(&staged, &dest) {
+                                Ok(()) => {
+                                    let _ = std::fs::remove_dir_all(
+                                        &backup);
+                                    Ok(())
+                                }
+                                Err(e) => {
+                                    // Restore the previous
+                                    // bundle, never leave none.
+                                    if backup.exists()
+                                        && !dest.exists() {
+                                        let _ = std::fs::rename(
+                                            &backup, &dest);
+                                    }
+                                    Err(io_err(e))
+                                }
+                            }
+                        });
+                    let _ = std::fs::remove_dir_all(&staged);
                     break;
                 }
             }
@@ -2818,6 +2901,14 @@ fn uninstall_app(app: &AppInfo) -> Result<(), String> {
 }
 
 fn uninstall_app_inner(app: &AppInfo) -> Result<(), String> {
+    // Defense in depth: manual_uninstall already refuses
+    // self, but no caller may ever run our own uninstaller.
+    if app.is_self() {
+        diag::log("uninstall refused: Launching Reality \
+                   cannot uninstall itself");
+        return Err(
+            "Launching Reality cannot uninstall itself".into());
+    }
     diag::log(format!("uninstall {}", app.name));
     #[cfg(target_os = "windows")]
     {
@@ -3460,8 +3551,17 @@ fn engine_loop(shared: SharedState, rx: Receiver<Cmd>) {
                 publish_state(&shared, "uninstall");
             }
             Ok(Cmd::ForceUpdate(repo)) => {
-                force_update(&shared, &repo, ForceOrigin::Manual, true);
+                let outcome = force_update(
+                    &shared, &repo, ForceOrigin::Manual, true);
                 publish_state(&shared, "force");
+                // Force on Launching Reality itself spawns the
+                // apply-update helper, which waits for this
+                // process to exit. Ignoring self_restart left
+                // the helper waiting 60s and aborting.
+                if outcome.self_restart {
+                    diag::log("session end: reason=force-self-update");
+                    std::process::exit(0);
+                }
             }
             Ok(Cmd::Remote(cmd)) => {
                 let self_restart = execute_remote(&shared, &cmd);
@@ -4364,6 +4464,19 @@ fn kill_process_tree_mode(exe_path: &str, app_name: &str,
         .unwrap_or_default();
     if name.is_empty() {
         return KillOutcome { closed: true, access_denied: false, killed: 0 };
+    }
+    // Matching is by exe name: never let a mis-detected app
+    // whose exe name equals our own kill the launcher tree.
+    let own_name = std::env::current_exe().ok()
+        .and_then(|p| p.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    if !own_name.is_empty() && name == own_name {
+        diag::log(format!(
+            "force update {app_name}: refusing to kill own \
+             exe name {name}"));
+        return KillOutcome {
+            closed: false, access_denied: false, killed: 0 };
     }
     let my_pid = std::process::id();
     for round in 0..20 {
@@ -6273,6 +6386,59 @@ mod tests {
         assess(&mut app, &mut tracked);
         assert!(!app.update_needed);
         assert!(app.update_unknown);
+    }
+    #[test]
+    fn self_update_never_leaves_no_exe() {
+        // Field 2026-12-28: shortcut target gone after a
+        // self-update. The helper restores the rename-aside
+        // copy when the installer left no exe.
+        let dir = std::env::temp_dir().join(format!(
+            "lr-self-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("LaunchingReality.exe");
+        // Nothing to restore: honest false, no exe invented.
+        assert!(!restore_old_exe(&exe));
+        assert!(!exe.exists());
+        // Installer renamed the live exe aside and failed:
+        // restore puts it back.
+        std::fs::write(old_exe_path(&exe), b"old").unwrap();
+        assert!(restore_old_exe(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        // Exe present: restore is a no-op success.
+        assert!(restore_old_exe(&exe));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn installer_stages_before_swapping_exe() {
+        // Structural: the new exe is extracted to .new and
+        // verified before the live exe is renamed aside, a
+        // failed swap restores .old, and concurrent
+        // installers are mutexed out.
+        let nsi = include_str!("../installer/installer.nsi");
+        let stage = nsi.find("LaunchingReality.exe.new")
+            .expect("staged extraction");
+        let rename_aside = nsi.find(
+            "Rename \"$INSTDIR\\LaunchingReality.exe\" \
+             \"$INSTDIR\\LaunchingReality.exe.old\"")
+            .expect("rename aside");
+        assert!(stage < rename_aside,
+                "extract .new before renaming live exe");
+        assert!(nsi.contains(
+            "Rename \"$INSTDIR\\LaunchingReality.exe.old\" \
+             \"$INSTDIR\\LaunchingReality.exe\""),
+            "failed swap restores previous exe");
+        assert!(nsi.contains("LaunchingReality.Installer"),
+                "single-installer mutex");
+    }
+    #[test]
+    fn uninstall_refuses_self_at_every_layer() {
+        let app = AppInfo {
+            repo: "LaunchingReality".into(),
+            name: "Launching Reality".into(),
+            ..Default::default() };
+        assert!(app.is_self());
+        assert!(uninstall_app_inner(&app).is_err());
     }
     #[test]
     fn schedule_deadline_anchored_with_jitter() {
