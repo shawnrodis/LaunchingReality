@@ -2559,7 +2559,7 @@ impl App {
                                     self.open_counted(app, prefs);
                                 }
                             } else if self.press_action(
-                                &app.repo, label) {
+                                &app.repo, &label) {
                                 let _ = self.cmd.send(
                                     Cmd::Install(app.repo.clone()));
                             }
