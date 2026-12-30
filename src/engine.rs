@@ -3071,10 +3071,10 @@ fn set_busy(shared: &SharedState, repo: &str, busy: &str) {
 }
 
 /// Persistent card outcome line (not busy: no spinner, the
-/// Open button stays). Survives re-detect/catalog refresh
-/// until the app owes another update or a new attempt starts,
-/// so "relaunch confirmed" is still on the card when Shawn
-/// looks, not just a footer that the next pass overwrites.
+/// Open button stays). Reconciled on every catalog+detect
+/// and re-detect pass (reconcile_card): a confirmation
+/// survives while current, a failure survives while owed,
+/// and neither outlives the verdict that supersedes it.
 fn card_notes_path() -> PathBuf {
     diag::app_dir().join("card-notes.json")
 }
@@ -3140,6 +3140,185 @@ fn set_card_note(shared: &SharedState, repo: &str, note: &str) {
         }
     }
     publish_state(shared, "note-transition");
+}
+
+/// Busy text that only describes waiting on an owed update
+/// (deferred in use / cooling down / approval declined /
+/// install not verified / held by rollback). Active progress
+/// (Downloading…, Closing…) is not stale-note state.
+fn deferred_busy(busy: &str) -> bool {
+    busy.starts_with("Update deferred")
+        || busy.starts_with("Update held")
+}
+
+struct CardReconcile {
+    busy: String,
+    note: String,
+    proven_current: bool,
+}
+
+/// Card busy/note transition for a fresh catalog+detect or
+/// re-detect pass (pure). Field 2026-12-30: Homestead on
+/// the Mac self-reported up-to-date and baselined
+/// (owed=0, everything up to date) while its tile still
+/// said "Update failed: app would not close" — the old
+/// carry-over kept any outcome note whenever nothing was
+/// owed, so a failure outlived the pass that proved the
+/// app current. Now: proven current clears the failure
+/// note and any deferred/cooling/held busy; owed keeps
+/// the failure (Retry) and the deferred reason, and drops
+/// a superseded Updated/Rolled-back outcome; unknown and
+/// not-installed keep the failure (not proven current)
+/// but drop deferred busy, since nothing is owed to wait
+/// on. Active-progress busy is never touched here.
+fn reconcile_card(installed: bool, update_needed: bool,
+                  update_unknown: bool, busy: &str,
+                  note: &str) -> CardReconcile {
+    let current = installed && !update_needed
+        && !update_unknown;
+    let note = if current && note.starts_with("Update failed") {
+        String::new()
+    } else if update_needed
+        && !note.starts_with("Update failed") {
+        String::new()
+    } else {
+        note.to_string()
+    };
+    let busy = if deferred_busy(busy) && !update_needed {
+        String::new()
+    } else {
+        busy.to_string()
+    };
+    CardReconcile { busy, note, proven_current: current }
+}
+
+/// What a reconcile pass found to retire outside the card
+/// itself: persisted notes and failed-attempt state that
+/// only drove the stale note/busy.
+#[derive(Default)]
+struct ReconcileClears {
+    /// Proven-current repos: failed action state and
+    /// force/attempt/rollback backoffs are moot.
+    current: Vec<String>,
+    /// Repos whose note reconcile cleared: the persisted
+    /// copy must go too, or the next pass re-carries it.
+    note_cleared: Vec<String>,
+}
+
+/// Apply reconcile_card to every app's carried busy/note,
+/// logging each transition. Callers supply the candidate
+/// busy/note first (catalog swap carries the old card;
+/// re-detect keeps its own).
+fn reconcile_apps_card_state(apps: &mut [AppInfo],
+                             source: &str)
+    -> ReconcileClears {
+    let mut clears = ReconcileClears::default();
+    for a in apps.iter_mut() {
+        let r = reconcile_card(a.installed, a.update_needed,
+                               a.update_unknown, &a.busy,
+                               &a.note);
+        if r.busy != a.busy || r.note != a.note {
+            diag::log(format!(
+                "reconcile {}: {source} installed={} \
+                 update_needed={} update_unknown={} \
+                 note {:?} -> {:?} busy {:?} -> {:?}",
+                a.name, a.installed, a.update_needed,
+                a.update_unknown, a.note, r.note, a.busy,
+                r.busy));
+            if !a.note.is_empty() && r.note.is_empty() {
+                clears.note_cleared.push(a.repo.clone());
+            }
+            a.busy = r.busy;
+            a.note = r.note;
+        }
+        if r.proven_current {
+            clears.current.push(a.repo.clone());
+        }
+    }
+    clears
+}
+
+/// Retire the failed-attempt state behind a now-current
+/// card: persisted failure note, failed action state
+/// (converted to a terminal landed so a pressed button
+/// still unlocks), auto-force cooldown, and the persisted
+/// force/attempt/rollback backoffs. Only entries that
+/// actually exist are touched/logged, so a steady-state
+/// pass writes nothing.
+fn apply_reconcile_clears(shared: &SharedState,
+                          clears: &ReconcileClears,
+                          source: &str) {
+    if clears.current.is_empty()
+        && clears.note_cleared.is_empty() {
+        return;
+    }
+    let persisted = load_card_notes();
+    for repo in &clears.note_cleared {
+        if persisted.contains_key(repo) {
+            persist_card_note(repo, "");
+            diag::log(format!(
+                "reconcile {repo}: {source} cleared \
+                 persisted card note"));
+        }
+    }
+    // In-memory note already empty (fresh start) but a
+    // persisted failure is still on disk for a proven-
+    // current app: it must not reappear next pass.
+    for repo in &clears.current {
+        if persisted.get(repo)
+            .map(|n| n.starts_with("Update failed"))
+            .unwrap_or(false)
+            && !clears.note_cleared.contains(repo) {
+            persist_card_note(repo, "");
+            diag::log(format!(
+                "reconcile {repo}: {source} current, \
+                 cleared persisted failure note"));
+        }
+    }
+    if let Ok(mut s) = shared.lock() {
+        for repo in &clears.current {
+            if s.auto_force_failed.remove(repo).is_some() {
+                diag::log(format!(
+                    "reconcile {repo}: {source} current, \
+                     cleared auto-force cooldown"));
+            }
+            if let Some(state) = s.action_states.get_mut(repo) {
+                if state.state == "failed" {
+                    diag::log(format!(
+                        "reconcile {repo}: {source} current, \
+                         action failed ({}) -> landed \
+                         (already current)",
+                        state.detail));
+                    state.state = "landed".into();
+                    state.detail = "already current".into();
+                    state.at_epoch = now_epoch();
+                }
+            }
+        }
+    }
+    let force_backoffs = load_force_backoff();
+    let attempts = load_install_attempts();
+    let holds = load_rollback_holds();
+    for repo in &clears.current {
+        if force_backoffs.contains_key(repo) {
+            diag::log(format!(
+                "reconcile {repo}: {source} current, \
+                 clearing force backoff"));
+            clear_force_backoff(repo);
+        }
+        if attempts.contains_key(repo) {
+            diag::log(format!(
+                "reconcile {repo}: {source} current, \
+                 clearing install attempt backoff"));
+            clear_install_attempt(repo);
+        }
+        if holds.contains_key(repo) {
+            diag::log(format!(
+                "reconcile {repo}: {source} current, \
+                 clearing rollback hold"));
+            clear_rollback_hold(repo);
+        }
+    }
 }
 
 fn uninstall_app(app: &AppInfo) -> Result<(), String> {
@@ -4005,6 +4184,7 @@ fn refresh_apps(shared: &SharedState, force: bool)
             a.exe_path));
     }
     save_tracked(&tracked);
+    let mut clears = ReconcileClears::default();
     if let Ok(mut s) = shared.lock() {
         // Catalog diff vs previous pass.
         for a in &apps {
@@ -4026,22 +4206,28 @@ fn refresh_apps(shared: &SharedState, force: bool)
                 diag::log(format!("catalog diff: removed {}", o.repo));
             }
         }
-        // Carry card outcome notes across the catalog swap
-        // (fresh AppInfo has none); a newly owed update
-        // clears the old outcome.
+        // Carry the old card across the catalog swap
+        // (fresh AppInfo has no busy/note), then reconcile
+        // it against this pass's detect verdict: proven
+        // current retires a stale failure/deferred note
+        // (self-report baselining included), owed keeps
+        // the failure/deferred reason. Persisted notes
+        // only fill a card that has none in memory.
         let persisted_notes = load_card_notes();
         for a in &mut apps {
-            if !a.update_needed {
-                if let Some(o) = s.apps.iter().find(|o| o.repo == a.repo) {
-                    a.note = o.note.clone();
-                }
-                if a.note.is_empty() {
-                    if let Some(n) = persisted_notes.get(&a.repo) {
-                        a.note = n.clone();
-                    }
+            if let Some(o) = s.apps.iter()
+                .find(|o| o.repo == a.repo) {
+                a.busy = o.busy.clone();
+                a.note = o.note.clone();
+            }
+            if a.note.is_empty() {
+                if let Some(n) = persisted_notes.get(&a.repo) {
+                    a.note = n.clone();
                 }
             }
         }
+        clears = reconcile_apps_card_state(
+            &mut apps, "catalog+detect");
         s.apps = apps.clone();
         // Only a verified network pass moves "Last check"; a
         // cached or backoff pass must not dress stale data
@@ -4050,6 +4236,7 @@ fn refresh_apps(shared: &SharedState, force: bool)
             s.last_check = chrono_stamp();
         }
     }
+    apply_reconcile_clears(shared, &clears, "catalog+detect");
     publish_state(shared, "catalog-pass");
     Ok((apps, stale, network, note))
 }
@@ -4068,20 +4255,17 @@ fn redetect_local(shared: &SharedState) {
     detect_all(&mut apps);
     for ((a, b), note) in apps.iter_mut().zip(busy).zip(notes) {
         assess(a, &mut tracked);
-        // Outcome note survives until another update is owed.
-        a.note = if a.update_needed { String::new() } else { note };
-        // Stale deferred state must not survive a re-detect
-        // that says no update is needed anymore.
-        a.busy = if !a.update_needed
-            && b.starts_with("Update deferred") {
-            diag::log(format!(
-                "redetect {}: clearing stale deferred state",
-                a.name));
-            String::new()
-        } else { b };
+        a.busy = b;
+        a.note = note;
     }
+    // Same transition as the catalog pass: a re-detect
+    // that proves current (landed install, self-report
+    // baseline, external install) retires stale failure/
+    // deferred/cooling state; owed keeps it accurate.
+    let clears = reconcile_apps_card_state(&mut apps, "redetect");
     save_tracked(&tracked);
     if let Ok(mut s) = shared.lock() { s.apps = apps; }
+    apply_reconcile_clears(shared, &clears, "redetect");
     publish_state(shared, "detect");
 }
 
@@ -4140,6 +4324,12 @@ fn check_and_update(shared: &SharedState, force: bool,
                 diag::fingerprint_short(&a.fingerprint()))
                 .unwrap_or_else(|| "none".into())));
         if !prefs.auto_for(&app.repo) {
+            // Owed but manual-only: a deferred busy carried
+            // from an earlier pass would hide the Update
+            // button behind a stale waiting reason.
+            if !app.busy.is_empty() {
+                set_busy(shared, &app.repo, "");
+            }
             diag::log(format!("update {} v{} available, auto-update off",
                 app.name, app.version));
             decide(&mut decisions, app, "defer:auto-off", None);
@@ -4837,6 +5027,109 @@ fn close_process_tree(exe_path: &str, app_name: &str)
     -> KillOutcome {
     kill_process_tree_mode(exe_path, app_name, false)
 }
+/// Pids to close for exe_path, children first (pure):
+/// roots are processes process_matches claims — on macOS
+/// that is the binary inside the .app bundle, which the
+/// old name/exe equality here never matched ("Homestead"
+/// != "Homestead.app", inner exe != bundle path), so a
+/// Mac force update killed nothing and reported "app
+/// would not close" (field 2026-12-30). Descendants of
+/// roots follow transitively; our own pid never does.
+fn kill_targets(procs: &[(u32, Option<u32>, String, String)],
+                exe_path: &str, my_pid: u32) -> Vec<u32> {
+    let mut targets: Vec<u32> = procs.iter()
+        .filter(|(pid, _, n, exe)| *pid != my_pid
+            && process_matches(exe_path, n, exe))
+        .map(|(pid, _, _, _)| *pid).collect();
+    let mut frontier = targets.clone();
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid, _, _) in procs {
+            if *ppid == Some(parent) && *pid != my_pid
+                && !targets.contains(pid) {
+                targets.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    // Children first so watchdogs die before parents.
+    targets.reverse();
+    targets
+}
+
+/// The exe-unlock probe only applies to a file image
+/// (Windows). A macOS .app bundle is a directory: opening
+/// it for write always fails, which read as "still
+/// locked" even after the app closed. Pure.
+fn unlock_check_applies(exe_path: &str, is_dir: bool) -> bool {
+    !exe_path.is_empty() && !is_dir
+}
+
+/// Graceful quit request (SIGTERM) for one pid; the app
+/// gets to shut down cleanly instead of being SIGKILLed
+/// first. Err names why the request itself failed.
+#[cfg(not(target_os = "windows"))]
+fn request_quit(pid: u32) -> Result<(), String> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    match sys.process(sysinfo::Pid::from_u32(pid)) {
+        Some(p) => match p.kill_with(sysinfo::Signal::Term) {
+            Some(true) => Ok(()),
+            Some(false) => Err("SIGTERM refused".into()),
+            None => Err("SIGTERM unsupported".into()),
+        },
+        None => Ok(()), // already gone
+    }
+}
+
+/// Ask the app to quit, wait, ask again, wait — only a
+/// caller that already decided to force (Force button,
+/// always-force toggle, rollback, remote close) reaches
+/// here; the defer-in-use default never does. Returns
+/// true when no matching process remains; false means
+/// escalate to the force-kill rounds. Every transition
+/// is logged so a would-not-close names its stage.
+#[cfg(not(target_os = "windows"))]
+fn graceful_close(exe_path: &str, app_name: &str) -> bool {
+    for attempt in 1..=2 {
+        let pids = matching_pids(exe_path);
+        if pids.is_empty() {
+            diag::log(format!(
+                "force update {app_name}: graceful quit \
+                 attempt={attempt}/2 already gone"));
+            return true;
+        }
+        for pid in &pids {
+            match request_quit(*pid) {
+                Ok(()) => diag::log(format!(
+                    "force update {app_name}: graceful quit \
+                     requested attempt={attempt}/2 pid={pid}")),
+                Err(e) => diag::log(format!(
+                    "force update {app_name}: graceful quit \
+                     request failed attempt={attempt}/2 \
+                     pid={pid} error={e}")),
+            }
+        }
+        for _ in 0..15 {
+            if !process_running(exe_path) {
+                diag::log(format!(
+                    "force update {app_name}: closed after \
+                     graceful quit attempt={attempt}/2"));
+                return true;
+            }
+            std::thread::sleep(
+                std::time::Duration::from_millis(200));
+        }
+        diag::log(format!(
+            "force update {app_name}: still running after \
+             graceful quit attempt={attempt}/2 pids={:?}",
+            matching_pids(exe_path)));
+    }
+    diag::log(format!(
+        "force update {app_name}: graceful quit exhausted, \
+         escalating to force kill"));
+    false
+}
+
 fn kill_process_tree_mode(exe_path: &str, app_name: &str,
                           verify_unlock: bool)
     -> KillOutcome {
@@ -4853,7 +5146,9 @@ fn kill_process_tree_mode(exe_path: &str, app_name: &str,
         .and_then(|p| p.file_name()
             .map(|n| n.to_string_lossy().to_lowercase()))
         .unwrap_or_default();
-    if !own_name.is_empty() && name == own_name {
+    let stem = name.strip_suffix(".app").unwrap_or(&name);
+    if !own_name.is_empty()
+        && (name == own_name || stem == own_name) {
         diag::log(format!(
             "force update {app_name}: refusing to kill own \
              exe name {name}"));
@@ -4861,33 +5156,31 @@ fn kill_process_tree_mode(exe_path: &str, app_name: &str,
             closed: false, access_denied: false, killed: 0 };
     }
     let my_pid = std::process::id();
+    // Graceful first where the OS has a quit signal: ask,
+    // wait, ask again. Force-kill rounds below are the
+    // escalation, reached only by explicit force paths.
+    #[allow(unused_mut)] // mutated only off Windows
+    let mut closed_gracefully = false;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if process_running(exe_path) {
+            closed_gracefully =
+                graceful_close(exe_path, app_name);
+        }
+    }
     for round in 0..20 {
+        if closed_gracefully { break; }
         let mut sys = sysinfo::System::new();
         sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         let procs: Vec<(u32, Option<u32>, String, String)> =
             sys.processes().values().map(|p| (
                 p.pid().as_u32(),
                 p.parent().map(|x| x.as_u32()),
-                p.name().to_string_lossy().to_lowercase(),
-                p.exe().map(|e| e.to_string_lossy().to_lowercase())
+                p.name().to_string_lossy().into_owned(),
+                p.exe().map(|e| e.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             )).collect();
-        let mut targets: Vec<u32> = procs.iter()
-            .filter(|(pid, _, n, exe)| *pid != my_pid
-                && (*n == name
-                    || *exe == exe_path.to_lowercase()))
-            .map(|(pid, _, _, _)| *pid).collect();
-        // Descendants of roots, transitively.
-        let mut frontier = targets.clone();
-        while let Some(parent) = frontier.pop() {
-            for (pid, ppid, _, _) in &procs {
-                if *ppid == Some(parent) && *pid != my_pid
-                    && !targets.contains(pid) {
-                    targets.push(*pid);
-                    frontier.push(*pid);
-                }
-            }
-        }
+        let targets = kill_targets(&procs, exe_path, my_pid);
         if targets.is_empty() {
             diag::log(format!(
                 "force update {app_name}: process tree gone \
@@ -4896,8 +5189,6 @@ fn kill_process_tree_mode(exe_path: &str, app_name: &str,
         }
         diag::log(format!(
             "force update {app_name}: kill round {round} pids={targets:?}"));
-        // Children first so watchdogs die before parents.
-        targets.reverse();
         for pid in &targets {
             let pname = sys.process(sysinfo::Pid::from_u32(*pid))
                 .map(|p| p.name().to_string_lossy().into_owned())
@@ -4936,7 +5227,12 @@ fn kill_process_tree_mode(exe_path: &str, app_name: &str,
         return KillOutcome { closed: false,
                              access_denied: false, killed };
     }
-    if !verify_unlock {
+    if !verify_unlock
+        || !unlock_check_applies(
+            exe_path, PathBuf::from(exe_path).is_dir()) {
+        diag::log(format!(
+            "force update {app_name}: closed, no exe-unlock \
+             probe for {exe_path}"));
         return KillOutcome { closed: true,
                              access_denied: false, killed };
     }
@@ -6606,6 +6902,109 @@ mod tests {
         assert!(self_report_matches(lr, &asset));
     }
 
+    #[test]
+    fn reconcile_current_clears_stale_failure_and_deferred() {
+        // Field 2026-12-30: self-report baselined, owed=0,
+        // tile still said the failure. Proven current
+        // retires failure note + deferred/cooling/held busy.
+        for busy in ["Update deferred (in use)",
+                     "Update deferred (in use) · retry 11:41 AM",
+                     "Update deferred (approval declined)",
+                     "Update deferred (install not verified)",
+                     "Update held (rolled back)"] {
+            let r = reconcile_card(true, false, false, busy,
+                "Update failed: app would not close");
+            assert!(r.proven_current);
+            assert_eq!(r.note, "", "busy={busy}");
+            assert_eq!(r.busy, "", "busy={busy}");
+        }
+        // A landed confirmation survives current; only the
+        // deferred busy goes.
+        let r = reconcile_card(true, false, false,
+            "Update deferred (in use)",
+            "Updated to v2.11.0 · relaunch confirmed");
+        assert_eq!(r.note,
+                   "Updated to v2.11.0 · relaunch confirmed");
+        assert_eq!(r.busy, "");
+        // Active progress is not stale-note state.
+        let r = reconcile_card(true, false, false,
+            "Downloading…", "Update failed: boom");
+        assert_eq!(r.busy, "Downloading…");
+        assert_eq!(r.note, "");
+    }
+    #[test]
+    fn reconcile_owed_keeps_failure_and_deferred() {
+        // Owed: failure stays for Retry, deferred/cooling
+        // reason stays accurate, superseded outcome goes.
+        let r = reconcile_card(true, true, false,
+            "Update deferred (in use) · retry 11:41 AM",
+            "Update failed: app would not close");
+        assert!(!r.proven_current);
+        assert_eq!(r.note, "Update failed: app would not close");
+        assert_eq!(r.busy,
+                   "Update deferred (in use) · retry 11:41 AM");
+        let r = reconcile_card(true, true, false,
+            "Update held (rolled back)",
+            "Updated to v2.10.0 · relaunch confirmed");
+        assert_eq!(r.note, "");
+        assert_eq!(r.busy, "Update held (rolled back)");
+        let r = reconcile_card(true, true, false, "",
+            "Rolled back to v2.10.0");
+        assert_eq!(r.note, "");
+    }
+    #[test]
+    fn reconcile_unknown_and_absent_keep_failure() {
+        // Not proven current: failure must not be retired
+        // by an unknown verdict or a missing install, but
+        // deferred busy has nothing owed to wait on.
+        for (installed, unknown) in [(true, true),
+                                     (false, false)] {
+            let r = reconcile_card(installed, false, unknown,
+                "Update deferred (in use)",
+                "Update failed: app would not close");
+            assert!(!r.proven_current);
+            assert_eq!(r.note,
+                       "Update failed: app would not close");
+            assert_eq!(r.busy, "");
+        }
+    }
+    #[test]
+    fn kill_targets_match_mac_bundle_inner_process() {
+        // Homestead.app: root is Contents/MacOS/Homestead,
+        // its helper child follows, unrelated apps and our
+        // own pid never do. Children first.
+        let procs = vec![
+            (100, Some(1), "Homestead".into(),
+             "/Applications/Homestead.app/Contents/MacOS/Homestead".into()),
+            (101, Some(100), "homestead-helper".into(),
+             "/Applications/Homestead.app/Contents/MacOS/helper".into()),
+            (200, Some(1), "Picket".into(),
+             "/Applications/Picket.app/Contents/MacOS/Picket".into()),
+            (300, Some(1), "Homestead".into(),
+             "/Applications/Homestead.app/Contents/MacOS/Homestead".into()),
+        ];
+        let targets = kill_targets(
+            &procs, "/Applications/Homestead.app", 300);
+        assert_eq!(targets, vec![101, 100]);
+        // Windows exe: name match still selects the tree.
+        let procs = vec![
+            (100, Some(1), "Homestead.exe".into(),
+             "C:\\Apps\\Homestead.exe".into()),
+            (101, Some(100), "child.exe".into(),
+             "C:\\Apps\\child.exe".into()),
+        ];
+        assert_eq!(kill_targets(
+            &procs, "C:\\Apps\\Homestead.exe", 999),
+            vec![101, 100]);
+    }
+    #[test]
+    fn unlock_probe_skips_bundles() {
+        assert!(!unlock_check_applies(
+            "/Applications/Homestead.app", true));
+        assert!(unlock_check_applies(
+            "C:\\Apps\\Homestead.exe", false));
+        assert!(!unlock_check_applies("", false));
+    }
     #[test]
     fn cooling_until_is_failure_plus_one_hour() {
         assert_eq!(cooling_until_epoch(10_000, 0), 13_600);

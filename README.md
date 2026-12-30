@@ -186,6 +186,18 @@ state even when version detection lags, so the same asset
 is not reinstalled. Utility Closet's exe under Program
 Files (x86) resolves again. Same v0.1.0, rebuilt in place.
 
+**Patched 2026-12-30 (v0.1.0):** a tile no longer keeps a
+stale failure after the app proves current. If an app
+updated itself and self-reports up-to-date, or a check
+pass finds it current, the old "Update failed" note and
+any deferred/cooling reason clear with it (persisted
+note and backoffs included); while an update is still
+owed, the failure and deferred reason stay on the card.
+Force-closing a Mac app also works now: it asks the app
+to quit, waits, asks again, and only then force-kills
+the process inside the .app bundle, which the close
+path never matched before. Same v0.1.0, rebuilt in place.
+
 **Patched 2026-12-28 (v0.1.0):** Force means force.
 Homestead's desktop process belongs to its SYSTEM service,
 and force update used to defer to Homestead's own updater
