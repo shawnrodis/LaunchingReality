@@ -1,8 +1,11 @@
 //! Shared state + file command channel for Companion /
 //! Homestead. Launching Reality is the one GitHub catalog
-//! poller on the machine; consumers read `state.json` in
-//! <Documents>\Launching Reality instead of calling GitHub
-//! themselves, and drop command files in `commands\`.
+//! poller on the machine; consumers read `state.json`
+//! from its app dir — ~/Library/Application Support/
+//! Launching Reality on macOS (Documents is
+//! TCC-protected there), <Documents>\Launching Reality
+//! on Windows — instead of calling GitHub themselves,
+//! and drop command files in `commands\`.
 //! Results land in `results\<id>.json`. A command id that
 //! already has a result is never executed again.
 

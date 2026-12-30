@@ -11,6 +11,18 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-30 (v0.1.0):** On Mac my state, cache,
+icons, logs, and prefs moved out of Documents (which macOS
+guards with a permission prompt) into
+`~/Library/Application Support/Launching Reality`. The
+first launch copies the known small files and cached icons
+over once, leaves the old Documents folder in place, and
+never reads it again — even if that one copy is denied, so
+the prompt can never repeat. Windows paths are unchanged
+(`Documents\Launching Reality`), and the
+`LAUNCHING_REALITY_DIR` override still wins everywhere.
+Same v0.1.0, rebuilt in place.
+
 **Patched 2026-12-30 (v0.1.0):** Launching Reality is the
 one GitHub catalog authority per machine, and it now spends
 the shared unauthenticated quota (60/hr per IP) like it.
@@ -323,8 +335,10 @@ reinstalling the same version.
   the previous version stays available for rollback.
 - It publishes `state.json` for Companion/Homestead and
   takes remote commands (update-all and rollback included)
-  from a commands folder next to it; see the patch note
-  above.
+  from a commands folder next to it — in
+  `~/Library/Application Support/Launching Reality` on
+  Mac, `Documents\Launching Reality` on Windows; see the
+  patch note above.
 
 ## Install
 
