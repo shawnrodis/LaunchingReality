@@ -710,6 +710,7 @@ fn publish_state(shared: &SharedState, reason: &str) {
                                      &x.fingerprint()))
                 .unwrap_or(false),
             download_size: asset.map(|x| x.size),
+            latest_fingerprint: asset.map(|x| x.fingerprint()),
             busy: a.busy.clone(),
             note: a.note.clone(),
         }
@@ -728,6 +729,9 @@ fn publish_state(shared: &SharedState, reason: &str) {
             next_check_at: (next_check_at > 0)
                 .then_some(next_check_at),
             repo_list_at: meta.repo_list_at,
+            api_verified_at: meta.api_verified_at,
+            rate_remaining: catalog::rate_remaining()
+                .or(meta.rate_remaining),
         },
         updates_owed_count: owed,
         apps: app_states,
@@ -769,18 +773,41 @@ fn publish_state(shared: &SharedState, reason: &str) {
 /// Next scheduled check epoch: last pass end + interval +
 /// jitter, never in the past. Window hidden is not an
 /// input that stretches it — tray/hidden passes run at the
-/// foreground cadence; only Server mode, low quota, and
-/// rate-limit backoff do (catalog::interval_secs).
+/// foreground cadence; only Server mode stretches the
+/// periodic pass (low quota stretches API work inside
+/// the pass, not local/feed detection).
 fn next_check_epoch(last_pass_end: u64, interval_secs: u64,
                     jitter_secs: i64, now: u64) -> u64 {
     let base = last_pass_end as i64 + interval_secs as i64
         + jitter_secs;
     (base.max(now as i64)) as u64
 }
+/// Staggered next check (pure): phase-aligned to this
+/// machine's deterministic offset within the interval, so
+/// machines sharing one IP (and one GitHub quota) spread
+/// their passes across the window instead of aligning,
+/// plus small per-pass jitter. The shift is at most half
+/// an interval either way, then the phase holds.
+fn staggered_next_epoch(last_pass_end: u64, interval_secs: u64,
+                        offset_secs: u64, jitter_secs: i64,
+                        now: u64) -> u64 {
+    if interval_secs == 0 {
+        return next_check_epoch(last_pass_end, 0,
+                                jitter_secs, now);
+    }
+    let interval = interval_secs as i64;
+    let base = last_pass_end as i64 + interval;
+    let phase = base.rem_euclid(interval);
+    let mut delta = (offset_secs as i64).rem_euclid(interval)
+        - phase;
+    if delta > interval / 2 { delta -= interval; }
+    if delta < -interval / 2 { delta += interval; }
+    ((base + delta + jitter_secs).max(now as i64)) as u64
+}
 fn jitter_secs() -> i64 {
     (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() % 61).unwrap_or(0)) as i64 - 30
+        .map(|d| d.as_nanos() % 31).unwrap_or(0)) as i64 - 15
 }
 
 // ---- update-all plan (pure) ----
@@ -3747,8 +3774,17 @@ fn schedule_after_pass(shared: &SharedState,
             "schedule: interval {interval}s              server_mode={server_mode} hidden={window_hidden}              (hidden runs at foreground cadence)"));
         *last_interval = Some(interval);
     }
-    let next = next_check_epoch(now_epoch(), interval,
-                                jitter_secs(), now_epoch());
+    let offset = catalog::stagger_offset_secs(interval);
+    let next = staggered_next_epoch(now_epoch(), interval,
+                                    offset, jitter_secs(),
+                                    now_epoch());
+    diag::log_throttled("schedule-stagger", format!(
+        "schedule: machine phase offset {offset}s of {interval}s, next check in {}s, rate {:?}, API spacing {}s",
+        next.saturating_sub(now_epoch()),
+        catalog::rate_remaining(),
+        catalog::github_api_interval_secs(
+            catalog::rate_remaining(),
+            catalog::backoff_secs())), 3600);
     if let Ok(mut s) = shared.lock() {
         s.next_check_at = next;
     }
@@ -6903,9 +6939,22 @@ mod tests {
         // 5-minute cadence + jitter, anchored to pass end.
         assert_eq!(next_check_epoch(1000, 300, 30, 1000), 1330);
         assert_eq!(next_check_epoch(1000, 300, -30, 1000), 1270);
-        // Server mode / backoff intervals pass through.
+        // Server mode interval passes through.
         assert_eq!(next_check_epoch(1000, 1800, 0, 1000), 2800);
         assert_eq!(next_check_epoch(1000, 630, 0, 1000), 1630);
+        // Stagger: phase aligns to the machine offset and
+        // then holds a steady interval; shift is bounded
+        // to half an interval, never into the past.
+        let first = staggered_next_epoch(1000, 300, 42, 0, 1000);
+        assert_eq!(first % 300, 42);
+        assert!((1150..=1450).contains(&first), "{first}");
+        assert_eq!(staggered_next_epoch(first, 300, 42, 0, first),
+                   first + 300);
+        // A different machine lands on a different phase.
+        assert_ne!(staggered_next_epoch(1000, 300, 200, 0, 1000) % 300,
+                   42);
+        assert_eq!(staggered_next_epoch(1000, 300, 42, 0, 5000),
+                   5000);
         // Never in the past (long action overran the slot).
         assert_eq!(next_check_epoch(1000, 300, 0, 5000), 5000);
         // Hidden does not stretch the interval.

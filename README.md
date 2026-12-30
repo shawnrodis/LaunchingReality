@@ -11,6 +11,26 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-30 (v0.1.0):** Launching Reality is the
+one GitHub catalog authority per machine, and it now spends
+the shared unauthenticated quota (60/hr per IP) like it.
+Periodic checks phase-stagger per machine (hostname hash)
+so several machines on one IP don't align; local detection,
+feed checks, installs, and `state.json` publishing stay at
+roughly five minutes whatever the quota, while the
+API-spending work (hourly repo list and full releases
+refresh) stretches to every 2–4 hours as the rate limit
+runs low, the full refresh only runs with healthy quota
+and skips repos the API verified within the hour, and a
+hard backoff still serves cache until reset. A manual
+check always runs a real pass. Freshness is honest: a
+cache-only pass no longer moves "last successful check"
+or reads fresh, and `state.json` now also carries each
+app's latest asset fingerprint plus the catalog's last
+API verification and rate remaining, so my other apps can
+defer to it instead of calling GitHub themselves (a stale
+catalog still says so, with the reason).
+
 **Patched 2026-12-28 (v0.1.0):** Defender false-positive
 audit, second pass. The recovery build still spawned
 reg.exe at startup for the OS version and on every

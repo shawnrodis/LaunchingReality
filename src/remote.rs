@@ -64,6 +64,13 @@ pub struct CatalogState {
     pub next_check_at: Option<u64>,
     #[serde(default)]
     pub repo_list_at: Option<u64>,
+    /// Last GitHub API (200/304) verification; feed-only
+    /// verification moves last_success_at, not this.
+    #[serde(default)]
+    pub api_verified_at: Option<u64>,
+    /// Last seen GitHub rate-limit remaining, when known.
+    #[serde(default)]
+    pub rate_remaining: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,6 +107,13 @@ pub struct AppState {
     pub rollback_hold: bool,
     #[serde(default)]
     pub download_size: Option<u64>,
+    /// Latest platform asset fingerprint
+    /// (name|size|updated_at|digest): a consumer app
+    /// compares its own installed fingerprint against
+    /// this instead of calling GitHub itself. Only
+    /// meaningful while the catalog is not stale.
+    #[serde(default)]
+    pub latest_fingerprint: Option<String>,
     #[serde(default)]
     pub busy: String,
     #[serde(default)]
@@ -454,6 +468,8 @@ mod tests {
                 stale_since: None,
                 next_check_at: Some(1798490040),
                 repo_list_at: Some(1798489700),
+                api_verified_at: Some(1798489700),
+                rate_remaining: Some(42),
             },
             updates_owed_count: 1,
             apps: vec![AppState {
@@ -470,6 +486,8 @@ mod tests {
                 rollback_version: Some("1.2.0".into()),
                 rollback_hold: false,
                 download_size: Some(123),
+                latest_fingerprint: Some(
+                    "Picket-Setup.exe|123|2026-12-30T00:00:00Z|sha256:abc".into()),
                 busy: String::new(), note: String::new(),
             }],
         };
@@ -479,6 +497,18 @@ mod tests {
         assert_eq!(v["catalog"]["last_success_at"], 1798489700);
         assert_eq!(v["apps"][0]["update_state"], "owed");
         assert_eq!(v["apps"][0]["rollback_available"], true);
+        assert!(v["apps"][0]["latest_fingerprint"].as_str()
+            .unwrap().starts_with("Picket-Setup.exe|123|"));
+        assert_eq!(v["catalog"]["api_verified_at"], 1798489700);
+        assert_eq!(v["catalog"]["rate_remaining"], 42);
+        // Older state.json without the new fields parses.
+        let old: AppState = serde_json::from_value(serde_json::json!({
+            "id": "Picket", "label": "Picket", "installed": true,
+            "installed_version": "1.3.0",
+            "latest_version": "1.3.0", "patch_at": null,
+            "last_updated_at": null, "update_state": "current",
+            "force_backoff": null })).unwrap();
+        assert_eq!(old.latest_fingerprint, None);
         assert_eq!(v["updates_owed_count"], 1);
     }
 

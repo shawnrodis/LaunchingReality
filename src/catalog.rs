@@ -445,6 +445,13 @@ pub struct CatalogMeta {
     pub stale_reason: Option<String>,
     pub stale_since: Option<u64>,
     pub repo_list_at: Option<u64>,
+    /// Last time the GitHub *API* (not the atom feed)
+    /// verified catalog data with a 200/304. Feed-unchanged
+    /// moves last_success_at; only API verification moves
+    /// this, so consumers can tell the two apart.
+    pub api_verified_at: Option<u64>,
+    /// Last seen x-ratelimit-remaining, when known.
+    pub rate_remaining: Option<i64>,
 }
 impl CatalogMeta {
     pub fn stale(&self) -> bool { self.stale_reason.is_some() }
@@ -503,6 +510,8 @@ pub fn load_catalog_meta() -> CatalogMeta {
             .filter(|t| !t.is_empty()),
         stale_since: meta_stamp("stale-since.txt"),
         repo_list_at: meta_stamp("last-repos.txt"),
+        api_verified_at: meta_stamp("api-verified.txt"),
+        rate_remaining: rate_remaining(),
     }
 }
 fn save_catalog_meta(meta: &CatalogMeta) {
@@ -512,6 +521,7 @@ fn save_catalog_meta(meta: &CatalogMeta) {
     stamp("last-success.txt", meta.last_success_at);
     stamp("last-attempt.txt", meta.last_attempt_at);
     stamp("stale-since.txt", meta.stale_since);
+    stamp("api-verified.txt", meta.api_verified_at);
     write_atomic(&stamp_path("stale-reason.txt"),
                  meta.stale_reason.as_deref().unwrap_or(""));
 }
@@ -551,27 +561,87 @@ pub fn rate_remaining() -> Option<i64> {
     let r = RATE_REMAINING.load(std::sync::atomic::Ordering::Relaxed);
     if r >= 0 { Some(r) } else { None }
 }
-/// How long the engine should wait before the next pass, given
-/// the last seen quota. Low quota stretches the interval instead
-/// of spending the fleet's remaining calls on 304s.
+/// How long the engine should wait before the next pass.
+/// The periodic pass is local detection + atom-feed checks
+/// (zero API calls), so it stays ~5 minutes whatever the
+/// quota: known-owed installs, busy state, and state.json
+/// publishing must not stall behind a low rate limit. Only
+/// the API-spending parts stretch (github_api_interval_secs
+/// / hourly_api_interval_secs below), and a hard backoff
+/// makes the pass serve cache with no GitHub calls at all.
 ///
 /// Window visibility is NOT an input: tray-hidden updates run
 /// at the same ~5-minute cadence as foreground ones, installs
 /// and self-update included. Only Server mode slows checks to
-/// 30 minutes. Rate-limit backoff still applies either way.
+/// 30 minutes.
 pub fn suggested_interval_secs(server_mode: bool,
                                _window_hidden: bool) -> u64 {
-    interval_secs(server_mode, backoff_secs(), rate_remaining())
+    interval_secs(server_mode)
 }
-fn interval_secs(server_mode: bool, backoff: i64,
-                 rate: Option<i64>) -> u64 {
-    if server_mode { return 30 * 60; }
-    if backoff > 0 { return (backoff as u64 + 30).max(5 * 60); }
+fn interval_secs(server_mode: bool) -> u64 {
+    if server_mode { 30 * 60 } else { 5 * 60 }
+}
+
+/// Minimum spacing for API-spending release passes, by the
+/// last seen quota (pure). The unauthenticated budget is
+/// 60/hr per IP shared by every machine and app on it, so
+/// as remaining falls the API cadence doubles, then
+/// quadruples; a hard backoff waits for the reset. Feed
+/// checks and local detection are not gated by this, and an
+/// explicit check bypasses it (backoff still honored).
+pub fn github_api_interval_secs(rate: Option<i64>,
+                                backoff: i64) -> u64 {
+    if backoff > 0 { return backoff as u64 + 30; }
     match rate {
-        Some(r) if r <= 10 => 30 * 60,
-        Some(r) if r <= 25 => 15 * 60,
+        Some(r) if r < 15 => 20 * 60,
+        Some(r) if r <= 30 => 10 * 60,
         _ => 5 * 60,
     }
+}
+/// Repo-list / full-releases-refresh cadence (pure): hourly
+/// while quota is healthy, stretched with the same bands.
+/// The full refresh is ~11 conditional calls a pass; three
+/// machines doing it hourly is most of the shared budget.
+pub fn hourly_api_interval_secs(rate: Option<i64>) -> i64 {
+    match rate {
+        Some(r) if r < 15 => 4 * 3600,
+        Some(r) if r <= 30 => 2 * 3600,
+        _ => 3600,
+    }
+}
+/// Deterministic per-machine phase offset in [0, window)
+/// (pure): FNV-1a over the machine identity, so the three
+/// machines sharing one IP spread their periodic and hourly
+/// API passes across the window instead of aligning.
+pub fn machine_offset_secs(identity: &str, window: u64) -> u64 {
+    if window == 0 { return 0; }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in identity.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % window
+}
+/// Stable identity for staggering: hostname when the OS
+/// exposes it, else user + home path (differs per machine
+/// in practice). No child processes (Defender hardening).
+pub fn machine_identity() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() { return v; }
+        }
+    }
+    if let Ok(v) = std::fs::read_to_string("/etc/hostname") {
+        if !v.trim().is_empty() { return v.trim().to_string(); }
+    }
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER")).unwrap_or_default();
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    format!("{user}@{home}")
+}
+pub fn stagger_offset_secs(window: u64) -> u64 {
+    machine_offset_secs(&machine_identity(), window)
 }
 /// Backoff decision (pure): low quota backs off to reset;
 /// a 403/429 with no reset header still backs off five
@@ -839,15 +909,22 @@ pub struct CatalogFetch {
 /// stays labeled stale. The old rule moved it only on a
 /// fully clean pass, so one rate-limited repo pinned it at
 /// "never" while fresh fingerprints were being installed.
-/// A pass that verified nothing (backoff/cache fallback)
-/// never moves it. Only a fully clean pass clears stale.
+/// A pass that verified nothing over the network (cache
+/// only) never moves it and is labeled stale
+/// ("unverified-cache") even when nothing errored, so
+/// consumers deferring to this catalog know not to trust
+/// it as fresh. Only a verified clean pass clears stale.
 fn apply_catalog_outcome(meta: &mut CatalogMeta,
                          stale_reason: Option<String>,
                          verified_any: bool, now: i64) {
     meta.last_attempt_at = Some(now as u64);
-    if verified_any || stale_reason.is_none() {
+    if verified_any {
         meta.last_success_at = Some(now as u64);
     }
+    let stale_reason = match (stale_reason, verified_any) {
+        (None, false) => Some("unverified-cache".to_string()),
+        (reason, _) => reason,
+    };
     match stale_reason {
         None => {
             meta.stale_reason = None;
@@ -868,16 +945,41 @@ fn finish_meta(meta: &mut CatalogMeta, stale_reason: Option<String>,
         let until = read_stamp("backoff-until.txt");
         (until > now).then_some(until as u64)
     };
+    meta.rate_remaining = rate_remaining();
     apply_catalog_outcome(meta, stale_reason, verified_any, now);
     save_catalog_meta(meta);
     crate::diag::log(format!(
-        "catalog freshness: {} last_success_at={:?}          last_attempt_at={:?} stale_reason={:?}          stale_since={:?} rate_limit_until={:?}",
+        "catalog freshness: {} last_success_at={:?}          last_attempt_at={:?} stale_reason={:?}          stale_since={:?} rate_limit_until={:?}          api_verified_at={:?} rate_remaining={:?}",
         crate::remote::catalog_age_label(
             meta.last_success_at, now as u64,
             meta.stale_reason.as_deref()),
         meta.last_success_at, meta.last_attempt_at,
         meta.stale_reason, meta.stale_since,
-        meta.rate_limit_until));
+        meta.rate_limit_until, meta.api_verified_at,
+        meta.rate_remaining));
+}
+
+/// Per-repo epoch of the last API-verified releases fetch
+/// (200/304). The hourly full refresh skips repos verified
+/// within the hour — a manual check or a just-landed patch
+/// already proved them; re-asking spends shared quota.
+fn api_verified_path() -> PathBuf {
+    cache_dir().join("api-verified.json")
+}
+fn load_api_verified() -> HashMap<String, i64> {
+    std::fs::read_to_string(api_verified_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn save_api_verified(m: &HashMap<String, i64>) {
+    if let Ok(s) = serde_json::to_string(m) {
+        write_atomic(&api_verified_path(), &s);
+    }
+}
+/// Full-refresh skip decision (pure): API-verified within
+/// the last hour needs no fresh conditional call.
+fn api_fresh(verified_at: Option<i64>, now: i64) -> bool {
+    verified_at.map(|t| now - t < 3600).unwrap_or(false)
 }
 
 fn cached_fetch(note: String, reason: &str) -> CatalogFetch {
@@ -978,8 +1080,21 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         "https://api.github.com/users/{OWNER}/repos?per_page=100&type=owner");
     let cached_repos = read_cached_json(&repos_url);
     let last_repos = read_stamp("last-repos.txt");
+    // Hourly API work is staggered per machine (0-30 min
+    // phase) and stretched as quota falls; an explicit
+    // check bypasses both. The 5-minute feed/local pass
+    // above is never gated by quota.
+    let rate = rate_remaining();
+    let hourly = hourly_api_interval_secs(rate);
+    let phase = stagger_offset_secs(1800) as i64;
+    if !force && rate.map(|r| r <= 30).unwrap_or(false) {
+        crate::diag::log_throttled("catalog-api-cadence",
+            format!("catalog: rate {rate:?} left, API cadence stretched (hourly work every {}h, release-pass spacing {}s); feed/local checks stay ~5min",
+                hourly / 3600,
+                github_api_interval_secs(rate, backoff)), 3600);
+    }
     let repos_due = cached_repos.is_none() || force
-        || now - last_repos > 3600;
+        || now - last_repos > hourly + phase;
     let repos = if repos_due {
         match get_json_cached(&repos_url, &mut etags) {
             Ok(fetched) => {
@@ -990,6 +1105,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
                     else { "cache fallback (stale)" }));
                 if fetched.verified {
                     verified_any = true;
+                    meta.api_verified_at = Some(now as u64);
                     write_stamp("last-repos.txt", now);
                     meta.repo_list_at = Some(now as u64);
                 } else if let Some(reason) = fetched.stale_reason {
@@ -1020,11 +1136,23 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
     };
     // Safety net: full releases refresh hourly while quota
     // allows, even if feeds look unchanged (asset-only
-    // same-version swap the feed missed).
+    // same-version swap the feed missed). It is the big
+    // spender (~11 calls), so it only runs with healthy
+    // quota (>30 left) on this machine's staggered phase;
+    // deferred, the stamp stays put and a later tick
+    // retries once quota recovers. An explicit check does
+    // not force it — changed feeds still fetch per repo.
     let last_full = read_stamp("last-full-check.txt");
-    let quota_ok = rate_remaining().map(|r| r > 25)
+    let quota_ok = rate_remaining().map(|r| r > 30)
         .unwrap_or(true);
-    let full = now - last_full > 3600 && quota_ok;
+    let full_due = now - last_full > hourly + phase;
+    let full = full_due && quota_ok;
+    if full_due && !quota_ok {
+        crate::diag::log_throttled("catalog-full-deferred",
+            format!("catalog: full releases refresh deferred, rate {:?} left (needs >30); feed checks continue",
+                rate_remaining()), 3600);
+    }
+    let mut api_verified = load_api_verified();
     let mut releases = HashMap::new();
     let mut api_calls = 0u32;
     let mut feed_unknown = 0u32;
@@ -1036,7 +1164,11 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         let url = format!(
             "https://api.github.com/repos/{OWNER}/{name}/releases?per_page=10");
         let cached = read_cached_json(&url);
-        let feed = if full || cached.is_none() {
+        // Full refresh skips repos the API verified within
+        // the hour; their feed still gets checked.
+        let feed = if cached.is_none()
+            || (full && !api_fresh(
+                api_verified.get(&name).copied(), now)) {
             FeedStatus::Changed
         } else {
             releases_changed(&name, &mut etags)
@@ -1062,6 +1194,8 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
                 Ok(fetched) => {
                     if fetched.verified {
                         verified_any = true;
+                        meta.api_verified_at = Some(now as u64);
+                        api_verified.insert(name.clone(), now);
                     }
                     if !fetched.verified {
                         if let Some(reason) =
@@ -1100,6 +1234,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
     if full && stale_reason.is_none() {
         write_stamp("last-full-check.txt", now);
     }
+    save_api_verified(&api_verified);
     save_etags(&etags);
     crate::diag::log(format!(
         "catalog: pass done, {api_calls} releases API call(s), verified_any={verified_any}, rate {:?}",
@@ -1468,21 +1603,31 @@ mod tests {
     }
     #[test]
     fn server_mode_interval_is_long() {
-        assert_eq!(interval_secs(true, 0, None), 30 * 60);
-        assert_eq!(interval_secs(true, 0, Some(99)), 30 * 60);
+        assert_eq!(interval_secs(true), 30 * 60);
     }
     #[test]
     fn hidden_window_updates_at_foreground_cadence() {
         // Tray-hidden must check (and install) as often as
-        // foreground; only Server mode and rate-limit
-        // backoff/low quota stretch the interval.
-        assert_eq!(interval_secs(false, 0, None), 5 * 60);
-        assert_eq!(interval_secs(false, 0, Some(99)), 5 * 60);
+        // foreground. The periodic pass is local + feed
+        // (zero API calls), so low quota never stretches
+        // it; only Server mode does. API-spending cadence
+        // stretches separately, by rate band.
+        assert_eq!(interval_secs(false), 5 * 60);
         assert_eq!(suggested_interval_secs(false, true),
                    suggested_interval_secs(false, false));
-        assert_eq!(interval_secs(false, 600, Some(99)), 630);
-        assert_eq!(interval_secs(false, 0, Some(20)), 15 * 60);
-        assert_eq!(interval_secs(false, 0, Some(5)), 30 * 60);
+        assert_eq!(github_api_interval_secs(None, 0), 5 * 60);
+        assert_eq!(github_api_interval_secs(Some(31), 0), 5 * 60);
+        assert_eq!(github_api_interval_secs(Some(30), 0), 10 * 60);
+        assert_eq!(github_api_interval_secs(Some(15), 0), 10 * 60);
+        assert_eq!(github_api_interval_secs(Some(14), 0), 20 * 60);
+        assert_eq!(github_api_interval_secs(Some(0), 0), 20 * 60);
+        // Hard backoff honors the reset, whatever the rate.
+        assert_eq!(github_api_interval_secs(Some(99), 600), 630);
+        assert_eq!(hourly_api_interval_secs(None), 3600);
+        assert_eq!(hourly_api_interval_secs(Some(31)), 3600);
+        assert_eq!(hourly_api_interval_secs(Some(30)), 7200);
+        assert_eq!(hourly_api_interval_secs(Some(15)), 7200);
+        assert_eq!(hourly_api_interval_secs(Some(14)), 14400);
     }
     #[test]
     fn names_prettify() {
@@ -1589,6 +1734,34 @@ mod tests {
         assert_eq!(meta.last_success_at, Some(1_798_501_200));
         assert!(!meta.stale());
         assert_eq!(meta.stale_since, None);
+        // Cache-only pass (nothing verified, nothing
+        // errored) must not move last_success or read
+        // fresh: it is labeled unverified-cache.
+        apply_catalog_outcome(&mut meta, None, false, 1_798_501_800);
+        assert_eq!(meta.last_success_at, Some(1_798_501_200));
+        assert_eq!(meta.stale_reason.as_deref(),
+                   Some("unverified-cache"));
+    }
+
+    #[test]
+    fn machine_offset_stable_and_in_range() {
+        for window in [300u64, 1800, 3600] {
+            let a = machine_offset_secs("DESKTOP-ONE", window);
+            assert_eq!(a, machine_offset_secs("DESKTOP-ONE", window),
+                       "same machine, same phase");
+            assert!(a < window);
+        }
+        assert_eq!(machine_offset_secs("x", 0), 0);
+        // Distinct machines spread: not all one phase.
+        let phases: std::collections::HashSet<u64> =
+            ["DESKTOP-ONE", "LAPTOP-TWO", "MINI-THREE", "MAC-FOUR"]
+                .iter().map(|n| machine_offset_secs(n, 300))
+                .collect();
+        assert!(phases.len() > 1, "{phases:?}");
+        // Full-refresh skip: API-verified within the hour.
+        assert!(api_fresh(Some(1000), 1000 + 3599));
+        assert!(!api_fresh(Some(1000), 1000 + 3600));
+        assert!(!api_fresh(None, 1000));
     }
 
     fn test_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
