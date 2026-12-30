@@ -407,6 +407,33 @@ mod tests {
     use super::*;
     use crate::catalog::Asset;
 
+    #[test]
+    fn phone_command_allowlist_and_digest() {
+        let ok = PhoneCommand {
+            id: "phone-1".into(), kind: "apk".into(),
+            repo: "Toolbox".into(), name: "Toolbox".into(),
+            version: "1.3.22".into(),
+            url: "https://github.com/shawnrodis/Toolbox/releases/download/v1.3.22/Toolbox_v1.3.22.apk".into(),
+            size: 10,
+            digest: format!("sha256:{}", "a".repeat(64)),
+            requested_at: 1,
+        };
+        assert!(valid_phone_command(&ok));
+        let mut bad = ok.clone();
+        bad.url = "https://example.com/x.apk".into();
+        assert!(!valid_phone_command(&bad));
+        bad = ok.clone(); bad.repo = "Other".into();
+        assert!(!valid_phone_command(&bad));
+        bad = ok.clone(); bad.digest = "sha256:short".into();
+        assert!(!valid_phone_command(&bad));
+        bad = ok.clone();
+        bad.repo = "Lumpiacraft".into();
+        assert!(!valid_phone_command(&bad));
+        bad.kind = "web".into();
+        bad.url = "https://shawnrodis.github.io/Lumpiacraft/".into();
+        assert!(valid_phone_command(&bad));
+    }
+
     fn app(installed: bool, needed: bool, unknown: bool)
         -> AppInfo {
         AppInfo {
@@ -623,5 +650,72 @@ mod tests {
         // No tmp litter.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Desktop -> phone install (Send to phone): LR writes one
+/// command file per press; Homestead desktop (the paired
+/// side) forwards it to Companion over its authenticated
+/// reverse channel and writes the outcome to phone-results.
+/// LR itself holds no pairing token, so an unpaired computer
+/// gets an honest unpaired result, never a silent drop.
+pub fn phone_commands_dir() -> PathBuf {
+    diag::app_dir().join("phone-commands")
+}
+pub fn phone_results_dir() -> PathBuf {
+    diag::app_dir().join("phone-results")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhoneCommand {
+    pub id: String,
+    /// apk | web (Lumpiacraft has no APK; web link only).
+    pub kind: String,
+    pub repo: String,
+    pub name: String,
+    pub version: String,
+    pub url: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub digest: String,
+    pub requested_at: u64,
+}
+
+/// The only repos a phone command may name, with the Android
+/// package Companion must verify inside the APK. Web-only
+/// Lumpiacraft has no package.
+pub fn phone_package(repo: &str) -> Option<Option<&'static str>> {
+    match repo {
+        "Toolbox" => Some(Some("com.shawnrodis.toolbox")),
+        "PhotoCraftExpress" =>
+            Some(Some("com.shawnrodis.photocraftexpress")),
+        "Homestead" =>
+            Some(Some("com.shawnrodis.homesteadcompanion")),
+        "Lumpiacraft" => Some(None),
+        _ => None,
+    }
+}
+
+/// Pure validation shared by LR (write side) and tests;
+/// Homestead and Companion re-validate independently.
+pub fn valid_phone_command(cmd: &PhoneCommand) -> bool {
+    if !valid_id(&cmd.id) { return false; }
+    let Some(pkg) = phone_package(&cmd.repo) else {
+        return false;
+    };
+    match cmd.kind.as_str() {
+        "apk" => pkg.is_some()
+            && cmd.url.starts_with(&format!(
+                "https://github.com/shawnrodis/{}/releases/download/",
+                cmd.repo))
+            && cmd.url.ends_with(".apk")
+            && cmd.size > 0
+            && cmd.digest.strip_prefix("sha256:")
+                .map(|d| d.len() == 64
+                    && d.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or(false),
+        "web" => cmd.url.starts_with("https://"),
+        _ => false,
     }
 }

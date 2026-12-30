@@ -137,6 +137,7 @@ struct App {
     search: String,
     search_focus: bool,
     detail: Option<String>, // repo
+    phone_status: Option<String>,
     launch_opts: Option<(String, String)>, // repo, args being edited
     confirm: Option<(String, String, String)>, // repo, action, version
     show_settings: bool,
@@ -503,7 +504,7 @@ impl App {
                 .unwrap_or(false));
         Self {
             shared, cmd, filter: Filter::All,
-            search: String::new(), search_focus: false, detail: None, launch_opts: None, confirm: None,
+            search: String::new(), search_focus: false, detail: None, phone_status: None, launch_opts: None, confirm: None,
             show_settings: false, settings_tab: 0, storage_sizes: Default::default(),
             status_note: String::new(),
             update_gate: engine::UpdateGate::default(),
@@ -2650,6 +2651,30 @@ impl App {
                             .size(11.0).color(MUTED));
                         if ui.button("Copy link").clicked() {
                             ctx.copy_text(app.qr_url());
+                        }
+                        let can_send = app.android.is_some()
+                            || !app.web_url.is_empty();
+                        let send = ui.add_enabled(can_send,
+                            egui::Button::new(
+                                "Send to phone"))
+                            .on_disabled_hover_text(
+                                "No Android or web version to send")
+                            .on_hover_text(
+                                "Needs a phone paired with Homestead on this computer; you confirm on the phone");
+                        if send.clicked() {
+                            self.phone_status = Some(
+                                match engine::send_to_phone(app) {
+                                    Ok(m) => m,
+                                    Err(e) => e,
+                                });
+                        }
+                        ui.label(egui::RichText::new(
+                            "Send to phone needs a phone paired with Homestead on this computer; nothing installs without your confirmation on the phone.")
+                            .size(11.0).color(MUTED));
+                        if let Some(status) =
+                            &self.phone_status {
+                            ui.label(egui::RichText::new(status)
+                                .size(11.5).color(CYAN));
                         }
                     });
                 });

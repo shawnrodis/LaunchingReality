@@ -4077,9 +4077,78 @@ pub fn spawn_engine(shared: SharedState) -> Sender<Cmd> {
 /// with an existing result is never re-executed (the
 /// existing result is the answer). Invalid commands and
 /// missing confirm get a failed result once, audit-logged.
+/// Send to phone: queue one phone command for Homestead
+/// desktop to forward over its paired reverse channel.
+/// Needs a phone paired with Homestead on this computer;
+/// unpaired comes back as a phone-result, logged here.
+pub fn send_to_phone(app: &AppInfo) -> Result<String, String> {
+    let (kind, url, size, digest) = match &app.android {
+        Some(a) => ("apk", a.url.clone(), a.size, a.digest.clone()),
+        None if !app.web_url.is_empty() =>
+            ("web", app.web_url.clone(), 0, String::new()),
+        None => return Err(
+            "No Android or web version to send.".into()),
+    };
+    let cmd = remote::PhoneCommand {
+        id: format!("phone-{}-{}",
+            remote::now_epoch(), std::process::id()),
+        kind: kind.into(), repo: app.repo.clone(),
+        name: app.name.clone(), version: app.version.clone(),
+        url, size, digest,
+        requested_at: remote::now_epoch(),
+    };
+    if !remote::valid_phone_command(&cmd) {
+        diag::log(format!(
+            "phone-send: {} refused locally (not an allowlisted verified {} asset)",
+            app.repo, kind));
+        return Err("That download is not a verified             phone asset yet — check for updates, then retry."
+            .into());
+    }
+    let path = remote::phone_commands_dir()
+        .join(format!("{}.json", cmd.id));
+    remote::write_json_atomic(&path, &cmd)?;
+    diag::log(format!(
+        "phone-send: queued {} {} v{} id={} (needs a phone paired with Homestead on this computer; confirm on the phone)",
+        kind, app.repo, app.version, cmd.id));
+    Ok(format!(
+        "Sent to your paired phone — confirm on the phone.          Needs a phone paired with Homestead on this          computer."))
+}
+
+fn poll_phone_results() {
+    let Ok(entries) =
+        std::fs::read_dir(remote::phone_results_dir())
+    else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().map(|e| e != "json")
+            .unwrap_or(true) { continue; }
+        let Ok(text) = std::fs::read_to_string(&path)
+        else { continue };
+        let v: serde_json::Value =
+            serde_json::from_str(&text)
+                .unwrap_or(serde_json::Value::Null);
+        let state = v["state"].as_str().unwrap_or("unknown");
+        let detail = v["detail"].as_str().unwrap_or("");
+        let repo = v["repo"].as_str().unwrap_or("?");
+        if state == "unpaired" {
+            diag::log_transition(
+                "phone-send-unpaired", format!(
+                "phone-send: {repo} not sent — no phone paired with Homestead on this computer ({detail}); pair in Companion, then press Send to phone again"));
+        } else {
+            diag::log(format!(
+                "phone-send: {repo} outcome state={state} detail={detail}"));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 fn command_poller(tx: Sender<Cmd>) {
     let _ = std::fs::create_dir_all(remote::commands_dir());
     let _ = std::fs::create_dir_all(remote::results_dir());
+    let _ = std::fs::create_dir_all(
+        remote::phone_commands_dir());
+    let _ = std::fs::create_dir_all(
+        remote::phone_results_dir());
     let mut seen: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut last_prune = std::time::Instant::now()
@@ -4158,6 +4227,7 @@ fn command_poller(tx: Sender<Cmd>) {
                 }
             }
         }
+        poll_phone_results();
         if last_prune.elapsed().as_secs() >= 3600 {
             last_prune = std::time::Instant::now();
             remote::prune_channel(500);
