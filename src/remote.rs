@@ -517,12 +517,21 @@ mod tests {
         // Desktop-parity actions: reinstall + toggles need
         // an app, check-updates/always-force do not, and
         // arming always-force needs confirm.
-        for action in ["reinstall", "auto-update-on",
-                       "auto-update-off"] {
+        for action in ["auto-update-on", "auto-update-off"] {
             let text = format!(
                 r#"{{"id":"c9","action":"{action}","app":"Picket"}}"#);
             assert_eq!(parse_command(&text, "c9").unwrap().action,
                        action);
+        }
+        // Reinstall/close are destructive: confirm required.
+        for action in ["reinstall", "close"] {
+            let text = format!(
+                r#"{{"id":"c9","action":"{action}","app":"Picket"}}"#);
+            assert_eq!(parse_command(&text, "c9").unwrap_err(),
+                       "confirm-required");
+            let text = format!(
+                r#"{{"id":"c9","action":"{action}","app":"Picket","confirm":true}}"#);
+            assert!(parse_command(&text, "c9").is_ok());
         }
         assert_eq!(parse_command(
             r#"{"id":"c10","action":"check-updates"}"#, "c10")
