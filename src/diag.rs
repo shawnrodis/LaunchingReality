@@ -192,7 +192,12 @@ pub fn fingerprint_path() -> PathBuf { app_dir().join("installed-fingerprint.txt
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static LOCK: Mutex<()> = Mutex::new(());
 
+static STARTED: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
+static UPDATE_STATUS: Mutex<String> = Mutex::new(String::new());
+
 pub fn init() {
+    let _ = STARTED.set(std::time::Instant::now());
     // macOS: one-time Documents -> Application Support
     // migration before the first prefs/state/log read.
     let _ = migrate_macos_legacy_once();
@@ -280,9 +285,14 @@ pub fn write_downloads_diagnostic(reason: &str, trigger: &str)
     let name = format!(
         "LaunchingReality-diagnostic-{reason}-{secs}.log");
     let path = dir.join(&name);
+    // Health line first, then the diagnostic header, then
+    // the copied log (its own health line dropped — one only).
+    let copy = copy_log_text();
+    let (health, rest) = copy.split_once('\n')
+        .unwrap_or((copy.as_str(), ""));
     let body = format!(
-        "Launching Reality diagnostic ({reason})\n         trigger: {}\n\n{}\n",
-        sanitize_spawn_arg(trigger), copy_log_text());
+        "{health}\nLaunching Reality diagnostic ({reason})\n         trigger: {}\n\n{rest}\n",
+        sanitize_spawn_arg(trigger));
     if std::fs::write(&path, body).is_err() { return None; }
     // Prune to newest 10 diagnostic copies.
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -433,6 +443,209 @@ pub fn log_spawn_exit(context: &str, pid: Option<u32>,
     }
 }
 
+
+/// Record the self-update verdict for the health line
+/// (set by the engine after each catalog pass).
+pub fn set_update_status(status: &str) {
+    if let Ok(mut slot) = UPDATE_STATUS.lock() {
+        *slot = status.to_string();
+    }
+}
+fn update_status() -> String {
+    UPDATE_STATUS.lock().ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.clone())
+        .unwrap_or_else(|| "unknown".into())
+}
+pub fn uptime_secs() -> u64 {
+    STARTED.get().map(|t| t.elapsed().as_secs()).unwrap_or(0)
+}
+fn health_slug(v: &str) -> String {
+    let slug: String = v.chars().map(|c|
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            c
+        } else { '-' }).collect();
+    let mut collapsed = String::new();
+    for c in slug.chars() {
+        if c == '-' && collapsed.ends_with('-') { continue; }
+        collapsed.push(c);
+    }
+    let slug = collapsed.trim_matches('-');
+    if slug.is_empty() { "unknown".into() }
+    else { slug.chars().take(60).collect() }
+}
+/// Error-ish lines in a log tail (cheap scan, no parsing).
+pub fn recent_error_count<'a>(
+    lines: impl Iterator<Item = &'a str>) -> usize {
+    lines.filter(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("error") || low.contains("failed")
+            || low.contains("crash")
+    }).count()
+}
+/// One-line health summary: first line of every copied or
+/// shared log, so a pasted tail identifies itself even when
+/// the session-start line has scrolled out of the budget.
+pub fn health_line(errors_recent: usize) -> String {
+    health_line_for("LaunchingReality",
+        crate::catalog::VERSION, BUILD_STAMP,
+        &format!("{}-{}", std::env::consts::OS,
+                 std::env::consts::ARCH),
+        Some(uptime_secs()), &update_status(), errors_recent)
+}
+pub fn health_line_for(app: &str, version: &str, build: &str,
+                       os: &str, uptime_s: Option<u64>,
+                       update: &str, errors_recent: usize)
+    -> String {
+    format!("health: app={} version={} build={} os={} \
+             uptime_s={} update={} errors_recent={errors_recent}",
+        health_slug(app), health_slug(version),
+        health_slug(build), health_slug(os),
+        uptime_s.map(|u| u.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        health_slug(update))
+}
+
+/// Parse an HTTP Date header (IMF-fixdate, GMT) to epoch
+/// seconds. Manual: no date-parser dependency for one header.
+pub fn parse_http_date_epoch(v: &str) -> Option<i64> {
+    // "Wed, 30 Dec 2026 16:49:15 GMT"
+    let parts: Vec<&str> = v.split_whitespace().collect();
+    if parts.len() != 6 { return None; }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<i64> = parts[4].split(':')
+        .map(|p| p.parse().ok()).collect::<Option<Vec<_>>>()?;
+    if hms.len() != 3 { return None; }
+    // Days since epoch (Howard Hinnant's civil algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hms[0] * 3600 + hms[1] * 60 + hms[2])
+}
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+static SERVER_CLOCK_OFFSET: Mutex<Option<i64>> = Mutex::new(None);
+/// Remember the GitHub Date header from any response (no log
+/// line per response — the offset is logged once, before an
+/// update download/install, by log_update_preflight).
+pub fn note_server_date(date: Option<&str>) {
+    if let Some(server) = date.and_then(parse_http_date_epoch) {
+        if let Ok(mut slot) = SERVER_CLOCK_OFFSET.lock() {
+            *slot = Some(now_epoch() - server);
+        }
+    }
+}
+/// Log clock skew vs the server Date header. Logging only —
+/// a skewed clock never blocks an update; it just explains
+/// TLS/rate-limit weirdness in the log. Warns past 5 minutes.
+pub fn log_clock_skew(date: Option<&str>) {
+    note_server_date(date);
+    let offset = SERVER_CLOCK_OFFSET.lock().ok()
+        .and_then(|slot| *slot);
+    match offset {
+        Some(off) if off.abs() > 300 => log(format!(
+            "update preflight WARNING clock skew: \
+             clock_offset_s={off} vs GitHub Date header \
+             (>5 min — check the system clock; proceeding)")),
+        Some(off) => log(format!(
+            "update preflight: clock_offset_s={off} \
+             vs GitHub Date header")),
+        None => log(
+            "update preflight: clock_offset_s=unknown \
+             (no GitHub Date header seen yet)"),
+    }
+}
+/// Before an update download/install: free space on the
+/// target volume vs asset + margin (64 MiB + a quarter of
+/// the asset for installer staging), and clock skew.
+/// Warns only; the download/install still proceeds.
+pub fn log_update_preflight(asset_name: &str, asset_size: u64,
+                            target_dir: &std::path::Path) {
+    // available_space needs an existing path: walk up.
+    let mut dir = target_dir;
+    while !dir.exists() {
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => break,
+        }
+    }
+    let need = asset_size + 64 * 1024 * 1024 + asset_size / 4;
+    match fs2::available_space(dir) {
+        Ok(free) if free < need => log(format!(
+            "update preflight WARNING disk space: {asset_name} \
+             free_bytes={free} need_bytes={need} \
+             (asset {asset_size} + margin) on {} — \
+             download/install may fail",
+            sanitize_spawn_arg(&dir.to_string_lossy()))),
+        Ok(free) => log(format!(
+            "update preflight: {asset_name} free_bytes={free} \
+             need_bytes={need} (asset {asset_size} + margin)")),
+        Err(e) => log(format!(
+            "update preflight: {asset_name} free space \
+             unknown ({e})")),
+    }
+    log_clock_skew(None);
+}
+
+/// UI freeze watchdog verdict (pure): a stall is a frame gap
+/// past 2 s beyond the repaint cadence the previous frame
+/// actually requested (idle visible repaints every 5 s by
+/// design — that gap is not a freeze), capped at the 10 s
+/// wake-from-sleep line. Returns the stall seconds to log.
+pub fn ui_stall_secs(gap_s: f32, expected_s: f32,
+                     hidden: bool) -> Option<f32> {
+    if hidden || gap_s <= 2.0 || gap_s > 10.0 { return None; }
+    (gap_s > expected_s + 2.0).then_some(gap_s)
+}
+static LAST_UI_STALL: Mutex<Option<std::time::Instant>> =
+    Mutex::new(None);
+/// Log a UI stall once, deduped to one line per minute so a
+/// wedged UI cannot spam the log when frames resume.
+pub fn log_ui_stall(gap_s: f32, expected_s: f32, hidden: bool) {
+    let Some(stall) = ui_stall_secs(gap_s, expected_s, hidden)
+    else { return };
+    {
+        let Ok(mut last) = LAST_UI_STALL.lock() else { return };
+        if last.map(|t| t.elapsed().as_secs() < 60)
+            .unwrap_or(false) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    log(format!(
+        "ui stall: frame gap {stall:.1}s \
+         (expected repaint ~{expected_s:.1}s)"));
+}
+/// A single ui() pass that itself ran past 2 s is a freeze
+/// regardless of cadence; same dedupe as log_ui_stall.
+pub fn log_ui_pass_duration(dur: std::time::Duration) {
+    if dur.as_secs_f32() <= 2.0 { return; }
+    {
+        let Ok(mut last) = LAST_UI_STALL.lock() else { return };
+        if last.map(|t| t.elapsed().as_secs() < 60)
+            .unwrap_or(false) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    log(format!("ui stall: frame pass took {:.1}s",
+                dur.as_secs_f32()));
+}
+
 pub fn read_log() -> String {
     std::fs::read_to_string(log_path()).unwrap_or_else(|_| "(no log yet)".into())
 }
@@ -449,10 +662,12 @@ pub fn copy_log_text() -> String {
         start -= 1;
         chars += lines[start].len() + 1;
     }
-    format!("Launching Reality diagnostics (copied {} UTC, \
+    let kept = &lines[start..];
+    format!("{}\nLaunching Reality diagnostics (copied {} UTC, \
              newest {} of {} lines)\n{}",
-        crate::engine::chrono_stamp(), lines.len() - start,
-        lines.len(), lines[start..].join("\n"))
+        health_line(recent_error_count(kept.iter().copied())),
+        crate::engine::chrono_stamp(), kept.len(),
+        lines.len(), kept.join("\n"))
 }
 
 /// Real Downloads folder via the OS Known Folder API
@@ -496,8 +711,14 @@ pub fn install_crash_hook() {
         let path = downloads_dir().join("launching-reality-crash.log");
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true).append(true).open(&path) {
+            let tail = read_log();
+            let tail_lines: Vec<&str> = tail.lines().collect();
+            let recent = &tail_lines[tail_lines.len()
+                .saturating_sub(200)..];
             let _ = writeln!(f,
-                "[{secs}] CRASH Launching Reality pid={} thread={:?}\n  {payload}\n  at {loc}\n{bt}",
+                "{}\n[{secs}] CRASH Launching Reality pid={} thread={:?}\n  {payload}\n  at {loc}\n{bt}",
+                health_line(recent_error_count(
+                    recent.iter().copied())),
                 std::process::id(),
                 std::thread::current().name().unwrap_or("unnamed"));
         }
@@ -786,6 +1007,29 @@ mod tests {
         assert!(new.join(MIGRATION_MARKER).exists());
         assert_eq!(migrate_legacy_dir(&new, &legacy), None);
         let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn health_line_and_http_date() {
+        let h = health_line_for("LaunchingReality", "0.1.0",
+            "abc123", "windows-x86_64", Some(42),
+            "up-to-date (installed v0.1.0)", 3);
+        assert_eq!(h, "health: app=LaunchingReality \
+            version=0.1.0 build=abc123 os=windows-x86_64 \
+            uptime_s=42 update=up-to-date-installed-v0.1.0 \
+            errors_recent=3");
+        assert_eq!(parse_http_date_epoch(
+            "Wed, 30 Dec 2026 16:49:15 GMT"),
+            Some(1798649355));
+        assert_eq!(parse_http_date_epoch("junk"), None);
+        assert_eq!(recent_error_count(
+            ["ok", "x failed", "ERROR y"].into_iter()), 2);
+    }
+    #[test]
+    fn ui_stall_ignores_idle_cadence_and_sleep() {
+        assert_eq!(ui_stall_secs(5.0, 5.0, false), None);
+        assert_eq!(ui_stall_secs(3.0, 0.5, false), Some(3.0));
+        assert_eq!(ui_stall_secs(3.0, 0.5, true), None);
+        assert_eq!(ui_stall_secs(60.0, 0.5, false), None);
+        assert_eq!(ui_stall_secs(1.0, 0.5, false), None);
     }
     #[test]
     fn transition_logs_only_on_change() {

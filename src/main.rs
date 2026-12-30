@@ -173,6 +173,8 @@ struct App {
     // focus/visibility/maximize/wake transitions log once.
     last_viewport: Option<(bool, bool, bool, bool)>,
     last_frame_at: Option<std::time::Instant>,
+    prev_repaint_s: f32,
+    prev_hidden: bool,
     frame_hist: [u32; 6], frame_hist_n: u32,
     last_search_len: usize,
     // Geometry audit: search text rects/baselines, magnifier
@@ -512,7 +514,7 @@ impl App {
             icon_cache_hits: 0, icon_cache_misses: 0,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
             last_window: None, last_refresh_click: None, resize_drag: None,
-            last_viewport: None, last_frame_at: None, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
+            last_viewport: None, last_frame_at: None, prev_repaint_s: 5.0, prev_hidden: start_hidden, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
             geo_search: None, geo_menu_rows: Vec::new(),
             geo_deferred: None, geo_settings_was_open: false,
             screenshot_arm: false,
@@ -797,6 +799,7 @@ fn truncate(s: &str, n: usize) -> String {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let pass_started = std::time::Instant::now();
         let ctx = ui.ctx().clone();
         // Click instrumentation: coords, window size/scale, and
         // which registered element the click hit (or missed, and
@@ -851,6 +854,16 @@ impl eframe::App for App {
                 if gap > 10.0 {
                     diag::log(format!(
                         "frame gap {gap:.0}s (wake from sleep/hibernate or long hidden)"));
+                } else if diag::ui_stall_secs(
+                    gap, self.prev_repaint_s,
+                    self.hidden || self.prev_hidden)
+                    .is_some() {
+                    // Freeze watchdog: gap past the cadence
+                    // the previous frame requested, deduped.
+                    // A hidden->shown transition is not a stall.
+                    diag::log_ui_stall(
+                        gap, self.prev_repaint_s,
+                        self.hidden || self.prev_hidden);
                 } else if gap > 0.0 && gap < 1.0 && !self.hidden {
                     // Frame-time histogram, logged every 600 frames.
                     let ms = gap * 1000.0;
@@ -871,6 +884,7 @@ impl eframe::App for App {
                 }
             }
             self.last_frame_at = Some(now);
+            self.prev_hidden = self.hidden;
             let vp = ctx.input(|i| {
                 let v = i.viewport();
                 (i.focused, v.maximized.unwrap_or(false),
@@ -1070,6 +1084,7 @@ impl eframe::App for App {
             // window repaints rarely (input still wakes it).
             let busy = checking || apps.iter()
                 .any(|a| !a.busy.is_empty());
+            self.prev_repaint_s = if busy { 0.5 } else { 5.0 };
             ctx.request_repaint_after(
                 std::time::Duration::from_millis(
                     if busy { 500 } else { 5000 }));
@@ -1614,6 +1629,7 @@ impl eframe::App for App {
         // Settings renders as a page inside the central panel
         // above; there is no overlay window to draw here.
         self.dialogs(&ctx, &apps);
+        diag::log_ui_pass_duration(pass_started.elapsed());
     }
 }
 

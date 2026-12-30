@@ -308,8 +308,13 @@ fn stamp() -> String {
 pub fn export_logs(apps: &[AppInfo], label: &str)
     -> Result<PathBuf, String> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut manifest = String::from(
-        "Launching Reality log export\n");
+    let own_log = diag::read_log();
+    let own_recent: Vec<&str> = own_log.lines().collect();
+    let own_recent = &own_recent[own_recent.len()
+        .saturating_sub(200)..];
+    let mut manifest = format!("{}\nLaunching Reality log export\n",
+        diag::health_line(diag::recent_error_count(
+            own_recent.iter().copied())));
     manifest.push_str(&format!("exported_at_unix={}\n\n", stamp()));
     for app in apps.iter().filter(|a| a.installed) {
         manifest.push_str(&format!(
@@ -327,6 +332,31 @@ pub fn export_logs(apps: &[AppInfo], label: &str)
                 n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "log.txt".into());
             if let Some(text) = tail_text(&f) {
+                // Each shared log starts with a health line:
+                // Launching Reality's own carries live state;
+                // another app's carries its catalog verdict
+                // (uptime/build unknown from here).
+                let errors = diag::recent_error_count(
+                    text.lines());
+                let health = if app.is_self() {
+                    diag::health_line(errors)
+                } else {
+                    diag::health_line_for(&app.repo,
+                        if app.installed_version.is_empty() {
+                            "unknown"
+                        } else { &app.installed_version },
+                        "unknown",
+                        &format!("{}-{}", std::env::consts::OS,
+                                 std::env::consts::ARCH),
+                        None,
+                        if app.update_needed {
+                            "update-available"
+                        } else if app.update_unknown {
+                            "unknown"
+                        } else { "up-to-date" },
+                        errors)
+                };
+                let text = format!("{health}\n{text}");
                 manifest.push_str(&format!(
                     "  logs: {base} ({} bytes, sanitized)\n",
                     text.len()));
@@ -397,8 +427,23 @@ fn issue_body(name: &str, installed: &str, latest: &str,
         " (newest lines only — the full log was too long for a \
          link; Export all logs in Launching Reality grabs all of it)"
     } else { "" };
+    let health = if name == "Launching Reality" {
+        diag::health_line(diag::recent_error_count(
+            log_tail.lines()))
+    } else {
+        diag::health_line_for(name,
+            if installed.is_empty() { "unknown" } else { installed },
+            "unknown",
+            &format!("{}-{}", std::env::consts::OS,
+                     std::env::consts::ARCH),
+            None,
+            if !latest.is_empty() && latest != installed {
+                "update-available"
+            } else { "up-to-date" },
+            diag::recent_error_count(log_tail.lines()))
+    };
     format!(
-        "What happened:\n\n\n---\n{name} installed={} latest={}\n\
+        "{health}\n\nWhat happened:\n\n\n---\n{name} installed={} latest={}\n\
          OS: {} {} ({})\nLaunching Reality {} (build {})\n\n\
          Log{note} (sanitized — review before submitting):\n```\n{log_tail}\n```\n",
         if installed.is_empty() { "?" } else { installed },

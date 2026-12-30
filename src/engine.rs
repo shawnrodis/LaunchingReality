@@ -2225,6 +2225,10 @@ fn download_verified(asset: &Asset) -> Result<PathBuf, String> {
     // trigger shape.
     let dir = installcache::cache_root().join("downloads");
     std::fs::create_dir_all(&dir).map_err(io_err)?;
+    // Disk + clock preflight before any download bytes move
+    // (also covers the verified-cache reuse below: install
+    // still needs the space). Warns only, never blocks.
+    diag::log_update_preflight(&asset.name, asset.size, &dir);
     let file = dir.join(&asset.name);
     // Partial download carries NO exe suffix:
     // "Homestead-Setup-v2.11.0.exe.part" in Temp was blocked
@@ -2307,6 +2311,9 @@ fn download_once(asset: &Asset, part: &PathBuf) -> Result<(), String> {
             format!("download HTTP {code} for {}", asset.name),
         other => format!("download transport error: {other}"),
     })?;
+    // Freshest clock-skew sample: this response's Date
+    // header, logged before the body streams to disk.
+    diag::log_clock_skew(resp.header("date"));
     let resumed = resp.status() == 206;
     let mut out = std::fs::OpenOptions::new().create(true)
         .write(true).append(resumed).truncate(!resumed)
@@ -2716,6 +2723,9 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
         self_elevated(),
         diag::fingerprint_short(&asset.fingerprint())));
     set_busy(shared, &app.repo, "Installing…");
+    if let Some(dir) = file.parent() {
+        diag::log_update_preflight(&asset.name, asset.size, dir);
+    }
     let before = capture_install_snapshot(app);
     diag::log(format!(
         "install {}: pre-install snapshot {} running_pids={:?}",
@@ -4184,6 +4194,15 @@ fn refresh_apps(shared: &SharedState, force: bool)
             a.exe_path));
     }
     save_tracked(&tracked);
+    if let Some(me) = apps.iter().find(|a| a.is_self()) {
+        diag::set_update_status(if stale {
+            "catalog-stale"
+        } else if me.update_needed {
+            "update-available"
+        } else if me.update_unknown {
+            "unknown"
+        } else { "up-to-date" });
+    }
     let mut clears = ReconcileClears::default();
     if let Ok(mut s) = shared.lock() {
         // Catalog diff vs previous pass.

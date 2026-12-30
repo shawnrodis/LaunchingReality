@@ -736,6 +736,7 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
         }
         match req.call() {
             Ok(resp) => {
+                crate::diag::note_server_date(resp.header("date"));
                 diag_rate(&resp, url);
                 note_rate(&resp);
                 match resp.status() {
@@ -799,6 +800,7 @@ pub fn get_json_cached(url: &str, etags: &mut HashMap<String, String>)
                 }
             }
             Err(ureq::Error::Status(code, resp)) => {
+                crate::diag::note_server_date(resp.header("date"));
                 diag_rate(&resp, url);
                 note_rate(&resp);
                 if code == 304 {
