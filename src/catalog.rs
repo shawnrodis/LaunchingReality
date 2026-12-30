@@ -115,6 +115,37 @@ impl AppInfo {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         { self.windows.as_ref().or(self.macos.as_ref()) }
     }
+    /// Platform verdict for this computer (pure over the
+    /// catalog assets): installs here, or the honest
+    /// reason it cannot. Picket/Utility Closet are
+    /// Windows-only; Toolbox/PhotoCraft/Companion are
+    /// phone/web; everything else ships both. Derived
+    /// from assets, never hardcoded per app, so a new
+    /// platform build flips the verdict by itself.
+    pub fn platform_verdict(&self) -> (bool, String) {
+        self.platform_verdict_for(
+            cfg!(target_os = "macos"))
+    }
+    pub fn platform_verdict_for(&self, macos: bool)
+        -> (bool, String) {
+        let here = if macos { self.macos.is_some() }
+            else { self.windows.is_some() };
+        if here { return (true, String::new()); }
+        let os = if macos { "macOS" } else { "Windows" };
+        let reason = if self.windows.is_some()
+            && self.macos.is_none() {
+            format!("Windows only — no {os} build")
+        } else if self.macos.is_some()
+            && self.windows.is_none() {
+            format!("macOS only — no {os} build")
+        } else if self.android.is_some()
+            || !self.web_url.is_empty() {
+            format!("Phone/web only — no {os} build")
+        } else {
+            format!("No {os} build in the latest release")
+        };
+        (false, reason)
+    }
     pub fn qr_url(&self) -> String {
         if let Some(a) = &self.android { return a.url.clone(); }
         if !self.web_url.is_empty() { return self.web_url.clone(); }
@@ -1667,6 +1698,27 @@ pub fn refresh_icons(repos: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_verdict_names_incompatible() {
+        let asset = |n: &str| Asset {
+            name: n.into(), url: String::new(), size: 1,
+            digest: String::new(), updated_at: String::new() };
+        let mut picket = AppInfo::default();
+        picket.windows = Some(asset("Picket-Setup.exe"));
+        assert_eq!(picket.platform_verdict_for(true),
+            (false, "Windows only \u2014 no macOS build".into()));
+        assert!(picket.platform_verdict_for(false).0);
+        let mut toolbox = AppInfo::default();
+        toolbox.android = Some(asset("Toolbox.apk"));
+        assert_eq!(toolbox.platform_verdict_for(false).1,
+            "Phone/web only \u2014 no Windows build");
+        let mut both = AppInfo::default();
+        both.windows = Some(asset("a.exe"));
+        both.macos = Some(asset("a.dmg"));
+        assert!(both.platform_verdict_for(true).0);
+        assert!(both.platform_verdict_for(false).0);
+    }
+
     use super::*;
     #[test]
     fn versions_compare() {

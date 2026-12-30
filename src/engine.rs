@@ -782,6 +782,8 @@ fn publish_state(shared: &SharedState, reason: &str) {
                 .map(|x| x.size).unwrap_or(0),
             android_digest: a.android.as_ref()
                 .map(|x| x.digest.clone()).unwrap_or_default(),
+            platform_supported: a.platform_verdict().0,
+            platform_reason: a.platform_verdict().1,
         }
     }).collect();
     let state = remote::StateFile {
@@ -5244,6 +5246,18 @@ fn manual_install(shared: &SharedState, repo: &str,
         return ManualOutcome::failed(
             format!("unknown app {repo}"));
     };
+    let (supported, reason) = app.platform_verdict();
+    if !supported {
+        let detail = format!(
+            "{} cannot install on this computer: {reason}",
+            app.name);
+        diag::log(format!(
+            "install {}: REFUSED platform-incompatible: {reason}",
+            app.name));
+        set_action_state(shared, repo, "failed", &detail);
+        set_status(shared, detail.clone());
+        return ManualOutcome::failed(detail);
+    }
     if !app.is_self() && app.installed && process_running(&app.exe_path) {
         let detail = format!(
             "{} is running — close it to install the update",
@@ -6515,6 +6529,19 @@ fn force_update(shared: &SharedState, repo: &str,
             detail: outcome.detail,
         };
     }
+    let (supported, reason) = app.platform_verdict();
+    if !supported {
+        let detail = format!(
+            "{} cannot update on this computer: {reason}",
+            app.name);
+        diag::log(format!(
+            "force update {}: REFUSED platform-incompatible: {reason}",
+            app.name));
+        set_action_state(shared, repo, "failed", &detail);
+        return ForceOutcome {
+            landed: false, relaunch: String::new(),
+            self_restart: false, detail };
+    }
     set_card_note(shared, repo, "");
     set_action_state(shared, repo, "running", "force updating");
     let force_start = std::time::Instant::now();
@@ -6892,6 +6919,19 @@ fn execute_remote_inner(shared: &SharedState,
                 return RemoteOutcome::failed(format!(
                     "unknown app {name:?} (not in catalog)"));
             };
+            // Server-side platform gate: an incompatible
+            // app (Picket on a Mac) is refused here even
+            // if a client still shows Install.
+            let (supported, reason) = app.platform_verdict();
+            if !supported {
+                diag::log(format!(
+                    "command {action} {}: REFUSED \
+                     platform-incompatible: {reason}",
+                    app.name));
+                return RemoteOutcome::failed(format!(
+                    "{} cannot be managed on this \
+                     computer: {reason}", app.name));
+            }
             diag::log(format!(
                 "command {action} {}: remote action runs like \
                  a desktop press; administrator approval, \
@@ -7387,6 +7427,16 @@ fn manual_uninstall(shared: &SharedState, repo: &str)
     if app.is_self() {
         return ManualOutcome::failed(
             "Launching Reality cannot uninstall itself".into());
+    }
+    let (supported, reason) = app.platform_verdict();
+    if !supported {
+        let detail = format!(
+            "{} cannot be uninstalled from this computer: {reason}",
+            app.name);
+        diag::log(format!(
+            "uninstall {}: REFUSED platform-incompatible: {reason}",
+            app.name));
+        return ManualOutcome::failed(detail);
     }
     if process_running(&app.exe_path) {
         let detail = format!(

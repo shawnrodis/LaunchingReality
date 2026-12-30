@@ -2488,23 +2488,29 @@ impl App {
                     if app.platform_asset().is_some() {
                         if app.update_needed
                             && app.note.starts_with("Update failed") {
-                            ("Retry update", egui::Color32::from_rgb(0x1d, 0x4e, 0x89), true)
+                            ("Retry update".to_string(), egui::Color32::from_rgb(0x1d, 0x4e, 0x89), true)
                         } else if app.update_needed {
-                            ("Update", egui::Color32::from_rgb(0x1d, 0x4e, 0x89), true)
+                            ("Update".to_string(), egui::Color32::from_rgb(0x1d, 0x4e, 0x89), true)
                         } else if app.installed {
-                            ("Open", egui::Color32::from_rgb(0x12, 0x1a, 0x2a), false)
+                            ("Open".to_string(), egui::Color32::from_rgb(0x12, 0x1a, 0x2a), false)
                         } else {
-                            ("Install", egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
+                            ("Install".to_string(), egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
                         }
                     } else if app.android.is_some() && !app.web_url.is_empty() {
-                        ("Get it on your phone / web",
+                        ("Get it on your phone / web".to_string(),
                          egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
                     } else if app.android.is_some() {
-                        ("Get it on your phone",
+                        ("Get it on your phone".to_string(),
+                         egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
+                    } else if !app.web_url.is_empty() {
+                        ("Open web version".to_string(),
                          egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
                     } else {
-                        ("Open web version",
-                         egui::Color32::from_rgb(0x12, 0x1a, 0x2a), true)
+                        // Windows-only on a Mac (Picket,
+                        // Utility Closet): name it, never
+                        // offer Install or a fake web link.
+                        (app.platform_verdict().1,
+                         egui::Color32::from_rgb(0x12, 0x1a, 0x2a), false)
                     };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -2534,7 +2540,7 @@ impl App {
                     let btn_w = (inner - size_w).max(80.0);
                     hover_glow(ui, fill);
                     let btn = egui::Button::new(
-                        egui::RichText::new(label).size(14.0))
+                        egui::RichText::new(&label).size(14.0))
                         .corner_radius(2.0)
                         .min_size(egui::vec2(btn_w, 38.0));
                     let resp = ui.add_sized(
@@ -2631,6 +2637,11 @@ impl App {
                         let _ = self.cmd.send(
                             Cmd::Uninstall(app.repo.clone()));
                     }
+                }
+                let (supported, reason) = app.platform_verdict();
+                if !supported {
+                    ui.label(egui::RichText::new(&reason)
+                        .size(12.5).color(MUTED));
                 }
                 if !app.web_url.is_empty()
                     && ui.button("Open web version").clicked() {

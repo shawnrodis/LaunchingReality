@@ -144,6 +144,12 @@ pub struct AppState {
     pub android_size: u64,
     #[serde(default)]
     pub android_digest: String,
+    /// Platform verdict on this computer: Companion hides
+    /// install actions and shows the reason when false.
+    #[serde(default = "default_true")]
+    pub platform_supported: bool,
+    #[serde(default)]
+    pub platform_reason: String,
 }
 
 fn default_true() -> bool { true }
@@ -609,6 +615,8 @@ mod tests {
                 android_url: String::new(),
                 android_size: 0,
                 android_digest: String::new(),
+                platform_supported: true,
+                platform_reason: String::new(),
             }],
         };
         let v: serde_json::Value =
