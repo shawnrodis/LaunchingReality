@@ -1706,12 +1706,12 @@ mod tests {
         let mut picket = AppInfo::default();
         picket.windows = Some(asset("Picket-Setup.exe"));
         assert_eq!(picket.platform_verdict_for(true),
-            (false, "Windows only \u2014 no macOS build".into()));
+            (false, "Windows only \u{2014} no macOS build".into()));
         assert!(picket.platform_verdict_for(false).0);
         let mut toolbox = AppInfo::default();
         toolbox.android = Some(asset("Toolbox.apk"));
         assert_eq!(toolbox.platform_verdict_for(false).1,
-            "Phone/web only \u2014 no Windows build");
+            "Phone/web only \u{2014} no Windows build");
         let mut both = AppInfo::default();
         both.windows = Some(asset("a.exe"));
         both.macos = Some(asset("a.dmg"));
