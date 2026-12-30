@@ -797,6 +797,19 @@ fn truncate(s: &str, n: usize) -> String {
     else { format!("{}…", s.chars().take(n).collect::<String>()) }
 }
 
+/// Footer left/right shares of one line: the right status
+/// gets its measured width, capped at 60% of the line, and
+/// the left status gets whatever remains. Both labels
+/// truncate inside their share, so the two strings can
+/// never draw over each other at any window width.
+fn footer_widths(total: f32, right_measured: f32,
+                 spacing: f32) -> (f32, f32) {
+    let total = total.max(0.0);
+    let right = right_measured.max(0.0).min(total * 0.6);
+    let left = (total - right - spacing).max(0.0);
+    (left, right)
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let pass_started = std::time::Instant::now();
@@ -1471,43 +1484,76 @@ impl eframe::App for App {
                 .inner_margin(egui::Margin {
                     left: 16, right: 16, top: 8, bottom: 12 })
                 .show(ui, |ui| {
+                // One footer line, two shares: left status and
+                // right catalog age each truncate with an
+                // ellipsis inside their allocated width (full
+                // text on hover) instead of drawing over each
+                // other when both run long.
                 ui.horizontal(|ui| {
                     let text = if !self.status_note.is_empty() {
                         self.status_note.clone()
                     } else if status.is_empty() {
                         "Ready".to_string()
                     } else { status.clone() };
-                    ui.label(egui::RichText::new(text.to_uppercase())
-                        .size(10.5).color(MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(
-                        egui::Align::Center), |ui| {
+                    let left_text = text.to_uppercase();
+                    let age = remote::catalog_age_label(
+                        catalog_meta.last_success_at,
+                        remote::now_epoch(),
+                        catalog_meta.stale_reason.as_deref());
+                    let next = if next_check_at > 0 {
+                        format!(" · next check {}",
+                            catalog::fmt_local_epoch(
+                                next_check_at))
+                    } else { String::new() };
+                    let right_text = format!("{age}{next}");
+                    let stale = catalog_meta.stale();
+                    let right_color = if stale {
+                        egui::Color32::from_rgb(0xf0, 0xb4, 0x29)
+                    } else { MUTED };
+                    let font = egui::FontId::new(10.5,
+                        egui::FontFamily::Proportional);
+                    let measure = |ui: &egui::Ui, s: &str| {
+                        ui.painter().layout_no_wrap(
+                            s.to_string(), font.clone(), MUTED)
+                            .size().x
+                    };
+                    let spacing = ui.spacing().item_spacing.x;
+                    let mut right_measured =
+                        measure(ui, &right_text);
+                    if prefs.server_mode {
+                        right_measured += spacing
+                            + measure(ui, "● SERVER MODE");
+                    }
+                    let (left_w, right_w) = footer_widths(
+                        ui.available_width(), right_measured,
+                        spacing);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 18.0),
+                        egui::Layout::left_to_right(
+                            egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(&left_text)
+                                .size(10.5).color(MUTED))
+                            .truncate())
+                            .on_hover_text(&left_text);
+                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, 18.0),
+                        egui::Layout::right_to_left(
+                            egui::Align::Center), |ui| {
                         if prefs.server_mode {
                             ui.label(egui::RichText::new(
                                 "● SERVER MODE")
                                 .size(10.5).color(CYAN));
                         }
-                        let age = remote::catalog_age_label(
-                            catalog_meta.last_success_at,
-                            remote::now_epoch(),
-                            catalog_meta.stale_reason.as_deref());
-                        let next = if next_check_at > 0 {
-                            format!(" · next check {}",
-                                catalog::fmt_local_epoch(
-                                    next_check_at))
-                        } else { String::new() };
-                        let stale = catalog_meta.stale();
-                        ui.label(egui::RichText::new(
-                            format!("{age}{next}"))
-                            .size(10.5)
-                            .color(if stale {
-                                egui::Color32::from_rgb(
-                                    0xf0, 0xb4, 0x29)
-                            } else { MUTED }))
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(&right_text)
+                                .size(10.5).color(right_color))
+                            .truncate())
                             .on_hover_text(if last_check.is_empty() {
-                                "No verified catalog check yet"
-                                    .to_string()
+                                format!("{right_text}\nNo verified catalog check yet")
                             } else {
-                                format!("Last verified check {last_check}")
+                                format!("{right_text}\nLast verified check {last_check}")
                             });
                     });
                 });
@@ -3368,6 +3414,24 @@ mod click_tests {
         });
         out.textures_delta.clear();
     }
+    #[test]
+    fn footer_shares_never_overlap() {
+        // Both strings long (the Dec 30 Mac screenshot):
+        // shares plus spacing fit the line at any width.
+        for total in [320.0, 640.0, 1100.0, 1600.0] {
+            let (left, right) =
+                super::footer_widths(total, 900.0, 8.0);
+            assert!(left + right + 8.0 <= total + 0.01,
+                "total={total} left={left} right={right}");
+            assert!(right <= total * 0.6 + 0.01);
+            assert!(left > 0.0);
+        }
+        // Short right status keeps its measured width.
+        let (left, right) = super::footer_widths(1100.0, 200.0, 8.0);
+        assert_eq!(right, 200.0);
+        assert_eq!(left, 892.0);
+    }
+
     #[test]
     fn card_slots_sum_to_fixed_height() {
         // Header + gap + reserved note line + gap + action
