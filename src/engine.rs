@@ -6539,7 +6539,7 @@ fn force_update(shared: &SharedState, repo: &str,
             app.name));
         set_action_state(shared, repo, "failed", &detail);
         return ForceOutcome {
-            landed: false, relaunch: String::new(),
+            landed: false, relaunch: RelaunchOutcome::NotRequired,
             self_restart: false, detail };
     }
     set_card_note(shared, repo, "");
