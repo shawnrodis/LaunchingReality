@@ -419,6 +419,7 @@ mod tests {
     fn phone_command_allowlist_and_digest() {
         let ok = PhoneCommand {
             id: "phone-1".into(), kind: "apk".into(),
+            action: "install".into(),
             repo: "Toolbox".into(), name: "Toolbox".into(),
             version: "1.3.22".into(),
             url: "https://github.com/shawnrodis/Toolbox/releases/download/v1.3.22/Toolbox_v1.3.22.apk".into(),
@@ -689,8 +690,11 @@ pub fn phone_results_dir() -> PathBuf {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PhoneCommand {
     pub id: String,
-    /// apk | web (Lumpiacraft has no APK; web link only).
+    /// apk | web | open | uninstall | status.
     pub kind: String,
+    /// install | reinstall (apk only; prompt wording).
+    #[serde(default)]
+    pub action: String,
     pub repo: String,
     pub name: String,
     pub version: String,
@@ -739,6 +743,10 @@ pub fn valid_phone_command(cmd: &PhoneCommand) -> bool {
                     "Toolbox" | "Lumpiacraft")
             && cmd.url.starts_with(&format!(
                 "https://shawnrodis.github.io/{}/", cmd.repo)),
+        // Reverse manage: prompt on the phone first;
+        // status is a read-only fleet report.
+        "open" | "uninstall" => pkg.is_some(),
+        "status" => true,
         _ => false,
     }
 }

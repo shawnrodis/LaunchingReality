@@ -1832,6 +1832,10 @@ impl App {
                 (format!("Force update {name}?"),
                  format!("{name} is running. It will be closed,                           updated, and reopened. Unsaved work in                           {name} may be lost."),
                  "Close, update, reopen")
+            } else if action == "phone-uninstall" {
+                (format!("Uninstall {name} from your phone?"),
+                 format!("{name} will be removed from your paired phone. You confirm on the phone, and Android asks again there."),
+                 "Send to phone")
             } else if action == "uninstall" {
                 (format!("Uninstall {name}?"),
                  format!("{name} will be removed from this computer."),
@@ -1880,7 +1884,16 @@ impl App {
                             .corner_radius(2.0)
                             .min_size(egui::vec2(160.0, 32.0)))
                             .clicked() {
-                            if self.press_action(&repo, &action) {
+                            if action == "phone-uninstall" {
+                                if let Some(app) = app {
+                                    self.phone_status = Some(
+                                        match engine::phone_action(
+                                            app, "uninstall") {
+                                            Ok(m) => m,
+                                            Err(e) => e,
+                                        });
+                                }
+                            } else if self.press_action(&repo, &action) {
                                 if action == "force" {
                                     diag::log(format!(
                                         "action: force update {repo} confirmed"));
@@ -2675,6 +2688,61 @@ impl App {
                                     Err(e) => e,
                                 });
                         }
+                        // Reverse manage: check what's on
+                        // the paired phone, then open /
+                        // reinstall / uninstall there.
+                        // Every action prompts on the
+                        // phone; unpaired disables with
+                        // the reason above.
+                        if let Some((installed, version,
+                                     build, _at)) =
+                            engine::phone_app_state(&app.repo) {
+                            ui.label(egui::RichText::new(
+                                if installed {
+                                    format!("On your phone: v{version} build {build}")
+                                } else {
+                                    "On your phone: not installed".into()
+                                })
+                                .size(11.5).color(CYAN));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let manage = paired != Some(false);
+                            for (label, act) in [
+                                ("Check phone", "status"),
+                                ("Open on phone", "open"),
+                                ("Reinstall on phone",
+                                 "reinstall"),
+                            ] {
+                                let btn = ui.add_enabled(
+                                    manage && (act == "status"
+                                        || app.android.is_some()),
+                                    egui::Button::new(label))
+                                    .on_disabled_hover_text(
+                                        "No phone paired with Homestead on this computer — pair in Companion first")
+                                    .on_hover_text(
+                                        "Needs a phone paired with Homestead on this computer; you confirm on the phone");
+                                if btn.clicked() {
+                                    self.phone_status = Some(
+                                        match engine::phone_action(
+                                            app, act) {
+                                            Ok(m) => m,
+                                            Err(e) => e,
+                                        });
+                                }
+                            }
+                            let un = ui.add_enabled(
+                                manage && app.android.is_some(),
+                                egui::Button::new(
+                                    "Uninstall from phone"))
+                                .on_disabled_hover_text(
+                                    "No phone paired with Homestead on this computer — pair in Companion first");
+                            if un.clicked() {
+                                self.confirm = Some((
+                                    app.repo.clone(),
+                                    "phone-uninstall".into(),
+                                    String::new()));
+                            }
+                        });
                         ui.label(egui::RichText::new(
                             if paired == Some(false) {
                                 "No phone paired with Homestead on this computer — pair in Companion (Accounts tab), then Send to phone works. Nothing installs without your confirmation on the phone."

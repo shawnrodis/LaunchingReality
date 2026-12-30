@@ -4143,18 +4143,43 @@ pub fn spawn_engine(shared: SharedState) -> Sender<Cmd> {
 /// Needs a phone paired with Homestead on this computer;
 /// unpaired comes back as a phone-result, logged here.
 pub fn send_to_phone(app: &AppInfo) -> Result<String, String> {
-    let (kind, url, size, digest) = match &app.android {
-        Some(a) => ("apk", a.url.clone(), a.size, a.digest.clone()),
-        None if !app.web_url.is_empty() =>
-            ("web", app.web_url.clone(), 0, String::new()),
-        None => return Err(
-            "No Android or web version to send.".into()),
+    phone_action(app, "install")
+}
+
+/// Queue one phone command: install/update/reinstall
+/// (verified APK or web), open, uninstall, or status
+/// (installed/version report). Every action except the
+/// read-only status prompts on the phone first; Android
+/// confirms install/uninstall again. Needs a phone paired
+/// with Homestead on this computer.
+pub fn phone_action(app: &AppInfo, action: &str)
+    -> Result<String, String> {
+    // Companion's catalog repo is HomesteadCompanion; the
+    // phone allowlist names its release repo, Homestead.
+    let repo = if app.repo == "HomesteadCompanion" {
+        "Homestead".to_string()
+    } else { app.repo.clone() };
+    let (kind, url, size, digest) = match action {
+        "open" | "uninstall" | "status" =>
+            (action, String::new(), 0, String::new()),
+        _ => match &app.android {
+            Some(a) => ("apk", a.url.clone(), a.size,
+                        a.digest.clone()),
+            None if !app.web_url.is_empty() =>
+                ("web", app.web_url.clone(), 0,
+                 String::new()),
+            None => return Err(
+                "No Android or web version to send.".into()),
+        },
     };
     let cmd = remote::PhoneCommand {
         id: format!("phone-{}-{}",
             remote::now_epoch(), std::process::id()),
-        kind: kind.into(), repo: app.repo.clone(),
-        name: app.name.clone(), version: app.version.clone(),
+        kind: kind.into(),
+        action: if kind == "apk" {
+            action.to_string() } else { String::new() },
+        repo, name: app.name.clone(),
+        version: app.version.clone(),
         url, size, digest,
         requested_at: remote::now_epoch(),
     };
@@ -4169,10 +4194,33 @@ pub fn send_to_phone(app: &AppInfo) -> Result<String, String> {
         .join(format!("{}.json", cmd.id));
     remote::write_json_atomic(&path, &cmd)?;
     diag::log(format!(
-        "phone-send: queued {} {} v{} id={} (needs a phone paired with Homestead on this computer; confirm on the phone)",
-        kind, app.repo, app.version, cmd.id));
-    Ok(format!(
-        "Sent to your paired phone — confirm on the phone.          Needs a phone paired with Homestead on this          computer."))
+        "phone-send: queued {} {} {} v{} id={} (needs a phone paired with Homestead on this computer; confirm on the phone)",
+        kind, action, app.repo, app.version, cmd.id));
+    Ok(if kind == "status" {
+        "Checking your paired phone…".into()
+    } else {
+        "Sent to your paired phone — confirm on the phone.          Needs a phone paired with Homestead on this          computer.".into()
+    })
+}
+
+/// Last phone fleet report: repo -> (installed, version,
+/// build, epoch). Shown in the detail window.
+fn phone_apps_slot() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String,
+        (bool, String, u64, u64)>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<
+        std::collections::HashMap<String,
+            (bool, String, u64, u64)>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(
+        std::collections::HashMap::new()))
+}
+pub fn phone_app_state(repo: &str)
+    -> Option<(bool, String, u64, u64)> {
+    let key = if repo == "HomesteadCompanion" {
+        "Homestead" } else { repo };
+    phone_apps_slot().lock().ok()
+        .and_then(|m| m.get(key).cloned())
 }
 
 /// Last Send-to-phone outcome, shown in the detail window
@@ -4223,6 +4271,24 @@ fn poll_phone_results() {
         let state = v["state"].as_str().unwrap_or("unknown");
         let detail = v["detail"].as_str().unwrap_or("");
         let repo = v["repo"].as_str().unwrap_or("?");
+        if let Some(rows) = v["apps"].as_array() {
+            if let Ok(mut map) = phone_apps_slot().lock() {
+                for r in rows {
+                    if let Some(rrepo) =
+                        r["repo"].as_str() {
+                        map.insert(rrepo.to_string(), (
+                            r["installed"].as_bool()
+                                .unwrap_or(false),
+                            r["version"].as_str()
+                                .unwrap_or("").to_string(),
+                            r["build"].as_u64().unwrap_or(0),
+                            remote::now_epoch()));
+                    }
+                }
+            }
+            diag::log(format!(
+                "phone-send: status report {detail}"));
+        }
         if let Ok(mut slot) = last_phone_status_slot().lock() {
             *slot = Some(if state == "unpaired" {
                 format!("{repo} not sent — no phone paired \
