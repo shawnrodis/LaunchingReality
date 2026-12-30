@@ -776,6 +776,12 @@ fn publish_state(shared: &SharedState, reason: &str) {
             web_url: a.web_url.clone(),
             notes: a.notes.chars().take(4000).collect(),
             auto_update: prefs.auto_for(&a.repo),
+            android_url: a.android.as_ref()
+                .map(|x| x.url.clone()).unwrap_or_default(),
+            android_size: a.android.as_ref()
+                .map(|x| x.size).unwrap_or(0),
+            android_digest: a.android.as_ref()
+                .map(|x| x.digest.clone()).unwrap_or_default(),
         }
     }).collect();
     let state = remote::StateFile {
@@ -4114,6 +4120,38 @@ pub fn send_to_phone(app: &AppInfo) -> Result<String, String> {
         "Sent to your paired phone — confirm on the phone.          Needs a phone paired with Homestead on this          computer."))
 }
 
+/// Last Send-to-phone outcome, shown in the detail window
+/// (the log alone is not the UI).
+fn last_phone_status_slot()
+    -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<
+        std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+pub fn last_phone_status() -> Option<String> {
+    last_phone_status_slot().lock().ok()
+        .and_then(|s| s.clone())
+}
+
+/// Homestead publishes phone-pairing.json beside the phone
+/// channel while it runs. Fresh + unpaired disables Send
+/// to phone with the reason; missing/stale (Homestead not
+/// running) leaves it enabled with the explanation, since
+/// pairing cannot be proven either way from here.
+pub fn phone_pairing_state() -> Option<bool> {
+    let text = std::fs::read_to_string(
+        remote::phone_commands_dir()
+            .parent()?.join("phone-pairing.json")).ok()?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).ok()?;
+    let updated = v["updated_at"].as_u64()?;
+    if remote::now_epoch().saturating_sub(updated) > 120 {
+        return None;
+    }
+    v["paired"].as_bool()
+}
+
 fn poll_phone_results() {
     let Ok(entries) =
         std::fs::read_dir(remote::phone_results_dir())
@@ -4130,6 +4168,15 @@ fn poll_phone_results() {
         let state = v["state"].as_str().unwrap_or("unknown");
         let detail = v["detail"].as_str().unwrap_or("");
         let repo = v["repo"].as_str().unwrap_or("?");
+        if let Ok(mut slot) = last_phone_status_slot().lock() {
+            *slot = Some(if state == "unpaired" {
+                format!("{repo} not sent — no phone paired \
+with Homestead on this computer. Pair in Companion, \
+then press Send to phone again.")
+            } else {
+                format!("{repo}: {state} — {detail}")
+            });
+        }
         if state == "unpaired" {
             diag::log_transition(
                 "phone-send-unpaired", format!(

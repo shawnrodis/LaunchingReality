@@ -2652,13 +2652,20 @@ impl App {
                         if ui.button("Copy link").clicked() {
                             ctx.copy_text(app.qr_url());
                         }
-                        let can_send = app.android.is_some()
-                            || !app.web_url.is_empty();
+                        let paired =
+                            engine::phone_pairing_state();
+                        let can_send = (app.android.is_some()
+                            || !app.web_url.is_empty())
+                            && paired != Some(false);
                         let send = ui.add_enabled(can_send,
                             egui::Button::new(
                                 "Send to phone"))
                             .on_disabled_hover_text(
-                                "No Android or web version to send")
+                                if paired == Some(false) {
+                                    "No phone paired with Homestead on this computer — pair in Companion first"
+                                } else {
+                                    "No Android or web version to send"
+                                })
                             .on_hover_text(
                                 "Needs a phone paired with Homestead on this computer; you confirm on the phone");
                         if send.clicked() {
@@ -2669,10 +2676,14 @@ impl App {
                                 });
                         }
                         ui.label(egui::RichText::new(
-                            "Send to phone needs a phone paired with Homestead on this computer; nothing installs without your confirmation on the phone.")
+                            if paired == Some(false) {
+                                "No phone paired with Homestead on this computer — pair in Companion (Accounts tab), then Send to phone works. Nothing installs without your confirmation on the phone."
+                            } else {
+                                "Send to phone needs a phone paired with Homestead on this computer; nothing installs without your confirmation on the phone."
+                            })
                             .size(11.0).color(MUTED));
-                        if let Some(status) =
-                            &self.phone_status {
+                        if let Some(status) = engine::last_phone_status()
+                            .as_ref().or(self.phone_status.as_ref()) {
                             ui.label(egui::RichText::new(status)
                                 .size(11.5).color(CYAN));
                         }

@@ -136,6 +136,14 @@ pub struct AppState {
     pub notes: String,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// Android APK for Companion phone install (verified
+    /// size + digest from the catalog, never guessed).
+    #[serde(default)]
+    pub android_url: String,
+    #[serde(default)]
+    pub android_size: u64,
+    #[serde(default)]
+    pub android_digest: String,
 }
 
 fn default_true() -> bool { true }
@@ -217,7 +225,7 @@ pub const ACTIONS: [&str; 15] = [
 /// Destructive actions need confirm=true in the command.
 pub fn confirm_required(action: &str) -> bool {
     matches!(action, "uninstall" | "force" | "rollback"
-             | "always-force-on")
+             | "reinstall" | "close" | "always-force-on")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -588,6 +596,9 @@ mod tests {
                 web_url: String::new(),
                 notes: "Fixed things".into(),
                 auto_update: false,
+                android_url: String::new(),
+                android_size: 0,
+                android_digest: String::new(),
             }],
         };
         let v: serde_json::Value =
@@ -715,7 +726,10 @@ pub fn valid_phone_command(cmd: &PhoneCommand) -> bool {
                 .map(|d| d.len() == 64
                     && d.chars().all(|c| c.is_ascii_hexdigit()))
                 .unwrap_or(false),
-        "web" => cmd.url.starts_with("https://"),
+        "web" => matches!(cmd.repo.as_str(),
+                    "Toolbox" | "Lumpiacraft")
+            && cmd.url.starts_with(&format!(
+                "https://shawnrodis.github.io/{}/", cmd.repo)),
         _ => false,
     }
 }
