@@ -1007,6 +1007,7 @@ mod tests {
         assert!(new.join(MIGRATION_MARKER).exists());
         assert_eq!(migrate_legacy_dir(&new, &legacy), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn health_line_and_http_date() {
         let h = health_line_for("LaunchingReality", "0.1.0",

@@ -6988,6 +6988,38 @@ mod tests {
         }
     }
     #[test]
+    fn reconcile_pass_retires_persisted_failure_state() {
+        // Baselined/current Homestead (assess verdict:
+        // installed, nothing owed, not unknown) carrying
+        // the stale failure + cooling busy: the pass must
+        // clear both on the card AND queue the persisted
+        // note / backoff retirement. An owed app in the
+        // same pass keeps its failure and queues nothing.
+        let mut apps = vec![
+            AppInfo { repo: "Homestead".into(),
+                name: "Homestead".into(), installed: true,
+                busy: "Update deferred (in use) · retry 11:41 AM"
+                    .into(),
+                note: "Update failed: app would not close"
+                    .into(),
+                ..Default::default() },
+            AppInfo { repo: "Picket".into(),
+                name: "Picket".into(), installed: true,
+                update_needed: true,
+                busy: "Update deferred (in use)".into(),
+                note: "Update failed: boom".into(),
+                ..Default::default() },
+        ];
+        let clears = reconcile_apps_card_state(
+            &mut apps, "catalog+detect");
+        assert_eq!(apps[0].note, "");
+        assert_eq!(apps[0].busy, "");
+        assert_eq!(clears.current, vec!["Homestead"]);
+        assert_eq!(clears.note_cleared, vec!["Homestead"]);
+        assert_eq!(apps[1].note, "Update failed: boom");
+        assert_eq!(apps[1].busy, "Update deferred (in use)");
+    }
+    #[test]
     fn kill_targets_match_mac_bundle_inner_process() {
         // Homestead.app: root is Contents/MacOS/Homestead,
         // its helper child follows, unrelated apps and our
