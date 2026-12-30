@@ -764,6 +764,18 @@ fn build_tray(server_mode: bool)
     (Some(tray), Some(server))
 }
 
+// Every card reserves the same slots, whether or not it has
+// a status note: header + gap + one-line note + gap + action
+// row. Long notes truncate with an ellipsis (full text on
+// hover) instead of wrapping and stretching only that card,
+// so grid rows and list rows stay even and buttons align.
+const CARD_HEADER_H: f32 = 72.0;
+const CARD_NOTE_H: f32 = 16.0;
+const CARD_ACTION_H: f32 = 38.0;
+const CARD_INNER_H: f32 =
+    CARD_HEADER_H + 8.0 + CARD_NOTE_H + 12.0 + CARD_ACTION_H;
+const CARD_H: f32 = CARD_INNER_H + 32.0;
+
 /// One-line card description: first clause, cut at a word
 /// boundary — never mid-word like the old 92-char slice.
 fn short_desc(s: &str) -> String {
@@ -1986,7 +1998,7 @@ impl App {
             catalog_stale: bool) {
         let tex = self.icon_texture(ctx, &app.repo);
         let inner = width - 32.0;
-        ui.allocate_ui_with_layout(egui::vec2(width, 172.0),
+        ui.allocate_ui_with_layout(egui::vec2(width, CARD_H),
             egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_max_width(width);
         egui::Frame::new().fill(CARD)
@@ -1995,7 +2007,7 @@ impl App {
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
             ui.set_width(inner);
-            ui.set_height(140.0);
+            ui.set_height(CARD_INNER_H);
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.horizontal(|ui| {
                 if let Some(tex) = &tex {
@@ -2011,9 +2023,22 @@ impl App {
                     egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&app.name)
-                            .size(16.0).strong()
-                            .color(egui::Color32::WHITE));
+                        // Cap the name so truncation leaves
+                        // room for the ··· menu on the right.
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(
+                                ((inner - 86.0).max(140.0) - 44.0)
+                                    .max(80.0),
+                                20.0),
+                            egui::Layout::left_to_right(
+                                egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(&app.name)
+                                    .size(16.0).strong()
+                                    .color(egui::Color32::WHITE))
+                                .truncate())
+                                .on_hover_text(&app.name);
+                        });
                         ui.with_layout(egui::Layout::right_to_left(
                             egui::Align::Center), |ui| {
                             let _ = ui.menu_button("···", |ui| {
@@ -2283,15 +2308,25 @@ impl App {
             // confirmed/failed") stays on the card until the
             // next update is owed; it is not busy state, so
             // the Open button below remains available.
-            if !app.note.is_empty() {
-                ui.add_space(8.0);
-                let color = if app.note.contains("failed") {
-                    egui::Color32::from_rgb(0xf0, 0xb4, 0x29)
-                } else { CYAN };
-                ui.label(egui::RichText::new(&app.note)
-                    .size(12.5).color(color));
-            }
-            ui.add_space(16.0);
+            ui.add_space(8.0);
+            // Fixed one-line slot, reserved even when empty.
+            ui.allocate_ui_with_layout(
+                egui::vec2(inner, CARD_NOTE_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(inner);
+                    if !app.note.is_empty() {
+                        let color = if app.note.contains("failed") {
+                            egui::Color32::from_rgb(0xf0, 0xb4, 0x29)
+                        } else { CYAN };
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(&app.note)
+                                .size(12.5).color(color))
+                            .truncate())
+                            .on_hover_text(&app.note);
+                    }
+                });
+            ui.add_space(12.0);
             // Bottom action row: download size left of the button
             // (installs only), button fills the rest of the card
             // width exactly — no inset.
@@ -2300,21 +2335,39 @@ impl App {
                 // Pressed, engine has not reported progress
                 // yet: disabled button with progress, no
                 // second press possible.
-                ui.horizontal_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner, CARD_ACTION_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
                     ui.spinner();
                     ui.add_space(8.0);
                     ui.add_enabled(false, egui::Button::new(
                         egui::RichText::new("Updating…")
                             .size(13.0).color(CYAN))
                         .corner_radius(2.0)
-                        .min_size(egui::vec2(inner - 40.0, 38.0)));
-                });
+                        .min_size(egui::vec2(inner - 40.0, CARD_ACTION_H)));
+                    });
             } else if !app.busy.is_empty() {
-                ui.horizontal_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner, CARD_ACTION_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
                     if app.busy.starts_with("Update deferred") {
-                        let deferred_label = ui.label(
-                            egui::RichText::new(&app.busy)
-                                .size(12.5).color(MUTED));
+                        // Cap the label so truncation leaves
+                        // room for Force update on the right.
+                        let mut deferred_rect = egui::Rect::NOTHING;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((inner - 120.0).max(80.0),
+                                       CARD_ACTION_H),
+                            egui::Layout::left_to_right(
+                                egui::Align::Center), |ui| {
+                            deferred_rect = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&app.busy)
+                                        .size(12.5).color(MUTED))
+                                    .truncate())
+                                .on_hover_text(&app.busy).rect;
+                        });
                         // Subtle outlined button, right-aligned
                         // with the card edge — not a solid block.
                         ui.with_layout(egui::Layout::right_to_left(
@@ -2330,7 +2383,7 @@ impl App {
                                 .min_size(egui::vec2(104.0, 28.0));
                             let resp = ui.add(btn);
                             self.geo_deferred = Some(
-                                (deferred_label.rect, resp.rect));
+                                (deferred_rect, resp.rect));
                             self.reg_hit(
                                 &format!("card:{}:Force update",
                                     app.repo),
@@ -2346,8 +2399,11 @@ impl App {
                     } else {
                         ui.spinner();
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new(&app.busy)
-                            .size(13.0).color(CYAN));
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(&app.busy)
+                                .size(13.0).color(CYAN))
+                            .truncate())
+                            .on_hover_text(&app.busy);
                     }
                 });
             } else {
@@ -3296,6 +3352,14 @@ mod click_tests {
         });
         out.textures_delta.clear();
     }
+    #[test]
+    fn card_slots_sum_to_fixed_height() {
+        // Header + gap + reserved note line + gap + action
+        // row + frame margins; identical for every card.
+        assert_eq!(super::CARD_INNER_H, 146.0);
+        assert_eq!(super::CARD_H, 178.0);
+    }
+
     #[test]
     fn caption_click_windowed() {
         for maximized in [false, true] {
