@@ -770,6 +770,12 @@ fn publish_state(shared: &SharedState, reason: &str) {
             latest_fingerprint: asset.map(|x| x.fingerprint()),
             busy: a.busy.clone(),
             note: a.note.clone(),
+            description: a.description.clone(),
+            homepage: a.homepage.clone(),
+            html_url: a.html_url.clone(),
+            web_url: a.web_url.clone(),
+            notes: a.notes.chars().take(4000).collect(),
+            auto_update: prefs.auto_for(&a.repo),
         }
     }).collect();
     let state = remote::StateFile {
@@ -791,6 +797,7 @@ fn publish_state(shared: &SharedState, reason: &str) {
                 .or(meta.rate_remaining),
         },
         updates_owed_count: owed,
+        always_force_update: prefs.always_force_update,
         apps: app_states,
     };
     match remote::write_state(&state) {
@@ -5148,8 +5155,15 @@ fn manual_install(shared: &SharedState, repo: &str,
             installcache::clear_pending(
                 &installcache::cache_root(), repo);
             set_busy(shared, repo, "");
-            let detail = format!("{} install failed: {e}",
-                                 app.name);
+            // Remote install/update of an all-users app
+            // raises UAC on this desktop and waits; name
+            // decline/timeout honestly with a retry hint.
+            let detail = if uac_declined(&e)
+                || e.contains("timed out") {
+                uac_outcome_detail(&app.name, "install", &e)
+            } else {
+                format!("{} install failed: {e}", app.name)
+            };
             set_card_note(shared, repo, &failure_note(&e));
             set_action_state(shared, repo, "failed", &e);
             set_status(shared, detail.clone());
@@ -6595,13 +6609,43 @@ fn execute_remote_inner(shared: &SharedState,
                     format!("catalog refresh failed: {e}")),
             }
         }
+        "check-updates" => {
+            // Desktop Check for updates parity: a real
+            // explicit pass (installs what is owed per
+            // prefs, UAC on this desktop where needed),
+            // not the catalog-only refresh verb.
+            diag::log(
+                "command check-updates: explicit pass                  (desktop Check for updates parity)");
+            check_and_update(shared, true, "remote-check");
+            let (owed, total) = shared.lock().map(|s| (
+                s.apps.iter().filter(|a| a.installed
+                    && a.update_needed).count(),
+                s.apps.len())).unwrap_or((0, 0));
+            publish_state(shared, "remote-check");
+            RemoteOutcome::landed(format!(
+                "check for updates done · {owed} update(s)                  still owed of {total} apps"))
+        }
+        "always-force-on" | "always-force-off" => {
+            let on = cmd.action == "always-force-on";
+            if let Ok(mut s) = shared.lock() {
+                s.prefs.always_force_update = on;
+                save_prefs(&s.prefs);
+            }
+            diag::log(format!(
+                "command {}: Always force update -> {on}                  (desktop Settings parity)", cmd.action));
+            publish_state(shared, "remote-pref");
+            RemoteOutcome::landed(format!(
+                "Always force update {} on this computer",
+                if on { "on" } else { "off" }))
+        }
         "update-all" => remote_update_all(shared),
         action => {
             let name = cmd.app.clone().unwrap_or_default();
             // Update decisions get a fresh explicit catalog
             // pass first (a stale catalog must not pronounce
             // an app current); local actions re-detect.
-            if matches!(action, "install" | "update" | "force") {
+            if matches!(action, "install" | "update" | "force"
+                        | "reinstall") {
                 let _ = refresh_apps(shared, true);
             } else {
                 redetect_local(shared);
@@ -6661,6 +6705,42 @@ fn execute_remote_inner(shared: &SharedState,
                         self_restart: outcome.self_restart,
                         apps: Vec::new(),
                     }
+                }
+                "reinstall" => {
+                    // Desktop Reinstall parity: install the
+                    // latest patch over the current copy
+                    // even when current. A running app
+                    // reports close/Force, exactly like the
+                    // desktop menu press.
+                    diag::log(format!(
+                        "command reinstall {}: reinstall/patch                          v{} (UAC on this desktop if needed)",
+                        app.name, app.version));
+                    let outcome = manual_install(
+                        shared, &app.repo, None, true);
+                    RemoteOutcome {
+                        state: if outcome.landed {
+                            "landed" } else { "failed" },
+                        detail: outcome.detail,
+                        relaunch: outcome.relaunch
+                            == RelaunchOutcome::Confirmed,
+                        self_restart: outcome.self_restart,
+                        apps: Vec::new(),
+                    }
+                }
+                "auto-update-on" | "auto-update-off" => {
+                    let on = action == "auto-update-on";
+                    if let Ok(mut s) = shared.lock() {
+                        s.prefs.auto_update
+                            .insert(app.repo.clone(), on);
+                        save_prefs(&s.prefs);
+                    }
+                    diag::log(format!(
+                        "command {action} {}: Automatic                          updates -> {on} (desktop card                          parity)", app.name));
+                    publish_state(shared, "remote-pref");
+                    RemoteOutcome::landed(format!(
+                        "Automatic updates {} for {}",
+                        if on { "on" } else { "off" },
+                        app.name))
                 }
                 "uninstall" => {
                     let outcome = manual_uninstall(
@@ -7098,8 +7178,12 @@ fn manual_uninstall(shared: &SharedState, repo: &str)
         }
         Err(e) => {
             set_action_state(shared, repo, "failed", &e);
-            let detail = format!("{} uninstall failed: {e}",
-                                 app.name);
+            let detail = if uac_declined(&e)
+                || e.contains("timed out") {
+                uac_outcome_detail(&app.name, "uninstall", &e)
+            } else {
+                format!("{} uninstall failed: {e}", app.name)
+            };
             set_status(shared, detail.clone());
             ManualOutcome::failed(detail)
         }

@@ -121,7 +121,24 @@ pub struct AppState {
     pub busy: String,
     #[serde(default)]
     pub note: String,
+    /// Card details for Companion parity: description,
+    /// links, latest release notes (capped), and the
+    /// per-app Automatic updates toggle state.
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub homepage: String,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
+
+fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StateFile {
@@ -131,6 +148,10 @@ pub struct StateFile {
     pub lr_version: String,
     pub catalog: CatalogState,
     pub updates_owed_count: usize,
+    /// Settings parity for Companion: Always force update
+    /// toggle state on this computer.
+    #[serde(default)]
+    pub always_force_update: bool,
     pub apps: Vec<AppState>,
 }
 
@@ -183,13 +204,20 @@ pub fn catalog_age_label(last_success_at: Option<u64>, now: u64,
 
 // ---- command channel ----
 
-pub const ACTIONS: [&str; 9] = [
+pub const ACTIONS: [&str; 15] = [
     "refresh", "update", "force", "install", "uninstall",
     "open", "close", "update-all", "rollback",
+    // Desktop parity (Companion Apps): reinstall/patch,
+    // Check for updates, per-app Automatic updates and
+    // Always force update toggles.
+    "reinstall", "check-updates",
+    "auto-update-on", "auto-update-off",
+    "always-force-on", "always-force-off",
 ];
 /// Destructive actions need confirm=true in the command.
 pub fn confirm_required(action: &str) -> bool {
-    matches!(action, "uninstall" | "force" | "rollback")
+    matches!(action, "uninstall" | "force" | "rollback"
+             | "always-force-on")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -263,6 +291,13 @@ pub fn canonical_action(action: &str) -> Option<&'static str> {
         "update-all" | "update_all" | "updateall" =>
             Some("update-all"),
         "rollback" => Some("rollback"),
+        "reinstall" => Some("reinstall"),
+        "check-updates" | "check_updates" | "checkupdates" =>
+            Some("check-updates"),
+        "auto-update-on" => Some("auto-update-on"),
+        "auto-update-off" => Some("auto-update-off"),
+        "always-force-on" => Some("always-force-on"),
+        "always-force-off" => Some("always-force-off"),
         _ => None,
     }
 }
@@ -289,7 +324,9 @@ pub fn parse_command(text: &str, stem: &str)
     if confirm_required(action) && !cmd.confirm {
         return Err("confirm-required".into());
     }
-    if !matches!(action, "refresh" | "update-all")
+    if !matches!(action, "refresh" | "update-all"
+                 | "check-updates" | "always-force-on"
+                 | "always-force-off")
         && cmd.app.as_deref().map(str::trim)
             .unwrap_or("").is_empty() {
         return Err(format!("action {action} needs an app"));
@@ -442,6 +479,28 @@ mod tests {
             r#"{"id":"c7","action":"refresh","app":null}"#,
             "c7").is_ok());
         assert!(parse_command("not json", "c8").is_err());
+        // Desktop-parity actions: reinstall + toggles need
+        // an app, check-updates/always-force do not, and
+        // arming always-force needs confirm.
+        for action in ["reinstall", "auto-update-on",
+                       "auto-update-off"] {
+            let text = format!(
+                r#"{{"id":"c9","action":"{action}","app":"Picket"}}"#);
+            assert_eq!(parse_command(&text, "c9").unwrap().action,
+                       action);
+        }
+        assert_eq!(parse_command(
+            r#"{"id":"c10","action":"check-updates"}"#, "c10")
+            .unwrap().action, "check-updates");
+        assert_eq!(parse_command(
+            r#"{"id":"c11","action":"always-force-on"}"#, "c11")
+            .unwrap_err(), "confirm-required");
+        assert!(parse_command(
+            r#"{"id":"c11","action":"always-force-on","confirm":true}"#,
+            "c11").is_ok());
+        assert!(parse_command(
+            r#"{"id":"c12","action":"always-force-off"}"#, "c12")
+            .is_ok());
     }
 
     #[test]
@@ -478,6 +537,7 @@ mod tests {
                 rate_remaining: Some(42),
             },
             updates_owed_count: 1,
+            always_force_update: true,
             apps: vec![AppState {
                 id: "Picket".into(), label: "Picket".into(),
                 installed: true,
@@ -495,6 +555,12 @@ mod tests {
                 latest_fingerprint: Some(
                     "Picket-Setup.exe|123|2026-12-30T00:00:00Z|sha256:abc".into()),
                 busy: String::new(), note: String::new(),
+                description: "Panels".into(),
+                homepage: String::new(),
+                html_url: "https://github.com/shawnrodis/Picket".into(),
+                web_url: String::new(),
+                notes: "Fixed things".into(),
+                auto_update: false,
             }],
         };
         let v: serde_json::Value =
@@ -515,6 +581,10 @@ mod tests {
             "last_updated_at": null, "update_state": "current",
             "force_backoff": null })).unwrap();
         assert_eq!(old.latest_fingerprint, None);
+        assert!(old.auto_update);
+        assert_eq!(v["always_force_update"], true);
+        assert_eq!(v["apps"][0]["auto_update"], false);
+        assert_eq!(v["apps"][0]["notes"], "Fixed things");
         assert_eq!(v["updates_owed_count"], 1);
     }
 

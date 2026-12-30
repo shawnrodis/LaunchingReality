@@ -50,10 +50,13 @@ their own when I publish them.
   `~/Library/Application Support/Launching Reality` on
   Mac, `Documents\Launching Reality` on Windows. Other apps
   read that state instead of polling GitHub themselves.
-  A remote update/force/close/rollback works like pressing
-  the button on that computer: administrator approval is
-  asked for there, and the result says whether it was
-  approved, declined, or timed out.
+  Remote install, update, force, reinstall, check for
+  updates, open, close, rollback, uninstall, and the
+  Automatic updates / Always force update toggles work
+  like pressing the button on that computer:
+  administrator approval is asked for there, and the
+  result says whether it was approved, declined, or
+  timed out.
 
 ## Install
 
