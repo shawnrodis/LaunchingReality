@@ -215,7 +215,10 @@ pub struct PerAppResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommandResult {
     pub id: String,
-    /// queued | running | landed | failed | uac_needed
+    /// queued | running | landed | failed
+    /// (uac_needed is only read back from old result
+    /// files; remote actions now raise UAC on the
+    /// target instead of refusing)
     pub state: String,
     pub detail: String,
     pub relaunch: bool,

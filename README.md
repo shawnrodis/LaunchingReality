@@ -27,8 +27,9 @@ their own when I publish them.
   If an app is running, its update waits until it's closed —
   unless Always force update is on in Settings, in which case
   the app is closed, updated, and reopened automatically.
-  Apps that install for all users ask for administrator
-  approval when they update.
+  Apps that install for all users, or run as
+  administrator, ask for administrator approval when they
+  update — one prompt covers close, install, and reopen.
   Automatic updates can be turned off per app.
 - The launcher updates itself the same way, from the tray,
   no window needed.
@@ -49,6 +50,10 @@ their own when I publish them.
   `~/Library/Application Support/Launching Reality` on
   Mac, `Documents\Launching Reality` on Windows. Other apps
   read that state instead of polling GitHub themselves.
+  A remote update/force/close/rollback works like pressing
+  the button on that computer: administrator approval is
+  asked for there, and the result says whether it was
+  approved, declined, or timed out.
 
 ## Install
 

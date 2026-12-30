@@ -453,32 +453,27 @@ pub fn log_startup_state() {
 pub fn self_elevated() -> bool {
     process_elevation(std::process::id()).contains("elevated=true")
 }
-/// An app whose desktop process is owned/respawned by a SYSTEM
-/// service: force-closing it from an unelevated launcher means
-/// UAC-killing a service child that respawns. Its own updater
-/// (Homestead hidden auto-update) handles same-version patches.
-fn service_owned_unelevated(repo: &str) -> bool {
-    cfg!(target_os = "windows")
-        && app_service(repo).is_some() && !self_elevated()
-}
-
 /// Who asked for a force update. Shawn, 2026-12-28: Force
 /// means force — the manual button AND the always-force
 /// toggle both push service-owned apps through, elevating
-/// once. The toggle differs only in UAC manners: one prompt
-/// per fingerprint, then a persisted backoff on decline or
-/// failure so tray passes never spam prompts. A manual click
-/// is explicit intent and overrides that backoff.
+/// once. 2026-12-30: the same for any app running elevated
+/// (Utility Closet) — an unelevated kill is access-denied,
+/// so close+install+relaunch go through the one-UAC helper
+/// instead of backing off. The toggle differs only in UAC
+/// manners: one prompt per fingerprint, then a persisted
+/// backoff on decline or failure so tray passes never spam
+/// prompts. A manual/remote click is explicit intent and
+/// overrides that backoff.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ForceOrigin { Manual, Auto }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ForceGate { Proceed, ElevateOnce, DeferBackoff }
 
-fn force_gate(service_owned_unelevated: bool,
+fn force_gate(needs_elevated_close: bool,
               origin: ForceOrigin,
               blocking_backoff_active: bool) -> ForceGate {
-    if !service_owned_unelevated {
+    if !needs_elevated_close {
         return ForceGate::Proceed;
     }
     match origin {
@@ -489,13 +484,57 @@ fn force_gate(service_owned_unelevated: bool,
     }
 }
 
+/// Why closing this app needs the elevated helper (pure):
+/// a SYSTEM-service owner respawns it, an elevated copy
+/// cannot be terminated unelevated. Already elevated
+/// ourselves needs no helper (and no second prompt).
+fn elevated_close_reason(service_owned: bool,
+                         elevated_running: bool,
+                         self_elevated: bool)
+    -> Option<&'static str> {
+    if self_elevated {
+        None
+    } else if service_owned {
+        Some("service-owned")
+    } else if elevated_running {
+        Some("elevated-process")
+    } else {
+        None
+    }
+}
+
+/// Pids of this app running elevated (Windows only; the
+/// usual reason an unelevated kill is access-denied).
+fn elevated_running_pids(app: &AppInfo) -> Vec<u32> {
+    if !cfg!(target_os = "windows") || app.exe_path.is_empty() {
+        return Vec::new();
+    }
+    matching_pids(&app.exe_path).into_iter()
+        .filter(|pid| process_elevation(*pid)
+            .contains("elevated=true"))
+        .collect()
+}
+
+/// Close-method decision for a running app: Some(reason)
+/// routes through the one-UAC elevated helper.
+fn close_elevation_reason(app: &AppInfo,
+                          elevated_pids: &[u32])
+    -> Option<&'static str> {
+    if !cfg!(target_os = "windows") { return None; }
+    elevated_close_reason(
+        app_service(&app.repo).is_some(),
+        !elevated_pids.is_empty(),
+        self_elevated())
+}
+
 /// Backoff reasons that stop the toggle asking again for a
 /// fingerprint. The legacy "service-owned" entry was a
 /// deferral, not a failed attempt — it must not block the
 /// first real force (that was the screenshot state).
 fn backoff_blocks_auto(reason: &str) -> bool {
     matches!(reason, "uac-declined" | "elevated-failed"
-        | "not-stoppable" | "denied" | "access-denied")
+        | "elevated-timeout" | "not-stoppable" | "denied"
+        | "access-denied")
 }
 
 fn uac_declined(err: &str) -> bool {
@@ -657,6 +696,26 @@ fn heartbeat_log_due(last: Option<(&str, u64)>, signature: &str,
 static HEARTBEAT_LOG: std::sync::Mutex<Option<(String, u64)>> =
     std::sync::Mutex::new(None);
 
+/// Force backoff as published to Companion/Homestead
+/// (pure): only a pause that still applies — update owed,
+/// same fingerprint as the latest asset, not expired. A
+/// landed/current app (or a newer patch) must not keep
+/// publishing the old pause; reconcile also clears the
+/// file, this keeps state honest between passes.
+fn published_force_backoff(entry: Option<&ForceBackoff>,
+                           update_needed: bool,
+                           latest_fingerprint: &str,
+                           now: u64)
+    -> Option<remote::ForceBackoffState> {
+    let e = entry?;
+    if !update_needed
+        || !force_backoff_active(e, latest_fingerprint, now) {
+        return None;
+    }
+    Some(remote::ForceBackoffState {
+        reason: e.reason.clone(), until: e.until_epoch })
+}
+
 /// Publish state.json atomically after every catalog pass,
 /// detection, and action. This is the shared catalog cache:
 /// Homestead/Companion read it instead of calling GitHub.
@@ -694,12 +753,10 @@ fn publish_state(shared: &SharedState, reason: &str) {
             last_updated_at: (a.last_updated_epoch > 0)
                 .then_some(a.last_updated_epoch),
             update_state: state.to_string(),
-            force_backoff: backoffs.get(&a.repo)
-                .filter(|e| now < e.until_epoch)
-                .map(|e| remote::ForceBackoffState {
-                    reason: e.reason.clone(),
-                    until: e.until_epoch,
-                }),
+            force_backoff: published_force_backoff(
+                backoffs.get(&a.repo), a.update_needed,
+                &asset.map(|x| x.fingerprint())
+                    .unwrap_or_default(), now),
             rollback_available: installcache::rollback_available(
                 &root, &a.repo,
                 rollback_excluded(&a.repo, &prefs)),
@@ -2805,11 +2862,20 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
             spawn_apply_update_helper(file, &["--minimized"])?;
             return Ok(run(true));
         }
-        if needs_elevation(app) {
+        if needs_elevation(app) && !self_elevated() {
             set_busy(shared, &app.repo,
                 "Waiting for administrator approval…");
+            diag::log(format!(
+                "install {}: close/install method=uac-installer                  (administrator approval on this desktop)",
+                app.name));
             run_elevated(file, "/S", &app.name)?;
             return Ok(run(false));
+        }
+        if needs_elevation(app) {
+            // Already elevated (the one-UAC helper): run the
+            // installer directly, never a second prompt.
+            diag::log(format!(
+                "install {}: method=direct-elevated                  (no second UAC prompt)", app.name));
         }
         match run_captured(
             &format!("install:{}", app.name),
@@ -2951,7 +3017,7 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
 #[cfg(target_os = "windows")]
 fn run_elevated(file: &std::path::Path, args: &str, what: &str)
     -> Result<(), String> {
-    run_elevated_show(file, args, what, 0, true, None)
+    run_elevated_show(file, args, what, 0, true, Some(900))
 }
 
 // Service control and process-tree kills go through the
@@ -2963,58 +3029,150 @@ fn run_elevated(file: &std::path::Path, args: &str, what: &str)
 
 pub const FORCE_UPDATE_ELEVATED_FLAG: &str =
     "--force-update-elevated";
+pub const CLOSE_ELEVATED_FLAG: &str = "--close-elevated";
+pub const ROLLBACK_ELEVATED_FLAG: &str =
+    "--rollback-elevated";
+const RELAUNCH_ELEVATED_ARG: &str = "--relaunch-elevated";
 
-/// `--force-update-elevated <repo>`: this exe relaunched
-/// through one UAC prompt to force-update a service-owned
-/// app end to end (stop service, close tree, install,
-/// restart service) with no second prompt. Repo name is
-/// allowlist-shaped; nothing arbitrary runs elevated.
-/// GUI relaunch is left to the unelevated parent so the app
-/// does not come back running as administrator.
-fn parse_force_update_elevated(args: &[String])
-    -> Option<Result<String, String>> {
-    if args.first().map(|a| a.as_str())
-        != Some(FORCE_UPDATE_ELEVATED_FLAG) {
+/// This exe relaunched through one UAC prompt to do one
+/// allowlisted job end to end with no second prompt:
+/// `--force-update-elevated <repo> [--relaunch-elevated]`
+/// (stop service, close tree, install, restart service;
+/// relaunch inside the helper only when the app was
+/// running elevated, so reopening it needs no second
+/// prompt — otherwise the unelevated parent relaunches),
+/// `--close-elevated <repo>`, `--rollback-elevated <repo>`.
+/// Repo name is allowlist-shaped; nothing arbitrary runs
+/// elevated.
+#[derive(Clone, Debug, PartialEq)]
+enum ElevatedHelper {
+    Force { repo: String, relaunch_elevated: bool },
+    Close { repo: String },
+    Rollback { repo: String },
+}
+impl ElevatedHelper {
+    fn repo(&self) -> &str {
+        match self {
+            ElevatedHelper::Force { repo, .. }
+            | ElevatedHelper::Close { repo }
+            | ElevatedHelper::Rollback { repo } => repo,
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            ElevatedHelper::Force { .. } => "force-update",
+            ElevatedHelper::Close { .. } => "close",
+            ElevatedHelper::Rollback { .. } => "rollback",
+        }
+    }
+}
+
+fn parse_elevated_helper(args: &[String])
+    -> Option<Result<ElevatedHelper, String>> {
+    let flag = args.first().map(|a| a.as_str())?;
+    if !matches!(flag, FORCE_UPDATE_ELEVATED_FLAG
+                 | CLOSE_ELEVATED_FLAG
+                 | ROLLBACK_ELEVATED_FLAG) {
         return None;
     }
     let repo = args.get(1).cloned().unwrap_or_default();
-    if args.len() == 2 && !repo.is_empty() && repo.len() <= 64
+    let repo_ok = !repo.is_empty() && repo.len() <= 64
         && repo.chars().all(|c| c.is_ascii_alphanumeric()
-            || matches!(c, '_' | '-' | '.')) {
-        Some(Ok(repo))
-    } else {
-        Some(Err(format!(
-            "usage: {FORCE_UPDATE_ELEVATED_FLAG} <repo>")))
-    }
+            || matches!(c, '_' | '-' | '.'));
+    let parsed = match (flag, args.len()) {
+        (FORCE_UPDATE_ELEVATED_FLAG, 2) if repo_ok =>
+            Some(ElevatedHelper::Force {
+                repo, relaunch_elevated: false }),
+        (FORCE_UPDATE_ELEVATED_FLAG, 3) if repo_ok
+            && args[2] == RELAUNCH_ELEVATED_ARG =>
+            Some(ElevatedHelper::Force {
+                repo, relaunch_elevated: true }),
+        (CLOSE_ELEVATED_FLAG, 2) if repo_ok =>
+            Some(ElevatedHelper::Close { repo }),
+        (ROLLBACK_ELEVATED_FLAG, 2) if repo_ok =>
+            Some(ElevatedHelper::Rollback { repo }),
+        _ => None,
+    };
+    Some(parsed.ok_or_else(|| format!(
+        "usage: {flag} <repo>")))
 }
 
 pub fn run_force_update_helper_if_requested() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match parse_force_update_elevated(&args) {
+    match parse_elevated_helper(&args) {
         None => false,
         Some(Err(e)) => {
-            diag::log(format!("force-update helper: {e}"));
+            diag::log(format!("elevated helper: {e}"));
             std::process::exit(2);
         }
-        Some(Ok(repo)) => {
+        Some(Ok(helper)) => {
+            let repo = helper.repo().to_string();
             diag::log(format!(
-                "force-update helper start: pid={} repo={repo} {}",
-                std::process::id(),
+                "elevated helper start: kind={} pid={} \
+                 repo={repo} {}",
+                helper.label(), std::process::id(),
                 process_elevation(std::process::id())));
-            let shared: SharedState = Arc::new(Mutex::new(Shared {
-                prefs: load_prefs(), ..Default::default() }));
+            let shared: SharedState =
+                Arc::new(Mutex::new(Shared {
+                    prefs: load_prefs(),
+                    ..Default::default() }));
             if let Err(e) = refresh_apps(&shared, false) {
                 diag::log(format!(
-                    "force-update helper: catalog failed: {e}"));
+                    "elevated helper {}: catalog failed: {e}",
+                    helper.label()));
                 std::process::exit(2);
             }
-            let outcome = force_update(
-                &shared, &repo, ForceOrigin::Manual, false);
-            diag::log(format!(
-                "force-update helper end: repo={repo} \
-                 landed={} (parent confirms relaunch)",
-                outcome.landed));
-            std::process::exit(if outcome.landed { 0 } else { 1 });
+            let ok = match &helper {
+                ElevatedHelper::Force {
+                    relaunch_elevated, .. } => {
+                    let outcome = force_update(
+                        &shared, &repo, ForceOrigin::Manual,
+                        *relaunch_elevated);
+                    diag::log(format!(
+                        "elevated helper force-update end: \
+                         repo={repo} landed={} \
+                         relaunch={:?} detail={:?}",
+                        outcome.landed, outcome.relaunch,
+                        outcome.detail));
+                    outcome.landed
+                }
+                ElevatedHelper::Close { .. } => {
+                    let Some(app) = resolve_app(&shared, &repo)
+                    else {
+                        diag::log(format!(
+                            "elevated helper close: unknown \
+                             repo={repo}"));
+                        std::process::exit(2);
+                    };
+                    let svc = service_control(
+                        &app.repo, &app.name, "stop");
+                    let outcome = close_process_tree(
+                        &app.exe_path, &app.name);
+                    diag::log(format!(
+                        "elevated helper close end: repo={repo} \
+                         service_stop={svc} closed={} \
+                         killed={} access_denied={}",
+                        outcome.closed, outcome.killed,
+                        outcome.access_denied));
+                    outcome.closed
+                }
+                ElevatedHelper::Rollback { .. } => {
+                    let Some(app) = resolve_app(&shared, &repo)
+                    else {
+                        diag::log(format!(
+                            "elevated helper rollback: unknown \
+                             repo={repo}"));
+                        std::process::exit(2);
+                    };
+                    let outcome = remote_rollback(&shared, &app);
+                    diag::log(format!(
+                        "elevated helper rollback end: \
+                         repo={repo} state={} detail={:?}",
+                        outcome.state, outcome.detail));
+                    outcome.state == "landed"
+                }
+            };
+            std::process::exit(if ok { 0 } else { 1 });
         }
     }
 }
@@ -3413,7 +3571,7 @@ fn uninstall_app_inner(app: &AppInfo) -> Result<(), String> {
                 // it directly with /S, never through cmd /C
                 // (a shell child is a Defender trigger shape).
                 let un_path = PathBuf::from(strip_quotes_path(&un));
-                if needs_elevation(app) {
+                if needs_elevation(app) && !self_elevated() {
                     return run_elevated(&un_path, "/S", &app.name);
                 }
                 if !un_path.exists() {
@@ -3570,9 +3728,9 @@ pub fn open_app_with_args(app: &AppInfo, args: &str) {
     let _ = open_app_inner(app, args, false);
 }
 
-/// Remote open: same launch, but a UAC prompt is reported
-/// as uac_needed instead of raised on a desktop nobody may
-/// be sitting at.
+/// Remote open: exactly like pressing Open on the desktop
+/// (Shawn, 2026-12-30) — an admin app raises UAC on the
+/// target and waits for approval; decline is reported.
 pub fn open_app_remote(app: &AppInfo) -> Result<String, String> {
     open_app_inner(app, "", true)
 }
@@ -3612,15 +3770,8 @@ fn open_app_inner(app: &AppInfo, args: &str, remote: bool)
                     "{} opened pid={}", app.name, child.id()));
             }
             Err(e) if e.raw_os_error() == Some(740) => {
-                if remote && !self_elevated() {
-                    diag::log(format!(
-                        "open {} needs elevation (740); remote                          command reports uac_needed, no prompt raised",
-                        app.name));
-                    return Err(format!(
-                        "uac_needed: {} needs administrator                          approval to open", app.name));
-                }
                 diag::log(format!(
-                    "open {} needs elevation (740), retrying via UAC",
+                    "open {} needs elevation (740), raising UAC                      on this desktop remote={remote} and                      waiting for approval",
                     app.name));
                 // SW_SHOWNORMAL=1, don't wait for the app to exit.
                 return match run_elevated_show(
@@ -4521,8 +4672,12 @@ fn check_and_update(shared: &SharedState, force: bool,
                     set_busy(shared, &app.repo, if entry.reason
                         == "uac-declined" {
                         "Update deferred (approval declined)"
-                    } else { "Update deferred (service-owned)" });
-                    diag::log(format!(
+                    } else {
+                        "Update deferred (administrator approval)"
+                    });
+                    diag::log_transition(
+                        &format!("auto-force-backoff-{}", app.repo),
+                        format!(
                         "auto-force {} skipped: persisted backoff \
                          reason={} until_epoch={} fingerprint={}",
                         app.name, entry.reason, entry.until_epoch,
@@ -4542,7 +4697,9 @@ fn check_and_update(shared: &SharedState, force: bool,
                     set_busy(shared, &app.repo, &format!(
                         "Update deferred (in use) · retry {}",
                         catalog::fmt_local_epoch(until)));
-                    diag::log(format!(
+                    diag::log_transition(
+                        &format!("auto-force-cooling-{}", app.repo),
+                        format!(
                         "auto-force {} skipped: cooling down after                          failed attempt until_epoch={until}                          retry={} fingerprint={}",
                         app.name,
                         catalog::fmt_local_epoch(until),
@@ -4593,8 +4750,12 @@ fn check_and_update(shared: &SharedState, force: bool,
                 continue;
             }
             set_busy(shared, &app.repo, "Update deferred (in use)");
-            diag::log(format!("update {} deferred: app is running",
-                app.name));
+            diag::log_transition(
+                &format!("deferred-running-{}", app.repo),
+                format!("update {} deferred: app is running \
+                         fingerprint={}",
+                    app.name,
+                    diag::fingerprint_short(&fingerprint)));
             decide(&mut decisions, app, "defer:running", None);
             deferred.push(app.name.clone());
             continue;
@@ -5822,14 +5983,27 @@ impl RelaunchOutcome {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ForceOutcome { landed: bool, relaunch: RelaunchOutcome, self_restart: bool }
+#[derive(Clone, Debug)]
+struct ForceOutcome {
+    landed: bool,
+    relaunch: RelaunchOutcome,
+    self_restart: bool,
+    /// Honest outcome for the caller (Companion result,
+    /// card): landed version, UAC declined/timed out, or
+    /// the failure — never a bare "did not land" when the
+    /// reason is known.
+    detail: String,
+}
 
 impl ForceOutcome {
     fn not_landed() -> Self {
+        Self::not_landed_detail(
+            "force update did not land".into())
+    }
+    fn not_landed_detail(detail: String) -> Self {
         ForceOutcome { landed: false,
                        relaunch: RelaunchOutcome::NotRequired,
-                       self_restart: false }
+                       self_restart: false, detail }
     }
 }
 
@@ -5886,25 +6060,34 @@ fn confirm_relaunch(shared: &SharedState, repo: &str,
     }
 }
 
-/// Service-owned + unelevated: one UAC prompt relaunches
-/// this exe elevated to do the whole force update (stop
-/// service properly, close tree, install, restart service).
-/// Decline/failure records the persisted backoff so the
-/// toggle asks once per fingerprint; success clears it and
-/// the GUI is relaunched here, unelevated, verified by pid.
+/// Service-owned or running elevated + unelevated: one
+/// UAC prompt relaunches this exe elevated to do the whole
+/// force update (stop service properly, close tree,
+/// install, restart service). Decline/failure/timeout
+/// records the persisted backoff so the toggle asks once
+/// per fingerprint; a manual/remote press retries at once.
+/// Success clears it. Relaunch: inside the helper when the
+/// app was running elevated (no second prompt), otherwise
+/// here unelevated, verified by pid either way.
 #[cfg(target_os = "windows")]
 fn force_via_elevated_helper(shared: &SharedState,
                              app: &AppInfo,
                              origin: ForceOrigin,
-                             fingerprint: &str) -> ForceOutcome {
+                             fingerprint: &str,
+                             reason: &str,
+                             relaunch_elevated: bool)
+    -> ForceOutcome {
     set_busy(shared, &app.repo,
-        "Force updating (administrator)…");
+        "Waiting for administrator approval…");
     set_status(shared, format!(
-        "Force updating {} — administrator approval needed",
-        app.name));
+        "Force updating {} — administrator approval needed \
+         on this desktop", app.name));
     diag::log(format!(
-        "force update {}: service-owned, elevating once via \
-         UAC origin={origin:?} fingerprint={}",
+        "force update {}: close method=elevated-helper \
+         reason={reason} origin={origin:?} \
+         relaunch_elevated={relaunch_elevated} \
+         fingerprint={} — raising UAC on this desktop, \
+         waiting for approval",
         app.name, diag::fingerprint_short(fingerprint)));
     let exe = match std::env::current_exe() {
         Ok(e) => e,
@@ -5912,16 +6095,22 @@ fn force_via_elevated_helper(shared: &SharedState,
             diag::log(format!(
                 "force update {}: current_exe failed: {e}",
                 app.name));
-            return ForceOutcome::not_landed();
+            return ForceOutcome::not_landed_detail(format!(
+                "{} force update failed: {e}", app.name));
         }
     };
-    let args = format!(
-        "{FORCE_UPDATE_ELEVATED_FLAG} {}", app.repo);
+    let args = if relaunch_elevated {
+        format!("{FORCE_UPDATE_ELEVATED_FLAG} {} \
+                 {RELAUNCH_ELEVATED_ARG}", app.repo)
+    } else {
+        format!("{FORCE_UPDATE_ELEVATED_FLAG} {}", app.repo)
+    };
     match run_elevated_show(&exe, &args,
                             &format!("force-update:{}", app.name),
-                            0, true, None) {
+                            0, true, Some(900)) {
         Ok(()) => {
             clear_force_backoff(&app.repo);
+            clear_install_attempt(&app.repo);
             set_busy(shared, &app.repo, "");
             redetect_local(shared);
             // Helper exit 0 means its snapshot proof passed
@@ -5935,18 +6124,35 @@ fn force_via_elevated_helper(shared: &SharedState,
                     .map(|a| (a.installed, a.update_needed)))
                 .unwrap_or((false, false));
             diag::log(format!(
-                "force update {}: elevated helper done (its snapshot proof passed, fingerprint recorded) parent re-detection landed={landed} still_owed={still_owed}",
-                app.name));
+                "force update {}: uac_outcome=approved \
+                 elevated helper done (its snapshot proof \
+                 passed, fingerprint recorded) parent \
+                 re-detection landed={landed} \
+                 still_owed={still_owed}", app.name));
             record_last_updated(&app.repo, landed);
             if landed { redetect_local(shared); }
-            // Helper is only invoked when the app was running,
-            // so reopening is owed; confirm it here, unelevated.
-            let relaunch = if landed {
-                confirm_relaunch(shared, &app.repo, true, landed)
-            } else {
+            // Helper is only invoked when the app was
+            // running, so reopening is owed. An elevated
+            // app was relaunched inside the helper; a
+            // running pid here proves it without a second
+            // prompt. Otherwise confirm here, unelevated.
+            let relaunch = if !landed {
                 set_status(shared, format!(
                     "{} force update did not land", app.name));
                 RelaunchOutcome::NotRequired
+            } else if relaunch_elevated
+                && process_running(&app.exe_path) {
+                diag::log(format!(
+                    "force update {}: relaunch confirmed \
+                     method=helper-elevated pids={:?} \
+                     (no second UAC prompt)",
+                    app.name, matching_pids(&app.exe_path)));
+                set_card_note(shared, &app.repo,
+                    relaunch_card_note(
+                        RelaunchOutcome::Confirmed));
+                RelaunchOutcome::Confirmed
+            } else {
+                confirm_relaunch(shared, &app.repo, true, landed)
             };
             if landed {
                 let (patch_epoch, updated_epoch) =
@@ -5967,40 +6173,67 @@ fn force_via_elevated_helper(shared: &SharedState,
                 set_action_state(shared, &app.repo, "failed",
                     "force update did not land");
             }
-            ForceOutcome { landed, relaunch, self_restart: false }
+            ForceOutcome {
+                landed, relaunch, self_restart: false,
+                detail: if landed {
+                    format!("{} force-updated to v{} \
+                             (administrator approval approved \
+                             on the desktop)",
+                            app.name, app.version)
+                } else {
+                    format!("{} force update did not land",
+                            app.name)
+                },
+            }
         }
         Err(e) if uac_declined(&e) => {
             record_force_backoff(&app.repo, fingerprint,
                 "uac-declined");
             set_busy(shared, &app.repo,
                 "Update deferred (approval declined)");
-            set_status(shared, format!(
+            let detail = format!(
                 "{} force update cancelled — administrator \
-                 approval was declined", app.name));
+                 approval was declined on the desktop; \
+                 press Update/Force again to retry",
+                app.name);
+            set_status(shared, detail.clone());
             set_card_note(shared, &app.repo, &failure_note(
                 "administrator approval was declined"));
             set_action_state(shared, &app.repo, "failed",
                 "administrator approval was declined");
             diag::log(format!(
-                "force update {}: UAC declined origin={origin:?}; \
-                 backoff recorded for this fingerprint, \
-                 manual Force can retry", app.name));
-            ForceOutcome::not_landed()
+                "force update {}: uac_outcome=declined \
+                 origin={origin:?}; backoff recorded for \
+                 this fingerprint, manual/remote Force \
+                 can retry", app.name));
+            ForceOutcome::not_landed_detail(detail)
         }
         Err(e) => {
+            let timed_out = e.contains("timed out");
             record_force_backoff(&app.repo, fingerprint,
-                "elevated-failed");
+                if timed_out { "elevated-timeout" }
+                else { "elevated-failed" });
             set_busy(shared, &app.repo,
-                "Update deferred (service-owned)");
-            set_status(shared, format!(
-                "{} force update failed: {e}", app.name));
+                "Update deferred (administrator approval)");
+            let detail = if timed_out {
+                format!("{} force update timed out waiting \
+                         for the elevated helper; press \
+                         Update/Force again to retry",
+                        app.name)
+            } else {
+                format!("{} force update failed: {e}",
+                        app.name)
+            };
+            set_status(shared, detail.clone());
             set_card_note(shared, &app.repo, &failure_note(&e));
             set_action_state(shared, &app.repo, "failed", &e);
             diag::log(format!(
-                "force update {}: elevated helper failed: {e}; \
-                 backoff recorded for this fingerprint",
-                app.name));
-            ForceOutcome::not_landed()
+                "force update {}: uac_outcome={} elevated \
+                 helper failed: {e}; backoff recorded for \
+                 this fingerprint",
+                app.name,
+                if timed_out { "timeout" } else { "failed" }));
+            ForceOutcome::not_landed_detail(detail)
         }
     }
 }
@@ -6008,7 +6241,10 @@ fn force_via_elevated_helper(shared: &SharedState,
 fn force_via_elevated_helper(_shared: &SharedState,
                              _app: &AppInfo,
                              _origin: ForceOrigin,
-                             _fingerprint: &str) -> ForceOutcome {
+                             _fingerprint: &str,
+                             _reason: &str,
+                             _relaunch_elevated: bool)
+    -> ForceOutcome {
     ForceOutcome::not_landed()
 }
 
@@ -6024,6 +6260,7 @@ fn force_update(shared: &SharedState, repo: &str,
             landed: outcome.landed,
             relaunch: outcome.relaunch,
             self_restart: outcome.self_restart,
+            detail: outcome.detail,
         };
     }
     set_card_note(shared, repo, "");
@@ -6043,11 +6280,23 @@ fn force_update(shared: &SharedState, repo: &str,
                 e, &fingerprint, now_epoch())
                 && backoff_blocks_auto(&e.reason))
             .unwrap_or(false);
-        match force_gate(service_owned_unelevated(repo),
+        let elevated_pids = elevated_running_pids(&app);
+        let close_reason =
+            close_elevation_reason(&app, &elevated_pids);
+        diag::log(format!(
+            "force update {}: close method={} reason={}              elevated_pids={elevated_pids:?}              launcher_elevated={}",
+            app.name,
+            if close_reason.is_some() {
+                "elevated-helper" } else { "direct" },
+            close_reason.unwrap_or("none"),
+            self_elevated()));
+        match force_gate(close_reason.is_some(),
                          origin, blocking) {
             ForceGate::ElevateOnce => {
                 return force_via_elevated_helper(
-                    shared, &app, origin, &fingerprint);
+                    shared, &app, origin, &fingerprint,
+                    close_reason.unwrap_or("elevated"),
+                    !elevated_pids.is_empty());
             }
             ForceGate::DeferBackoff => {
                 set_busy(shared, repo,
@@ -6058,7 +6307,8 @@ fn force_update(shared: &SharedState, repo: &str,
                      manual Force can retry", app.name));
                 set_action_state(shared, repo, "failed",
                     "update deferred (approval declined)");
-                return ForceOutcome::not_landed();
+                return ForceOutcome::not_landed_detail(format!(
+                    "{} update deferred — administrator                      approval was declined for this patch;                      press Force to retry", app.name));
             }
             ForceGate::Proceed => {}
         }
@@ -6066,6 +6316,18 @@ fn force_update(shared: &SharedState, repo: &str,
         // Stop a respawning SYSTEM service first (only reached
         // when elevated ourselves or no service exists).
         let svc = service_control(repo, &app.name, "stop");
+        if (svc == "not-stoppable" || svc == "denied")
+            && !self_elevated()
+            && (origin == ForceOrigin::Manual || !blocking)
+            && cfg!(target_os = "windows") {
+            // Service ownership was not visible at the gate
+            // (race): one UAC helper, not a silent deferral.
+            diag::log(format!(
+                "force update {}: close method=direct                  service_stop={svc}; falling back to                  elevated-helper", app.name));
+            return force_via_elevated_helper(
+                shared, &app, origin, &fingerprint,
+                "service-owned", false);
+        }
         if svc == "not-stoppable" || svc == "denied" {
             record_force_backoff(repo, &fingerprint, svc);
             set_busy(shared, repo,
@@ -6080,6 +6342,21 @@ fn force_update(shared: &SharedState, repo: &str,
             return ForceOutcome::not_landed();
         }
         let outcome = kill_process_tree(&app.exe_path, &app.name);
+        if !outcome.closed && outcome.access_denied
+            && !self_elevated()
+            && (origin == ForceOrigin::Manual || !blocking)
+            && cfg!(target_os = "windows") {
+            // Elevated copy the pre-check missed (race /
+            // SYSTEM child): escalate once through UAC
+            // instead of backing off. The helper re-runs
+            // elevated, so this cannot loop.
+            diag::log(format!(
+                "force update {}: close method=direct                  result=access-denied; falling back to                  elevated-helper (one UAC prompt)",
+                app.name));
+            return force_via_elevated_helper(
+                shared, &app, origin, &fingerprint,
+                "elevated-process", true);
+        }
         if !outcome.closed {
             if outcome.access_denied {
                 record_force_backoff(repo, &fingerprint,
@@ -6152,7 +6429,15 @@ fn force_update(shared: &SharedState, repo: &str,
         set_action_state(shared, repo, "failed",
             "force update did not land");
     }
-    ForceOutcome { landed, relaunch, self_restart: false }
+    ForceOutcome {
+        landed, relaunch, self_restart: false,
+        detail: if landed {
+            format!("{} force-updated to v{}",
+                    app.name, app.version)
+        } else {
+            format!("{} force update did not land", app.name)
+        },
+    }
 }
 
 
@@ -6167,41 +6452,66 @@ fn resolve_app(shared: &SharedState, name: &str) -> Option<AppInfo> {
                 || a.name.eq_ignore_ascii_case(name)).cloned())
 }
 
-/// Would this action need a UAC prompt from an unelevated
-/// launcher? Remote commands report uac_needed instead of
-/// raising a prompt nobody remote can approve (and hanging
-/// on it). Manual desktop actions are unchanged.
-fn remote_uac_needed(app: &AppInfo, action: &str) -> Option<String> {
-    if self_elevated() || !cfg!(target_os = "windows") {
-        return None;
+/// Remote (Companion) actions behave exactly like pressing
+/// the button in Launching Reality on that desktop (Shawn,
+/// 2026-12-30): when administrator approval is needed, UAC
+/// is raised on the target, the command waits for approval,
+/// then installs/relaunches and reports the outcome.
+/// Decline/timeout are honest failures with a retry hint —
+/// never a uac_needed refusal and never a silent loop.
+#[cfg(target_os = "windows")]
+fn run_allowlisted_elevated_helper(shared: &SharedState,
+                                   flag: &str, app: &AppInfo,
+                                   action: &str,
+                                   timeout_secs: u64)
+    -> Result<(), String> {
+    set_busy(shared, &app.repo,
+        "Waiting for administrator approval…");
+    diag::log(format!(
+        "command {action} {}: close method=elevated-helper \
+         flag={flag} — raising UAC on this desktop, \
+         waiting for approval", app.name));
+    let exe = std::env::current_exe()
+        .map_err(|e| e.to_string())?;
+    let args = format!("{flag} {}", app.repo);
+    let result = run_elevated_show(
+        &exe, &args, &format!("{action}:{}", app.name),
+        0, true, Some(timeout_secs));
+    set_busy(shared, &app.repo, "");
+    diag::log(format!(
+        "command {action} {}: uac_outcome={}",
+        app.name, match &result {
+            Ok(()) => "approved",
+            Err(e) if uac_declined(e) => "declined",
+            Err(e) if e.contains("timed out") => "timeout",
+            Err(_) => "failed",
+        }));
+    result
+}
+#[cfg(not(target_os = "windows"))]
+fn run_allowlisted_elevated_helper(_shared: &SharedState,
+                                   _flag: &str, _app: &AppInfo,
+                                   _action: &str,
+                                   _timeout_secs: u64)
+    -> Result<(), String> {
+    Err("elevated helper is Windows-only".into())
+}
+
+/// Decline/timeout/failure wording for a remote action
+/// that raised UAC on the target (pure).
+fn uac_outcome_detail(app_name: &str, action: &str,
+                      err: &str) -> String {
+    if uac_declined(err) {
+        format!("{app_name} {action} cancelled — \
+                 administrator approval was declined on \
+                 the desktop; press {action} again to retry")
+    } else if err.contains("timed out") {
+        format!("{app_name} {action} timed out waiting \
+                 for the elevated helper; press {action} \
+                 again to retry")
+    } else {
+        format!("{app_name} {action} failed: {err}")
     }
-    if service_owned_unelevated(&app.repo)
-        && matches!(action, "force" | "close" | "rollback"
-                    | "uninstall") {
-        return Some(format!(
-            "{} is owned by a SYSTEM service; administrator \
-             approval is needed on the desktop", app.name));
-    }
-    if matches!(action, "force" | "install" | "update"
-                | "uninstall" | "rollback")
-        && needs_elevation(app) {
-        return Some(format!(
-            "{} installs for all users; administrator \
-             approval is needed on the desktop", app.name));
-    }
-    if matches!(action, "force" | "close" | "rollback") {
-        // An elevated copy of the app cannot be closed from
-        // here without elevation.
-        for pid in matching_pids(&app.exe_path) {
-            if process_elevation(pid).contains("elevated=true") {
-                return Some(format!(
-                    "{} is running elevated (pid={pid}); \
-                     administrator approval is needed on the \
-                     desktop", app.name));
-            }
-        }
-    }
-    None
 }
 
 struct RemoteOutcome {
@@ -6218,10 +6528,6 @@ impl RemoteOutcome {
     }
     fn failed(detail: String) -> Self {
         Self { state: "failed", detail, relaunch: false,
-               self_restart: false, apps: Vec::new() }
-    }
-    fn uac(detail: String) -> Self {
-        Self { state: "uac_needed", detail, relaunch: false,
                self_restart: false, apps: Vec::new() }
     }
 }
@@ -6304,51 +6610,18 @@ fn execute_remote_inner(shared: &SharedState,
                 return RemoteOutcome::failed(format!(
                     "unknown app {name:?} (not in catalog)"));
             };
-            if let Some(detail) = remote_uac_needed(&app, action) {
-                diag::log(format!(
-                    "command {} {}: uac_needed, no prompt raised \
-                     remotely: {detail}", action, app.name));
-                return RemoteOutcome::uac(detail);
-            }
+            diag::log(format!(
+                "command {action} {}: remote action runs like \
+                 a desktop press; administrator approval, \
+                 if needed, is raised on this desktop",
+                app.name));
             match action {
                 "open" => match open_app_remote(&app) {
                     Ok(detail) => RemoteOutcome::landed(detail),
-                    Err(e) if e.starts_with("uac_needed:") =>
-                        RemoteOutcome::uac(
-                            e.trim_start_matches("uac_needed:")
-                             .trim().to_string()),
-                    Err(e) => RemoteOutcome::failed(e),
+                    Err(e) => RemoteOutcome::failed(
+                        uac_outcome_detail(&app.name, "open", &e)),
                 },
-                "close" => {
-                    if app.is_self() {
-                        return RemoteOutcome::failed(
-                            "Launching Reality cannot close \
-                             itself remotely".into());
-                    }
-                    if !app.installed || app.exe_path.is_empty() {
-                        return RemoteOutcome::failed(format!(
-                            "{} is not installed", app.name));
-                    }
-                    // Allowlisted catalog exe name only: the
-                    // tree kill matches this app's exe.
-                    let outcome = close_process_tree(
-                        &app.exe_path, &app.name);
-                    redetect_local(shared);
-                    if outcome.closed {
-                        RemoteOutcome::landed(format!(
-                            "{} closed ({} process(es) killed)",
-                            app.name, outcome.killed))
-                    } else if outcome.access_denied
-                        && !self_elevated() {
-                        RemoteOutcome::uac(format!(
-                            "{} would not close (access denied); \
-                             administrator approval is needed \
-                             on the desktop", app.name))
-                    } else {
-                        RemoteOutcome::failed(format!(
-                            "{} would not close", app.name))
-                    }
-                }
+                "close" => remote_close(shared, &app),
                 "install" | "update" => {
                     if action == "update" && app.installed
                         && !app.update_needed
@@ -6382,13 +6655,7 @@ fn execute_remote_inner(shared: &SharedState,
                     RemoteOutcome {
                         state: if outcome.landed {
                             "landed" } else { "failed" },
-                        detail: if outcome.landed {
-                            format!("{} force-updated to v{}",
-                                    app.name, app.version)
-                        } else {
-                            format!("{} force update did not land",
-                                    app.name)
-                        },
+                        detail: outcome.detail.clone(),
                         relaunch: outcome.relaunch
                             == RelaunchOutcome::Confirmed,
                         self_restart: outcome.self_restart,
@@ -6407,7 +6674,8 @@ fn execute_remote_inner(shared: &SharedState,
                         apps: Vec::new(),
                     }
                 }
-                "rollback" => remote_rollback(shared, &app),
+                "rollback" =>
+                    remote_rollback_dispatch(shared, &app),
                 _ => RemoteOutcome::failed(format!(
                     "action {action} is not allowlisted")),
             }
@@ -6415,12 +6683,133 @@ fn execute_remote_inner(shared: &SharedState,
     }
 }
 
+fn remote_close_via_helper(shared: &SharedState, app: &AppInfo)
+    -> RemoteOutcome {
+    match run_allowlisted_elevated_helper(
+        shared, CLOSE_ELEVATED_FLAG, app, "close", 300) {
+        Ok(()) => {
+            redetect_local(shared);
+            if process_running(&app.exe_path) {
+                RemoteOutcome::failed(format!(
+                    "{} is still running after the \
+                     elevated close", app.name))
+            } else {
+                RemoteOutcome::landed(format!(
+                    "{} closed (administrator approval \
+                     approved on the desktop)", app.name))
+            }
+        }
+        Err(e) => RemoteOutcome::failed(
+            uac_outcome_detail(&app.name, "close", &e)),
+    }
+}
+
+/// Remote close: direct when we can, one-UAC elevated
+/// helper when the app runs elevated / is service-owned
+/// (or a direct kill is access-denied). Same outcome
+/// either way; decline/timeout reported honestly.
+fn remote_close(shared: &SharedState, app: &AppInfo)
+    -> RemoteOutcome {
+    if app.is_self() {
+        return RemoteOutcome::failed(
+            "Launching Reality cannot close itself remotely"
+                .into());
+    }
+    if !app.installed || app.exe_path.is_empty() {
+        return RemoteOutcome::failed(format!(
+            "{} is not installed", app.name));
+    }
+    if !process_running(&app.exe_path) {
+        return RemoteOutcome::landed(format!(
+            "{} is already closed", app.name));
+    }
+    let elevated_pids = elevated_running_pids(app);
+    let reason = close_elevation_reason(app, &elevated_pids);
+    diag::log(format!(
+        "command close {}: close method={} reason={} \
+         elevated_pids={elevated_pids:?}",
+        app.name,
+        if reason.is_some() { "elevated-helper" }
+        else { "direct" },
+        reason.unwrap_or("none")));
+    if reason.is_some() {
+        return remote_close_via_helper(shared, app);
+    }
+    // Allowlisted catalog exe name only: the tree kill
+    // matches this app's exe.
+    let outcome = close_process_tree(&app.exe_path, &app.name);
+    if outcome.closed {
+        redetect_local(shared);
+        return RemoteOutcome::landed(format!(
+            "{} closed ({} process(es) killed)",
+            app.name, outcome.killed));
+    }
+    if outcome.access_denied && !self_elevated()
+        && cfg!(target_os = "windows") {
+        diag::log(format!(
+            "command close {}: close method=direct \
+             result=access-denied; falling back to \
+             elevated-helper (one UAC prompt)", app.name));
+        return remote_close_via_helper(shared, app);
+    }
+    redetect_local(shared);
+    RemoteOutcome::failed(format!("{} would not close", app.name))
+}
+
+/// Remote rollback dispatch: elevated/service-owned
+/// running apps roll back inside the one-UAC helper
+/// (close, install previous, relaunch); otherwise the
+/// direct path, whose installer raises UAC itself when
+/// it installs for all users.
+fn remote_rollback_dispatch(shared: &SharedState, app: &AppInfo)
+    -> RemoteOutcome {
+    let elevated_pids = elevated_running_pids(app);
+    let reason = if process_running(&app.exe_path) {
+        close_elevation_reason(app, &elevated_pids)
+    } else {
+        None
+    };
+    diag::log(format!(
+        "command rollback {}: method={} reason={} \
+         elevated_pids={elevated_pids:?}",
+        app.name,
+        if reason.is_some() { "elevated-helper" }
+        else { "direct" },
+        reason.unwrap_or("none")));
+    if reason.is_none() {
+        return remote_rollback(shared, app);
+    }
+    let was_running = process_running(&app.exe_path);
+    match run_allowlisted_elevated_helper(
+        shared, ROLLBACK_ELEVATED_FLAG, app, "rollback", 900) {
+        Ok(()) => {
+            redetect_local(shared);
+            let relaunch = was_running
+                && process_running(&app.exe_path);
+            RemoteOutcome {
+                state: "landed",
+                detail: format!(
+                    "{} rolled back (administrator approval \
+                     approved on the desktop){}",
+                    app.name,
+                    if relaunch { " · relaunched" } else { "" }),
+                relaunch,
+                self_restart: false,
+                apps: Vec::new(),
+            }
+        }
+        Err(e) => RemoteOutcome::failed(
+            uac_outcome_detail(&app.name, "rollback", &e)),
+    }
+}
+
 /// Update-all: sequential per-app updates in plan order
 /// (self last), state published after each, per-app
 /// landed/relaunch results in the result detail + apps[].
 /// Running apps are not force-closed (that is the separate
-/// confirm-required force action); elevation needs report
-/// uac_needed per app instead of prompting remotely.
+/// confirm-required force action). An app that installs
+/// for all users raises UAC on this desktop per app, like
+/// a desktop press; decline is that app's failed detail.
 fn remote_update_all(shared: &SharedState) -> RemoteOutcome {
     // Fresh catalog first so the owed set is current; a
     // stale catalog still updates what is known owed, and
@@ -6452,21 +6841,11 @@ fn remote_update_all(shared: &SharedState) -> RemoteOutcome {
     }
     let mut landed = 0usize;
     let mut failed = 0usize;
-    let mut uac = 0usize;
     let mut self_restart = false;
     for repo in &queue {
         let Some(app) = resolve_app(shared, repo) else {
             continue;
         };
-        if let Some(detail) = remote_uac_needed(&app, "update") {
-            uac += 1;
-            per_app.push(remote::PerAppResult {
-                id: repo.clone(), state: "uac_needed".into(),
-                detail, relaunch: false,
-            });
-            publish_state(shared, "update-all");
-            continue;
-        }
         if !app.is_self() && process_running(&app.exe_path) {
             failed += 1;
             per_app.push(remote::PerAppResult {
@@ -6502,16 +6881,10 @@ fn remote_update_all(shared: &SharedState) -> RemoteOutcome {
             break;
         }
     }
-    let state = if failed > 0 {
-        "failed"
-    } else if uac > 0 {
-        "uac_needed"
-    } else {
-        "landed"
-    };
+    let state = if failed > 0 { "failed" } else { "landed" };
     let detail = format!(
         "update-all: {landed} landed, {failed} failed, \
-         {uac} need administrator approval, {} skipped \
+         {} skipped \
          excluded · {catalog_note} · per-app: {}",
         skipped.len(),
         per_app.iter().map(|r| format!(
@@ -6579,19 +6952,17 @@ fn remote_rollback(shared: &SharedState, app: &AppInfo)
     if was_running {
         let svc = service_control(&app.repo, &app.name, "stop");
         if svc == "not-stoppable" || svc == "denied" {
-            return RemoteOutcome::uac(format!(
-                "{} service cannot be stopped from here; \
-                 administrator approval is needed on the \
-                 desktop", app.name));
+            return RemoteOutcome::failed(format!(
+                "{} service cannot be stopped; press \
+                 rollback again to retry", app.name));
         }
         let outcome = kill_process_tree(&app.exe_path, &app.name);
         if !outcome.closed {
             service_control(&app.repo, &app.name, "start");
-            return if outcome.access_denied && !self_elevated() {
-                RemoteOutcome::uac(format!(
+            return if outcome.access_denied {
+                RemoteOutcome::failed(format!(
                     "{} would not close (access denied); \
-                     administrator approval is needed on \
-                     the desktop", app.name))
+                     press rollback again to retry", app.name))
             } else {
                 RemoteOutcome::failed(format!(
                     "{} would not close for rollback",
@@ -6829,8 +7200,31 @@ mod tests {
     fn force_update_helper_args_allowlisted() {
         let ok = vec![FORCE_UPDATE_ELEVATED_FLAG.to_string(),
                       "Homestead".to_string()];
-        assert_eq!(parse_force_update_elevated(&ok),
-                   Some(Ok("Homestead".to_string())));
+        assert_eq!(parse_elevated_helper(&ok),
+                   Some(Ok(ElevatedHelper::Force {
+                       repo: "Homestead".into(),
+                       relaunch_elevated: false })));
+        let relaunch = vec![
+            FORCE_UPDATE_ELEVATED_FLAG.to_string(),
+            "UtilityCloset".to_string(),
+            RELAUNCH_ELEVATED_ARG.to_string()];
+        assert_eq!(parse_elevated_helper(&relaunch),
+                   Some(Ok(ElevatedHelper::Force {
+                       repo: "UtilityCloset".into(),
+                       relaunch_elevated: true })));
+        for (flag, want) in [
+            (CLOSE_ELEVATED_FLAG,
+             ElevatedHelper::Close {
+                 repo: "UtilityCloset".into() }),
+            (ROLLBACK_ELEVATED_FLAG,
+             ElevatedHelper::Rollback {
+                 repo: "UtilityCloset".into() }),
+        ] {
+            assert_eq!(parse_elevated_helper(
+                &[flag.to_string(),
+                  "UtilityCloset".to_string()]),
+                Some(Ok(want)));
+        }
         for bad in [
             vec![FORCE_UPDATE_ELEVATED_FLAG.to_string()],
             vec![FORCE_UPDATE_ELEVATED_FLAG.to_string(),
@@ -6839,12 +7233,84 @@ mod tests {
                  "a/b".to_string()],
             vec![FORCE_UPDATE_ELEVATED_FLAG.to_string(),
                  "a b".to_string()],
+            vec![CLOSE_ELEVATED_FLAG.to_string(),
+                 "UtilityCloset".to_string(),
+                 RELAUNCH_ELEVATED_ARG.to_string()],
+            vec![ROLLBACK_ELEVATED_FLAG.to_string(),
+                 "a/b".to_string()],
         ] {
-            assert!(matches!(parse_force_update_elevated(&bad),
+            assert!(matches!(parse_elevated_helper(&bad),
                              Some(Err(_))), "{bad:?}");
         }
-        assert_eq!(parse_force_update_elevated(
+        assert_eq!(parse_elevated_helper(
             &["--minimized".to_string()]), None);
+    }
+
+    #[test]
+    fn elevated_running_app_closes_via_helper() {
+        // Utility Closet shape: no service, running
+        // elevated, launcher unelevated -> one UAC helper.
+        assert_eq!(elevated_close_reason(false, true, false),
+                   Some("elevated-process"));
+        assert_eq!(elevated_close_reason(true, false, false),
+                   Some("service-owned"));
+        // Already elevated: direct, no second prompt.
+        assert_eq!(elevated_close_reason(true, true, true),
+                   None);
+        // Plain running app: direct close, installer UAC
+        // only if it installs for all users.
+        assert_eq!(elevated_close_reason(false, false, false),
+                   None);
+        // Gate: toggle prompts once, then backs off;
+        // manual/remote always retries.
+        assert_eq!(force_gate(true, ForceOrigin::Auto, false),
+                   ForceGate::ElevateOnce);
+        assert_eq!(force_gate(true, ForceOrigin::Auto, true),
+                   ForceGate::DeferBackoff);
+        assert_eq!(force_gate(true, ForceOrigin::Manual, true),
+                   ForceGate::ElevateOnce);
+        assert!(backoff_blocks_auto("elevated-timeout"));
+    }
+
+    #[test]
+    fn published_backoff_only_while_pause_applies() {
+        let e = ForceBackoff {
+            fingerprint: "fp1".into(),
+            until_epoch: 200_000,
+            reason: "uac-declined".into(),
+        };
+        // Owed, same fingerprint, unexpired: published.
+        let live = published_force_backoff(
+            Some(&e), true, "fp1", 199_999).unwrap();
+        assert_eq!(live.reason, "uac-declined");
+        assert_eq!(live.until, 200_000);
+        // Landed/current: old pause never published.
+        assert!(published_force_backoff(
+            Some(&e), false, "fp1", 199_999).is_none());
+        // Newer patch: pause was for the old fingerprint.
+        assert!(published_force_backoff(
+            Some(&e), true, "fp2", 199_999).is_none());
+        // Expired.
+        assert!(published_force_backoff(
+            Some(&e), true, "fp1", 200_000).is_none());
+        assert!(published_force_backoff(
+            None, true, "fp1", 199_999).is_none());
+    }
+
+    #[test]
+    fn uac_outcome_detail_names_decline_and_timeout() {
+        let declined = uac_outcome_detail(
+            "Utility Closet", "force",
+            "administrator approval was declined");
+        assert!(declined.contains("declined on the desktop"));
+        assert!(declined.contains("press force again"));
+        let timeout = uac_outcome_detail(
+            "Utility Closet", "close",
+            "elevated helper timed out");
+        assert!(timeout.contains("timed out"));
+        assert!(timeout.contains("press close again"));
+        assert!(!declined.contains("uac_needed"));
+        assert!(!timeout.contains("uac_needed"));
     }
 
     #[test]
@@ -6916,7 +7382,8 @@ mod tests {
         assert_eq!(app_service("PaperTrail"), None);
         // Non-Windows / elevated: never gated by this check in
         // tests (cfg), and unknown repos are never gated.
-        assert!(!service_owned_unelevated("PaperTrail"));
+        assert_eq!(elevated_close_reason(false, false, false),
+                   None);
     }
     #[test]
     fn always_force_defaults_off_and_old_prefs_parse() {
