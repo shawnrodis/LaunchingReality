@@ -1675,25 +1675,29 @@ fn detect_installed_body_common(app: &mut AppInfo,
         for root in ["/Applications",
                      &format!("{}/Applications",
                          std::env::var("HOME").unwrap_or_default())] {
-            let bundle = PathBuf::from(root)
-                .join(format!("{}.app", app.name));
-            if bundle.exists() {
-                app.detect_source = "app-bundle".into();
-                app.registry_install_location =
-                    bundle.display().to_string();
-                app.installed = true;
-                app.exe_path = bundle.display().to_string();
-                if let Ok(plist) = std::fs::read_to_string(
-                    bundle.join("Contents/Info.plist")) {
-                    if let Some(pos) = plist.find("CFBundleShortVersionString") {
-                        let tail = &plist[pos..];
-                        if let Some(s) = tail.split("<string>").nth(1) {
-                            app.installed_version =
-                                s.split("</string>").next().unwrap_or("").into();
+            for name in mac_bundle_names(app) {
+                let bundle = PathBuf::from(root)
+                    .join(format!("{name}.app"));
+                if bundle.exists() {
+                    app.detect_source = "app-bundle".into();
+                    app.registry_install_location =
+                        bundle.display().to_string();
+                    app.installed = true;
+                    app.exe_path = bundle.display().to_string();
+                    if let Ok(plist) = std::fs::read_to_string(
+                        bundle.join("Contents/Info.plist")) {
+                        if let Some(v) = plist_version(&plist) {
+                            app.installed_version = v;
                         }
                     }
+                    diag::log_transition(
+                        &format!("detect-mac-{}", app.repo),
+                        format!("detect {}: mac bundle={} \
+                            version={:?} source=Info.plist",
+                            app.name, bundle.display(),
+                            app.installed_version));
+                    return;
                 }
-                return;
             }
         }
     }
@@ -1750,8 +1754,16 @@ fn process_running(exe_path: &str) -> bool {
 /// up-to-date/current result is proof enough to baseline.
 /// Pure.
 fn self_report_matches(line: &str, asset: &Asset) -> bool {
-    if !(line.contains("result=up-to-date")
-        || line.contains("result=current")) {
+    // Utility Closet's fleet line names its installed
+    // fingerprint with no result token (field 2026-12-30:
+    // false failure/pause on both Windows machines while
+    // the exact latest asset was installed). Naming the
+    // exact asset+digest as installed is proof; an owed /
+    // awaiting-proof report still never baselines.
+    if line.contains("result=patch-available")
+        || line.contains("result=owed")
+        || line.contains("result=update-available")
+        || line.contains("awaiting_proof=true") {
         return false;
     }
     let Some(fp) = line.split("fingerprint=").nth(1) else {
@@ -1812,7 +1824,50 @@ fn self_report_log_paths_for(app: &AppInfo, is_macos: bool,
         (log_name, documents) {
         out.push(docs.join(&app.name).join(name));
     }
+    // Utility Closet logs to %APPDATA%\UtilityCloset\
+    // utilitycloset.log (data_dir is Roaming on Windows),
+    // not Documents — the Documents path never existed,
+    // so its self-report was never read.
+    if !is_macos && app.repo == "UtilityCloset" {
+        if let Some(d) = data_dir {
+            out.push(d.join("UtilityCloset")
+                .join("utilitycloset.log"));
+            out.push(d.join("UtilityCloset")
+                .join("utilitycloset-diagnostics.log"));
+        }
+    }
     out
+}
+
+/// Mac bundle directory names to try: display name, repo,
+/// name without spaces (File Namer AI ships as
+/// FileNamerAI.app — display-name-only lookup read it
+/// present with version unknown, field 2026-12-30). Pure.
+fn mac_bundle_names(app: &AppInfo) -> Vec<String> {
+    let mut v = vec![app.name.clone(), app.repo.clone(),
+                     app.name.replace(' ', "")];
+    v.sort(); v.dedup(); v
+}
+
+/// Version from an XML Info.plist: short version first,
+/// bundle version as fallback. Pure.
+fn plist_version(plist: &str) -> Option<String> {
+    for key in ["CFBundleShortVersionString",
+                "CFBundleVersion"] {
+        if let Some(pos) = plist.find(key) {
+            let tail = &plist[pos..];
+            if let Some(v) = tail.split("<string>").nth(1)
+                .and_then(|t| t.split("</string>").next())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()
+                    && t.chars().next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// Latest fleet status line from the app's diagnostics log
@@ -7738,6 +7793,37 @@ mod tests {
             Homestead-macOS-v2.11.0.dmg@2026-12-29T20:13:00Z \
             size=1 digest=abcdef012345 result=current";
         assert!(self_report_matches(lr, &asset));
+        // Utility Closet shape: installed fingerprint, no
+        // result token, awaiting_proof=false -> proof.
+        let utility = "fleet: Utility Closet v1.2.6 \
+            marker=x fingerprint=\
+            Homestead-macOS-v2.11.0.dmg@2026-12-29T20:13:00Z \
+            digest=abcdef012345 autostart_shortcut=true \
+            awaiting_proof=false";
+        assert!(self_report_matches(utility, &asset));
+        let proving = utility.replace(
+            "awaiting_proof=false", "awaiting_proof=true");
+        assert!(!self_report_matches(&proving, &asset));
+    }
+
+    #[test]
+    fn mac_bundle_names_and_plist_version() {
+        let app = AppInfo {
+            repo: "FileNamerAI".into(),
+            name: "File Namer AI".into(),
+            ..Default::default() };
+        assert!(mac_bundle_names(&app)
+            .contains(&"FileNamerAI".to_string()));
+        let plist = "<dict><key>CFBundleVersion</key>\
+            <string>1.4.13</string></dict>";
+        assert_eq!(plist_version(plist).as_deref(),
+                   Some("1.4.13"));
+        let both = "<key>CFBundleShortVersionString</key>\
+            <string>1.4.13</string>\
+            <key>CFBundleVersion</key><string>99</string>";
+        assert_eq!(plist_version(both).as_deref(),
+                   Some("1.4.13"));
+        assert_eq!(plist_version("<dict/>"), None);
     }
 
     #[test]
