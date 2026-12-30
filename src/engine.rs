@@ -738,11 +738,15 @@ fn publish_state(shared: &SharedState, reason: &str) {
     };
     match remote::write_state(&state) {
         Ok(()) => {
+            let state_path = remote::state_path();
             let line = format!(
-                "state published reason={reason} apps={} owed={owed} stale={stale} {} next_check_at={next_check_at}",
+                "state published reason={reason} apps={} owed={owed} stale={stale} {} next_check_at={next_check_at} source={} path={} purpose=lr-state/catalog for Homestead/Companion",
                 state.apps.len(),
                 remote::catalog_age_label(meta.last_success_at, now,
-                    meta.stale_reason.as_deref()));
+                    meta.stale_reason.as_deref()),
+                diag::app_dir_source(&state_path),
+                diag::sanitize_spawn_arg(
+                    &state_path.to_string_lossy()));
             if reason == "heartbeat" {
                 // Transition or 10 minutes, never every 60s.
                 // Age/next-check are excluded from the
@@ -1693,9 +1697,27 @@ fn self_report_matches(line: &str, asset: &Asset) -> bool {
 /// Only the log is read — never an app's config (Homestead's
 /// holds credentials). Missing file = no self-report.
 fn self_report_log_paths(app: &AppInfo) -> Vec<PathBuf> {
+    self_report_log_paths_for(app, cfg!(target_os = "macos"),
+        dirs::data_dir().as_deref(),
+        if cfg!(target_os = "macos") {
+            None
+        } else {
+            dirs::document_dir()
+        }.as_deref())
+}
+
+/// Pure path decision. On macOS the only self-report
+/// logs read are Application Support ones (Homestead,
+/// Mastering Reality, Leveling Reality); Documents is
+/// never constructed, let alone opened — opening it
+/// TCC-prompts on every refresh. Off-Mac unchanged.
+fn self_report_log_paths_for(app: &AppInfo, is_macos: bool,
+                             data_dir: Option<&std::path::Path>,
+                             documents: Option<&std::path::Path>)
+    -> Vec<PathBuf> {
     let mut out = Vec::new();
     if app.repo == "Homestead" {
-        if let Some(d) = dirs::data_dir() {
+        if let Some(d) = data_dir {
             out.push(d.join("Homestead").join("diagnostics.log"));
         }
     }
@@ -1708,7 +1730,16 @@ fn self_report_log_paths(app: &AppInfo) -> Vec<PathBuf> {
         "Picket" => Some("diagnostics.log"),
         _ => None,
     };
-    if let (Some(name), Some(docs)) = (log_name, dirs::document_dir()) {
+    if is_macos {
+        // data_dir is ~/Library/Application Support.
+        if let (Some(name), Some(support)) = (log_name, data_dir) {
+            if matches!(app.repo.as_str(),
+                "LevelingReality" | "MasteringReality") {
+                out.push(support.join(&app.name).join(name));
+            }
+        }
+    } else if let (Some(name), Some(docs)) =
+        (log_name, documents) {
         out.push(docs.join(&app.name).join(name));
     }
     out

@@ -15,10 +15,10 @@ their own when I publish them.
 icons, logs, and prefs moved out of Documents (which macOS
 guards with a permission prompt) into
 `~/Library/Application Support/Launching Reality`. The
-first launch copies the known small files and cached icons
-over once, leaves the old Documents folder in place, and
-never reads it again — even if that one copy is denied, so
-the prompt can never repeat. Windows paths are unchanged
+the old Documents folder is never touched at all — not
+read, copied, or scanned — so no permission prompt can
+come from it; state and prefs regenerate in Application
+Support, and a marker there records the legacy path. Windows paths are unchanged
 (`Documents\Launching Reality`), and the
 `LAUNCHING_REALITY_DIR` override still wins everywhere.
 Same v0.1.0, rebuilt in place.

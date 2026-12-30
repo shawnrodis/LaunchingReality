@@ -98,23 +98,35 @@ fn known_log_names(repo: &str) -> &'static [&'static str] {
 }
 
 fn search_roots(app: &AppInfo) -> Vec<PathBuf> {
+    search_roots_for(app, cfg!(target_os = "macos"))
+}
+
+fn search_roots_for(app: &AppInfo, is_macos: bool)
+    -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push = |p: PathBuf| {
         if !roots.contains(&p) { roots.push(p); }
     };
-    // Flutter app-support lives at %APPDATA%/<company>/<product>,
-    // Mastering Reality uses literal USERPROFILE/Documents, and
-    // Documents may be OneDrive-redirected: scan all roots.
+    // Flutter app-support lives at %APPDATA%/<company>/<product>;
+    // off-Mac, Mastering/Leveling logs sit under Documents
+    // (possibly OneDrive-redirected), so scan those roots.
+    // On macOS Documents is TCC-protected and is never a
+    // scan root — app logs live in Application Support.
     for var in ["APPDATA", "LOCALAPPDATA"] {
         if let Ok(v) = std::env::var(var) { push(PathBuf::from(v)); }
     }
     if let Some(d) = dirs::data_dir() { push(d); }
     if let Some(d) = dirs::data_local_dir() { push(d); }
-    if let Some(d) = dirs::document_dir() { push(d); }
+    if !is_macos {
+        if let Some(d) = dirs::document_dir() { push(d); }
+    }
     if let Ok(home) = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME")) {
-        push(PathBuf::from(&home).join("Documents"));
-        push(PathBuf::from(&home).join("OneDrive").join("Documents"));
+        if !is_macos {
+            push(PathBuf::from(&home).join("Documents"));
+            push(PathBuf::from(&home).join("OneDrive")
+                .join("Documents"));
+        }
         push(PathBuf::from(home).join("Library")
             .join("Application Support"));
     }
@@ -641,6 +653,19 @@ mod tests {
         app.repo = "../evil".into();
         app.html_url = "https://example.com/x".into();
         assert_eq!(repo_path(&app), None);
+    }
+
+    #[test]
+    fn macos_search_roots_never_documents() {
+        // Guard: no macOS log-export scan root may be a
+        // Documents path (scanning it TCC-prompts).
+        let app = crate::catalog::AppInfo::default();
+        for root in search_roots_for(&app, true) {
+            assert!(!root.components().any(|c|
+                c.as_os_str() == "Documents"),
+                "macOS scan root is Documents: {}",
+                root.display());
+        }
     }
 
 }

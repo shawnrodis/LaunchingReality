@@ -36,6 +36,13 @@ pub fn app_dir_for(is_macos: bool,
         if let Some(home) = home {
             return macos_app_dir(home);
         }
+        // Home unresolved on macOS: still never
+        // Documents. A relative Application Support
+        // path is wrong-but-harmless and logged by the
+        // caller; a Documents path would TCC-prompt.
+        return PathBuf::from("Library")
+            .join("Application Support")
+            .join("Launching Reality");
     }
     documents.map(|d| d.join("Launching Reality"))
         .unwrap_or_else(|| PathBuf::from(".")
@@ -58,116 +65,59 @@ pub fn app_dir() -> PathBuf {
     };
     let home = std::env::var_os("HOME").map(PathBuf::from)
         .filter(|h| !h.as_os_str().is_empty())
-        .or_else(dirs::home_dir);
+        .or_else(dirs::home_dir)
+        // Last resort on macOS: derive home from the
+        // Application Support dir (~/Library/Application
+        // Support -> ~), so a launchd context without
+        // HOME still lands in Application Support.
+        .or_else(|| dirs::data_dir()
+            .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+            .and_then(|d| d.parent().map(|p| p.to_path_buf())));
     app_dir_for(cfg!(target_os = "macos"),
         std::env::var("LAUNCHING_REALITY_DIR").ok().as_deref(),
         home.as_deref(), documents.as_deref())
 }
 
-/// Marker written into the new macOS dir BEFORE the legacy
-/// Documents dir is touched. If the one-time TCC prompt
-/// is denied, the marker is already there, so the legacy
-/// dir is never touched again and the prompt never
-/// repeats. The legacy dir is copied from, never deleted.
+/// Marker written into the new macOS dir recording the
+/// legacy-Documents decision. The legacy dir is never
+/// touched — not statted, read, copied, or scanned —
+/// because any touch raises the TCC prompt. The marker
+/// (and the log line) name the legacy path and purpose
+/// by pure string logic only.
 pub const MIGRATION_MARKER: &str = ".migrated-from-documents";
 
-/// Known small files carried over from the legacy dir:
-/// state, prefs, tracked installs, history, backoffs,
-/// notes, fingerprint, logs. Anything not listed (the
-/// catalog cache, installer cache) regenerates or already
-/// lives in Application Support on Mac.
-pub const MIGRATION_FILES: &[&str] = &[
-    "state.json",
-    "prefs.json",
-    "installed.json",
-    "update-history.txt",
-    "force-backoff.json",
-    "rollback-hold.json",
-    "install-attempts.json",
-    "last-updated.json",
-    "pending-self-update.json",
-    "card-notes.json",
-    "installed-fingerprint.txt",
-    "diagnostics-logging.txt",
-    "launching-reality.log",
-    "launching-reality.log.old",
-    "launching-reality-panic.log",
-];
-
-/// Copy one file only when the destination is missing;
-/// existing new-dir files always win. Best-effort: a
-/// denied/unreadable legacy file is skipped, not fatal.
-fn copy_if_missing(src: &Path, dst: &Path) -> bool {
-    if dst.exists() { return false; }
-    if let Some(parent) = dst.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return false;
-        }
-    }
-    std::fs::copy(src, dst).is_ok()
-}
-
-/// Recursive copy (cache/icons) filling in only missing
-/// destination files. Symlinks are not followed.
-fn copy_tree_if_missing(src: &Path, dst: &Path) -> usize {
-    let mut copied = 0;
-    let Ok(entries) = std::fs::read_dir(src) else {
-        return 0 };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
-        let target = dst.join(entry.file_name());
-        if kind.is_dir() {
-            copied += copy_tree_if_missing(
-                &entry.path(), &target);
-        } else if kind.is_file()
-            && copy_if_missing(&entry.path(), &target) {
-            copied += 1;
-        }
-    }
-    copied
-}
-
-/// One-time legacy Documents -> Application Support
-/// migration. Returns how many files were copied, or
-/// None when it did not run (marker already present, or
-/// the marker could not be written — in which case the
-/// legacy dir is left untouched and a later launch may
-/// retry writing the marker). The marker is written
-/// before any legacy access, so even a denied TCC prompt
-/// is asked at most once, ever.
+/// Record the macOS legacy-Documents decision once:
+/// write the marker in the Application Support dir
+/// naming the legacy path/purpose, copy nothing, touch
+/// nothing under Documents. Returns Some(0) when the
+/// marker was written, None when it already existed
+/// (or could not be written). State/prefs regenerate
+/// in Application Support; a stale Documents state is
+/// ignored honestly rather than read.
 pub fn migrate_legacy_dir(new_dir: &Path, legacy_dir: &Path)
     -> Option<usize> {
     if new_dir == legacy_dir { return None; }
     let marker = new_dir.join(MIGRATION_MARKER);
     if marker.exists() { return None; }
     std::fs::create_dir_all(new_dir).ok()?;
-    // Marker first, before touching legacy. create_new so
-    // a racing second process that already wrote it wins
-    // and this one never touches legacy either.
     let mut f = std::fs::OpenOptions::new()
         .write(true).create_new(true).open(&marker).ok()?;
     let _ = writeln!(f,
-        "state moved from ~/Documents/Launching Reality \
-         to ~/Library/Application Support/Launching Reality; \
-         the old folder is left in place and never read again");
+        "legacy path {} purpose=pre-move state/prefs/logs          decision=never touched on macOS (TCC-protected);          state lives in ~/Library/Application Support/         Launching Reality and regenerates there",
+        legacy_dir.display());
     drop(f);
-    let mut copied = 0;
-    for name in MIGRATION_FILES {
-        if copy_if_missing(&legacy_dir.join(name),
-                           &new_dir.join(name)) {
-            copied += 1;
-        }
-    }
-    copied += copy_tree_if_missing(
-        &legacy_dir.join("cache").join("icons"),
-        &new_dir.join("cache").join("icons"));
-    Some(copied)
+    log(&format!(
+        "macos legacy path {} purpose=pre-move state/prefs/logs decision=skipped, never statted/read/written/scanned; source=application_support path={}",
+        sanitize_spawn_arg(&legacy_dir.to_string_lossy()),
+        sanitize_spawn_arg(&new_dir.to_string_lossy())));
+    Some(0)
 }
 
-/// Run the macOS migration once per process, before any
-/// prefs/state/log read. No-op off-Mac and when the
-/// LAUNCHING_REALITY_DIR override is set (the override
-/// names the dir, unchanged). Returns files copied.
+/// Run the macOS legacy decision once per process,
+/// before any prefs/state/log read. No-op off-Mac and
+/// when the LAUNCHING_REALITY_DIR override is set.
+/// The legacy path is constructed as a string for the
+/// marker/log only; it is never probed.
 pub fn migrate_macos_legacy_once() -> Option<usize> {
     static ONCE: std::sync::OnceLock<Option<usize>> =
         std::sync::OnceLock::new();
@@ -185,6 +135,22 @@ pub fn migrate_macos_legacy_once() -> Option<usize> {
     })
 }
 
+/// Source label for the chosen app dir (pure string
+/// logic): where state/logs are actually written.
+pub fn app_dir_source(path: &Path) -> &'static str {
+    if path.components().any(|c| c.as_os_str() == "Documents") {
+        "documents"
+    } else if path.components().any(|c|
+        c.as_os_str() == "Application Support") {
+        "application_support"
+    } else if std::env::var("LAUNCHING_REALITY_DIR")
+        .map(|d| !d.trim().is_empty()).unwrap_or(false) {
+        "override"
+    } else {
+        "other"
+    }
+}
+
 pub fn log_path() -> PathBuf { app_dir().join("launching-reality.log") }
 fn pref_path() -> PathBuf { app_dir().join("diagnostics-logging.txt") }
 pub fn fingerprint_path() -> PathBuf { app_dir().join("installed-fingerprint.txt") }
@@ -198,8 +164,9 @@ static UPDATE_STATUS: Mutex<String> = Mutex::new(String::new());
 
 pub fn init() {
     let _ = STARTED.set(std::time::Instant::now());
-    // macOS: one-time Documents -> Application Support
-    // migration before the first prefs/state/log read.
+    // macOS: record the legacy-Documents decision
+    // (marker only, legacy never touched) before the
+    // first prefs/state/log read.
     let _ = migrate_macos_legacy_once();
     let saved = std::fs::read_to_string(pref_path()).ok();
     ENABLED.store(!matches!(saved.as_deref().map(str::trim),
@@ -933,7 +900,10 @@ mod tests {
                 "/home/example/Documents/Launching Reality"));
     }
     #[test]
-    fn migration_copies_once_and_never_deletes() {
+    fn migration_marker_only_never_touches_legacy() {
+        // Legacy Documents is never statted/read/copied:
+        // the marker records path+purpose, nothing is
+        // carried over, legacy is left exactly as-is.
         let dir = std::env::temp_dir().join(format!(
             "lr-migrate-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -942,62 +912,31 @@ mod tests {
         let new = dir.join("Library")
             .join("Application Support")
             .join("Launching Reality");
-        let icons = legacy.join("cache").join("icons");
-        std::fs::create_dir_all(icons.join("thumbs")).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("state.json"), "state")
             .unwrap();
-        std::fs::write(legacy.join("prefs.json"), "prefs")
-            .unwrap();
-        std::fs::write(legacy.join("card-notes.json"),
-            "notes").unwrap();
-        std::fs::write(legacy.join("launching-reality.log"),
-            "log").unwrap();
-        std::fs::write(icons.join("Picket.png"), "icon")
-            .unwrap();
-        std::fs::write(icons.join("thumbs")
-            .join("Picket-144-x.png"), "thumb").unwrap();
-        // Unknown legacy files are not carried over.
-        std::fs::write(legacy.join("mystery.bin"), "no")
-            .unwrap();
-        // A file already in the new dir wins.
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(new.join("prefs.json"), "new prefs")
-            .unwrap();
-
-        let copied = migrate_legacy_dir(&new, &legacy)
-            .expect("first migration runs");
-        assert_eq!(copied, 5, "state, notes, log, icon, thumb");
+        assert_eq!(migrate_legacy_dir(&new, &legacy), Some(0));
         assert!(new.join(MIGRATION_MARKER).exists());
-        assert_eq!(std::fs::read_to_string(
-            new.join("state.json")).unwrap(), "state");
-        assert_eq!(std::fs::read_to_string(
-            new.join("prefs.json")).unwrap(), "new prefs");
-        assert_eq!(std::fs::read_to_string(new.join("cache")
-            .join("icons").join("thumbs")
-            .join("Picket-144-x.png")).unwrap(), "thumb");
-        assert!(!new.join("mystery.bin").exists());
-        // Legacy left in place, untouched.
+        let marker = std::fs::read_to_string(
+            new.join(MIGRATION_MARKER)).unwrap();
+        assert!(marker.contains("never touched"), "{marker}");
+        // Nothing copied; state regenerates in the new dir.
+        assert!(!new.join("state.json").exists());
         assert_eq!(std::fs::read_to_string(
             legacy.join("state.json")).unwrap(), "state");
-
-        // Marker present: never touches legacy again, even
-        // if legacy changes afterwards (the denied-TCC
-        // case: prompt asked at most once).
-        std::fs::write(legacy.join("state.json"), "changed")
-            .unwrap();
-        std::fs::remove_file(new.join("card-notes.json"))
-            .unwrap();
+        // Marker present: no-op forever after.
         assert_eq!(migrate_legacy_dir(&new, &legacy), None);
-        assert_eq!(std::fs::read_to_string(
-            new.join("state.json")).unwrap(), "state");
-        assert!(!new.join("card-notes.json").exists());
+        // Source labels are pure string logic.
+        assert_eq!(app_dir_source(&new), "application_support");
+        assert_eq!(app_dir_source(&legacy), "documents");
+        // macOS with no home still never picks Documents.
+        assert!(!app_dir_for(true, None, None,
+            Some(Path::new("/home/example/Documents")))
+            .components().any(|c| c.as_os_str() == "Documents"));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn migration_marker_written_even_without_legacy() {
-        // Fresh Mac / legacy denied or absent: marker still
-        // lands first, so no later launch goes looking in
-        // Documents.
         let dir = std::env::temp_dir().join(format!(
             "lr-migrate-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
