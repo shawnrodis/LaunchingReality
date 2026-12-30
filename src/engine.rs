@@ -1633,6 +1633,88 @@ fn process_running(exe_path: &str) -> bool {
     !matching_pids(exe_path).is_empty()
 }
 
+/// Does an app's own latest fleet status line prove it is
+/// already on this exact asset? Fleet apps log
+/// `fleet: <Name> <version> build=… fingerprint=<asset>@
+/// <updated> digest=<12> … result=up-to-date …` after their
+/// own update check. An external install (the app's own
+/// updater swapping a Mac DMG bundle, a manual drag-install)
+/// never passes through this launcher, so our tracked
+/// fingerprint stays on the old patch and the tile reads
+/// owed forever — field 2026-12-30: Homestead on the Mac
+/// reported up-to-date on the Dec 29 v2.11.0 DMG fingerprint
+/// while the launcher deferred it as in use and cooled down
+/// after a failed force. The app's self-report naming the
+/// exact asset (name, publish time, digest prefix) with an
+/// up-to-date/current result is proof enough to baseline.
+/// Pure.
+fn self_report_matches(line: &str, asset: &Asset) -> bool {
+    if !(line.contains("result=up-to-date")
+        || line.contains("result=current")) {
+        return false;
+    }
+    let Some(fp) = line.split("fingerprint=").nth(1) else {
+        return false };
+    let want = format!("{}@{}", asset.name, asset.updated_at);
+    if !fp.starts_with(&want) { return false; }
+    let digest = asset.digest.trim_start_matches("sha256:");
+    if digest.len() < 12 { return false; }
+    fp.contains(&format!("digest={}", &digest[..12]))
+}
+
+/// Known diagnostics-log locations for the self-report line.
+/// Only the log is read — never an app's config (Homestead's
+/// holds credentials). Missing file = no self-report.
+fn self_report_log_paths(app: &AppInfo) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if app.repo == "Homestead" {
+        if let Some(d) = dirs::data_dir() {
+            out.push(d.join("Homestead").join("diagnostics.log"));
+        }
+    }
+    let log_name = match app.repo.as_str() {
+        "LevelingReality" => Some("leveling-reality.log"),
+        "MasteringReality" => Some("mastering-reality.log"),
+        "FileNamerAI" => Some("filenamer_diagnostics.log"),
+        "PaperTrail" => Some("papertrail_diagnostics.log"),
+        "UtilityCloset" => Some("utilitycloset-diagnostics.log"),
+        "Picket" => Some("diagnostics.log"),
+        _ => None,
+    };
+    if let (Some(name), Some(docs)) = (log_name, dirs::document_dir()) {
+        out.push(docs.join(&app.name).join(name));
+    }
+    out
+}
+
+/// Latest fleet status line from the app's diagnostics log
+/// tail, if it proves the installed copy is this asset.
+/// Only the newest fleet line counts: an older up-to-date
+/// line must not override a newer owed report.
+fn self_reported_current(app: &AppInfo, asset: &Asset) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    for path in self_report_log_paths(app) {
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            continue };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(256 * 1024);
+        if f.seek(SeekFrom::Start(start)).is_err() { continue; }
+        let mut text = String::new();
+        if f.read_to_string(&mut text).is_err() { continue; }
+        if let Some(line) = text.lines().rev().find(|l|
+            l.contains("fleet:") && l.contains("fingerprint=")) {
+            return self_report_matches(line, asset);
+        }
+    }
+    false
+}
+
+/// Epoch when an auto-force cooldown ends: failure time
+/// plus one hour, never in the past. Pure.
+fn cooling_until_epoch(now: u64, elapsed_secs: u64) -> u64 {
+    now + 3600u64.saturating_sub(elapsed_secs)
+}
+
 /// Decide update_needed honestly. Same-version patches are
 /// caught by fingerprint. What used to baseline silently —
 /// first sighting, unknown installed version, exe newer
@@ -1684,6 +1766,31 @@ fn assess_inner(app: &mut AppInfo,
                 app.name, app.version, app.installed_version));
             app.installed_version = app.version.clone();
         }
+        return;
+    }
+    // External install reconciliation: the app's own updater
+    // (Mac DMG swap) or a manual install landed this exact
+    // asset without us, and the app self-reports up-to-date
+    // on its fingerprint. Baseline it as a landed install
+    // and drop any force/attempt backoff recorded against
+    // the false-owed state, instead of deferring/cooling
+    // down on an update that is not owed.
+    if !tracked_match
+        && (app.installed_version.is_empty()
+            || app.installed_version == app.version)
+        && self_reported_current(app, &asset) {
+        diag::log_transition(
+            &format!("assess-self-report-{}", app.repo), format!(
+            "assess {}: self-reported up-to-date on latest              fingerprint {} (external install), baselining",
+            app.name, diag::fingerprint_short(&fp)));
+        tracked.insert(app.repo.clone(), Tracked {
+            version: app.version.clone(),
+            fingerprint: fp.clone(),
+            at_install: true,
+        });
+        app.installed_version = app.version.clone();
+        clear_force_backoff(&app.repo);
+        clear_install_attempt(&app.repo);
         return;
     }
     if app.is_self() {
@@ -4049,11 +4156,14 @@ fn check_and_update(shared: &SharedState, force: bool,
                 // Backoff: a failed auto-force for this exact
                 // fingerprint waits out a cooldown (1h) before
                 // retrying; a new fingerprint retries at once.
-                let cooling = shared.lock().ok().and_then(|s|
-                    s.auto_force_failed.get(&app.repo).cloned())
-                    .map(|(fp, when)| fp == fingerprint
+                let cooling_until = shared.lock().ok()
+                    .and_then(|s| s.auto_force_failed
+                        .get(&app.repo).cloned())
+                    .filter(|(fp, when)| fp == &fingerprint
                         && when.elapsed().as_secs() < 3600)
-                    .unwrap_or(false);
+                    .map(|(_, when)| cooling_until_epoch(
+                        now_epoch(), when.elapsed().as_secs()));
+                let cooling = cooling_until.is_some();
                 let persisted = load_force_backoff()
                     .get(&app.repo).cloned()
                     .filter(|e| force_backoff_active(
@@ -4080,14 +4190,17 @@ fn check_and_update(shared: &SharedState, force: bool,
                 // per fingerprint (force_update elevates;
                 // decline/failure records the backoff above).
                 if cooling {
-                    set_busy(shared, &app.repo,
-                        "Update deferred (in use)");
+                    let until = cooling_until.unwrap_or(0);
+                    set_busy(shared, &app.repo, &format!(
+                        "Update deferred (in use) · retry {}",
+                        catalog::fmt_local_epoch(until)));
                     diag::log(format!(
-                        "auto-force {} skipped: cooling down after                          failed attempt fingerprint={}",
+                        "auto-force {} skipped: cooling down after                          failed attempt until_epoch={until}                          retry={} fingerprint={}",
                         app.name,
+                        catalog::fmt_local_epoch(until),
                         diag::fingerprint_short(&fingerprint)));
                     decide(&mut decisions, app,
-                        "defer:cooling-1h", None);
+                        "defer:cooling-1h", Some(until));
                     deferred.push(app.name.clone());
                     continue;
                 }
@@ -4102,7 +4215,8 @@ fn check_and_update(shared: &SharedState, force: bool,
                         format!("force:updated{}",
                             outcome.relaunch.decision_suffix())
                     } else { "force:failed-backoff-1h".into() },
-                    None);
+                    (!outcome.landed)
+                        .then(|| now_epoch() + 3600));
                 if outcome.landed {
                     clear_force_backoff(&app.repo);
                     if let Ok(mut s) = shared.lock() {
@@ -6426,6 +6540,43 @@ mod tests {
         assess(&mut app, &mut tracked);
         assert!(app.update_needed);
     }
+    #[test]
+    fn self_report_reconciles_external_dmg_install() {
+        // Field 2026-12-30 shape: Homestead Mac self-reports
+        // up-to-date on the exact DMG fingerprint the
+        // launcher still owed.
+        let asset = Asset {
+            name: "Homestead-macOS-v2.11.0.dmg".into(),
+            url: "u".into(), size: 1,
+            updated_at: "2026-12-29T20:13:00Z".into(),
+            digest: "sha256:abcdef0123456789".into() };
+        let line = "fleet: Homestead 2.11.0 build=1 \
+            fingerprint=Homestead-macOS-v2.11.0.dmg@\
+            2026-12-29T20:13:00Z digest=abcdef012345 \
+            role=mac last-update-check=2026-12-30 09:00 \
+            result=up-to-date (latest 2.11.0, installed 2.11.0)";
+        assert!(self_report_matches(line, &asset));
+        // Older patch of the same version: not proof.
+        let old = line.replace("abcdef012345", "000000000000");
+        assert!(!self_report_matches(&old, &asset));
+        // Same fingerprint but the app says a patch is owed.
+        let owed = line.replace("result=up-to-date",
+                                "result=patch-available");
+        assert!(!self_report_matches(&owed, &asset));
+        // LR's own short form carries size= before digest=.
+        let lr = "fleet: X 1.0 fingerprint=\
+            Homestead-macOS-v2.11.0.dmg@2026-12-29T20:13:00Z \
+            size=1 digest=abcdef012345 result=current";
+        assert!(self_report_matches(lr, &asset));
+    }
+
+    #[test]
+    fn cooling_until_is_failure_plus_one_hour() {
+        assert_eq!(cooling_until_epoch(10_000, 0), 13_600);
+        assert_eq!(cooling_until_epoch(10_000, 600), 13_000);
+        assert_eq!(cooling_until_epoch(10_000, 7200), 10_000);
+    }
+
     #[test]
     fn newer_exe_does_not_mask_patch_in_assess() {
         // An old installer run after the patch published
