@@ -2679,11 +2679,25 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
     set_busy(shared, &app.repo, "Downloading…");
     // Shared installer cache: a verified cached copy of this
     // exact asset (by SHA) is reused, not downloaded again.
+    // Stage timings ride one summary line per attempt, so a
+    // slow or failed update says which stage ate the time.
+    let total_start = std::time::Instant::now();
     let root = installcache::cache_root();
-    let file = match installcache::find_reusable(&root, &asset) {
-        Some(cached) => cached,
-        None => download_verified(&asset)?,
-    };
+    let (file, acquire_source) =
+        match installcache::find_reusable(&root, &asset) {
+            Some(cached) => (cached, "cache"),
+            None => match download_verified(&asset) {
+                Ok(f) => (f, "download"),
+                Err(e) => {
+                    diag::log(format!(
+                        "install {}: stage timings acquire=download {:.1}s outcome=failed stage=acquire error={e}",
+                        app.name,
+                        total_start.elapsed().as_secs_f32()));
+                    return Err(e);
+                }
+            },
+        };
+    let acquire_s = total_start.elapsed().as_secs_f32();
     // Stage into the cache as pending; it becomes current
     // (and the installer it replaces becomes the rollback
     // previous) only after the install verifies landed.
@@ -2693,8 +2707,21 @@ fn install_app_version(app: &AppInfo, shared: &SharedState,
         "install {} v{} from {} ({} bytes, verified) fingerprint={}",
         app.name, version.unwrap_or(&app.version), asset.name, asset.size,
         diag::fingerprint_short(&asset.fingerprint())));
-    install_from_file(app, shared, &asset, &file,
-                      version.unwrap_or(&app.version))
+    let install_start = std::time::Instant::now();
+    let result = install_from_file(app, shared, &asset, &file,
+                      version.unwrap_or(&app.version));
+    diag::log(format!(
+        "install {}: stage timings acquire={acquire_source} {acquire_s:.1}s install={:.1}s total={:.1}s outcome={}",
+        app.name,
+        install_start.elapsed().as_secs_f32(),
+        total_start.elapsed().as_secs_f32(),
+        match &result {
+            Ok(run) if run.self_restart =>
+                "ok self_restart=true".to_string(),
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("failed stage=install error={e}"),
+        }));
+    result
 }
 
 /// Install from an installer file already on disk (update
@@ -4288,6 +4315,51 @@ fn redetect_local(shared: &SharedState) {
     publish_state(shared, "detect");
 }
 
+/// Deferral transitions between auto passes (pure): which
+/// apps started waiting, changed reason, or stopped waiting
+/// (with how long they waited). The per-pass decision line
+/// repeats every pass; this fires only on change.
+fn deferral_transitions(
+    prev: &std::collections::HashMap<String, (String, u64)>,
+    current: &[(String, String)], now: u64)
+    -> (Vec<String>,
+        std::collections::HashMap<String, (String, u64)>) {
+    let mut lines = Vec::new();
+    let mut next = std::collections::HashMap::new();
+    for (name, reason) in current {
+        match prev.get(name) {
+            None => {
+                lines.push(format!(
+                    "deferral: {name} started waiting ({reason})"));
+                next.insert(name.clone(), (reason.clone(), now));
+            }
+            Some((old, since)) if old != reason => {
+                lines.push(format!(
+                    "deferral: {name} reason {old} -> {reason} after {}s",
+                    now.saturating_sub(*since)));
+                next.insert(name.clone(), (reason.clone(), now));
+            }
+            Some((_, since)) => {
+                next.insert(name.clone(),
+                            (reason.clone(), *since));
+            }
+        }
+    }
+    for (name, (reason, since)) in prev {
+        if !current.iter().any(|(n, _)| n == name) {
+            lines.push(format!(
+                "deferral: {name} stopped waiting ({reason}) after {}s",
+                now.saturating_sub(*since)));
+        }
+    }
+    lines.sort();
+    (lines, next)
+}
+static DEFERRALS: std::sync::LazyLock<std::sync::Mutex<
+    std::collections::HashMap<String, (String, u64)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(
+        std::collections::HashMap::new()));
+
 fn check_and_update(shared: &SharedState, force: bool,
                     trigger: &str) {
     // Installs below run regardless of window visibility:
@@ -4643,6 +4715,22 @@ fn check_and_update(shared: &SharedState, force: bool,
         diag::log(format!(
             "force decisions: {}", decisions.join(" | ")));
     }
+    // Deferral start/change/end vs the previous auto pass.
+    {
+        let current: Vec<(String, String)> = decisions.iter()
+            .filter_map(|d| {
+                let (name, rest) = d.split_once('=')?;
+                let decision = rest.split_whitespace().next()?;
+                decision.strip_prefix("defer:")
+                    .map(|r| (name.to_string(), r.to_string()))
+            }).collect();
+        if let Ok(mut prev) = DEFERRALS.lock() {
+            let (lines, next) = deferral_transitions(
+                &prev, &current, now_epoch());
+            for line in lines { diag::log(line); }
+            *prev = next;
+        }
+    }
     // Re-detect after installs so cards show fresh versions.
     redetect_local(shared);
     // Honest footer: never claim up to date after a failure,
@@ -4671,8 +4759,9 @@ fn check_and_update(shared: &SharedState, force: bool,
         format!("Catalog {note} · {age}")
     };
     diag::log(format!(
-        "check: lifecycle end trigger={trigger} {:.1}s          updated={updated} pending={pending} stale={stale} {age}",
-        pass_start.elapsed().as_secs_f32()));
+        "check: lifecycle end trigger={trigger} {:.1}s          updated={updated} pending={pending} deferred={} failures={} window_hidden={window_hidden} stale={stale} {age}",
+        pass_start.elapsed().as_secs_f32(),
+        deferred.len(), failures.len()));
     publish_state(shared, "catalog-pass-complete");
     set_status(shared, if !failures.is_empty() {
         format!("{head} · {} update(s) failed: {}",
@@ -5744,7 +5833,13 @@ fn confirm_relaunch(shared: &SharedState, repo: &str,
         return RelaunchOutcome::NotRequired;
     }
     set_card_note(shared, repo, "Updated · reopening…");
-    if relaunch_gui(shared, repo) {
+    let relaunch_start = std::time::Instant::now();
+    let relaunched = relaunch_gui(shared, repo);
+    diag::log(format!(
+        "force update {name}: relaunch {} in {:.1}s",
+        if relaunched { "confirmed" } else { "FAILED" },
+        relaunch_start.elapsed().as_secs_f32()));
+    if relaunched {
         set_card_note(shared, repo,
             relaunch_card_note(RelaunchOutcome::Confirmed));
         set_status(shared, format!(
@@ -6613,6 +6708,31 @@ fn manual_uninstall(shared: &SharedState, repo: &str)
 mod tests {
     use super::*;
     #[test]
+    #[test]
+    #[test]
+    fn deferral_transitions_track_waits() {
+        let prev = std::collections::HashMap::new();
+        let cur = vec![("Picket".to_string(),
+                        "running".to_string())];
+        let (lines, next) = deferral_transitions(&prev, &cur, 1000);
+        assert_eq!(lines, vec![
+            "deferral: Picket started waiting (running)"]);
+        // Same reason next pass: silent, start time kept.
+        let (lines, next) = deferral_transitions(&next, &cur, 1600);
+        assert!(lines.is_empty());
+        assert_eq!(next["Picket"].1, 1000);
+        // Reason change and end both carry the duration.
+        let cur2 = vec![("Picket".to_string(),
+                         "cooling-1h".to_string())];
+        let (lines, next) = deferral_transitions(&next, &cur2, 1900);
+        assert_eq!(lines, vec![
+            "deferral: Picket reason running -> cooling-1h after 900s"]);
+        let (lines, next) =
+            deferral_transitions(&next, &[], 5500);
+        assert_eq!(lines, vec![
+            "deferral: Picket stopped waiting (cooling-1h) after 3600s"]);
+        assert!(next.is_empty());
+    }
     #[test]
     fn force_decision_line_names_gating_facts() {
         let line = force_decision_line("Homestead",

@@ -656,12 +656,28 @@ fn backoff_until_for(status: u16, remaining: i64, reset: i64,
         0
     }
 }
+/// Quota band (pure): the cadence decisions key off these
+/// thresholds, so band crossings are the log-worthy event —
+/// not every remaining-count tick.
+pub fn rate_band(remaining: i64) -> &'static str {
+    if remaining < 15 { "low" }
+    else if remaining <= 30 { "stretched" }
+    else { "healthy" }
+}
 fn note_rate(resp: &ureq::Response) {
     let remaining: i64 = resp.header("x-ratelimit-remaining")
         .and_then(|v| v.parse().ok()).unwrap_or(99);
     let reset: i64 = resp.header("x-ratelimit-reset")
         .and_then(|v| v.parse().ok()).unwrap_or(0);
     RATE_REMAINING.store(remaining, std::sync::atomic::Ordering::Relaxed);
+    // Band transitions only (deduped): explains cadence
+    // changes in the log without a line per API call. The
+    // exact remaining count rides the adjacent github: line.
+    crate::diag::log_transition("rate-band", format!(
+        "catalog: rate band {} (API spacing {}s, hourly work every {}h)",
+        rate_band(remaining),
+        github_api_interval_secs(Some(remaining), 0),
+        hourly_api_interval_secs(Some(remaining)) / 3600));
     let status = resp.status();
     let until = backoff_until_for(status, remaining, reset,
                                   now_secs());
@@ -941,14 +957,43 @@ fn apply_catalog_outcome(meta: &mut CatalogMeta,
     }
 }
 
+/// Freshness transition line (pure), or None when the
+/// stale/fresh state and reason are unchanged. Recovery
+/// carries how long the catalog was stale — the freshness
+/// line below repeats every pass, this fires once.
+pub fn catalog_transition_line(prev_reason: Option<&str>,
+                               prev_since: Option<u64>,
+                               new_reason: Option<&str>,
+                               now: u64) -> Option<String> {
+    match (prev_reason, new_reason) {
+        (Some(prev), None) => Some(format!(
+            "catalog: recovered fresh after {}s stale (was {prev})",
+            prev_since.map(|t| now.saturating_sub(t))
+                .unwrap_or(0))),
+        (None, Some(new)) => Some(format!(
+            "catalog: went stale ({new})")),
+        (Some(prev), Some(new)) if prev != new => Some(format!(
+            "catalog: stale reason {prev} -> {new} (stale {}s so far)",
+            prev_since.map(|t| now.saturating_sub(t))
+                .unwrap_or(0))),
+        _ => None,
+    }
+}
 fn finish_meta(meta: &mut CatalogMeta, stale_reason: Option<String>,
                verified_any: bool, now: i64) {
+    let prev_reason = meta.stale_reason.clone();
+    let prev_since = meta.stale_since;
     meta.rate_limit_until = {
         let until = read_stamp("backoff-until.txt");
         (until > now).then_some(until as u64)
     };
     meta.rate_remaining = rate_remaining();
     apply_catalog_outcome(meta, stale_reason, verified_any, now);
+    if let Some(line) = catalog_transition_line(
+        prev_reason.as_deref(), prev_since,
+        meta.stale_reason.as_deref(), now as u64) {
+        crate::diag::log(line);
+    }
     save_catalog_meta(meta);
     crate::diag::log(format!(
         "catalog freshness: {} last_success_at={:?}          last_attempt_at={:?} stale_reason={:?}          stale_since={:?} rate_limit_until={:?}          api_verified_at={:?} rate_remaining={:?}",
@@ -1387,6 +1432,10 @@ pub struct IconThumb {
     pub image: image::RgbaImage,
     pub cache_hit: bool,
     pub hash: String,
+    /// Why a miss missed: "no-entry" (first decode, changed
+    /// icon, or new display size) vs "healed" (corrupt or
+    /// wrong-size entry replaced). "hit" on a hit.
+    pub miss_reason: &'static str,
 }
 
 /// Decode `raw` at thumbnail size, serving/storing the
@@ -1400,16 +1449,19 @@ fn icon_thumb_in(dir: &std::path::Path, repo: &str,
     let thumbs = dir.join("thumbs");
     let path = thumbs.join(format!(
         "{}-{target}-{hash}.png", sanitize_repo(repo)));
+    let mut miss_reason = "no-entry";
     if path.exists() {
         if let Ok(img) = image::open(&path) {
             let rgba = img.to_rgba8();
             if rgba.width() > 0 && rgba.height() > 0
                 && rgba.width() <= target && rgba.height() <= target {
                 return Some(IconThumb {
-                    image: rgba, cache_hit: true, hash });
+                    image: rgba, cache_hit: true, hash,
+                    miss_reason: "hit" });
             }
         }
         // Corrupt or wrong-size entry: self-heal below.
+        miss_reason = "healed";
         let _ = std::fs::remove_file(&path);
     }
     let decoded = image::load_from_memory(raw).ok()?;
@@ -1439,7 +1491,8 @@ fn icon_thumb_in(dir: &std::path::Path, repo: &str,
         }
     }
     prune_dir(&thumbs, 8 * 1024 * 1024, 64, Some(&path));
-    Some(IconThumb { image: thumb, cache_hit: false, hash })
+    Some(IconThumb { image: thumb, cache_hit: false, hash,
+                     miss_reason })
 }
 
 /// Thumbnail for a repo's raw icon bytes at `target` px.
@@ -1559,6 +1612,7 @@ pub fn refresh_icons(repos: &[String]) {
     let mut etags = load_etags();
     let mut checks = load_icon_checks();
     let now = now_secs();
+    let mut attempted = 0u32;
     for r in repos {
         if r == "HomesteadCompanion" || r == "LaunchingReality" {
             continue;
@@ -1579,6 +1633,7 @@ pub fn refresh_icons(repos: &[String]) {
                     std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64).unwrap_or(0));
         if !broken && last > 0 && now - last < 24 * 3600 { continue; }
+        attempted += 1;
         refresh_icon(r, &mut etags);
         checks.insert(r.clone(), now);
     }
@@ -1592,6 +1647,22 @@ pub fn refresh_icons(repos: &[String]) {
     save_etags(&etags);
     prune_dir(&icons_dir(), 32 * 1024 * 1024, 64, None);
     prune_dir(&icons_dir().join("thumbs"), 8 * 1024 * 1024, 64, None);
+    // Deduped outcome summary: a repo whose icon never
+    // arrives (no candidate path, offline) was silent
+    // before — the card just showed a placeholder.
+    let missing: Vec<&str> = repos.iter()
+        .filter(|r| *r != "HomesteadCompanion"
+            && *r != "LaunchingReality")
+        .filter(|r| {
+            let raw = std::fs::read(icon_path(r))
+                .unwrap_or_default();
+            raw.len() <= 8 || &raw[1..4] != b"PNG"
+        })
+        .map(|r| r.as_str()).collect();
+    crate::diag::log_transition("icons-refresh", format!(
+        "icons: refresh attempted={attempted} missing={}",
+        if missing.is_empty() { "none".to_string() }
+        else { missing.join(",") }));
 }
 
 #[cfg(test)]
@@ -1630,6 +1701,34 @@ mod tests {
         assert_eq!(hourly_api_interval_secs(Some(30)), 7200);
         assert_eq!(hourly_api_interval_secs(Some(15)), 7200);
         assert_eq!(hourly_api_interval_secs(Some(14)), 14400);
+    }
+    #[test]
+    fn rate_bands_match_cadence_thresholds() {
+        assert_eq!(rate_band(60), "healthy");
+        assert_eq!(rate_band(31), "healthy");
+        assert_eq!(rate_band(30), "stretched");
+        assert_eq!(rate_band(15), "stretched");
+        assert_eq!(rate_band(14), "low");
+        assert_eq!(rate_band(0), "low");
+    }
+    #[test]
+    fn catalog_transitions_fire_once() {
+        // Recovery carries the stale duration.
+        assert_eq!(catalog_transition_line(
+            Some("offline"), Some(1000), None, 4600).unwrap(),
+            "catalog: recovered fresh after 3600s stale (was offline)");
+        assert_eq!(catalog_transition_line(
+            None, None, Some("rate-limit"), 100).unwrap(),
+            "catalog: went stale (rate-limit)");
+        assert!(catalog_transition_line(
+            Some("offline"), Some(1000), Some("rate-limit"), 1600)
+            .unwrap().contains("offline -> rate-limit"));
+        // Unchanged states stay silent.
+        assert!(catalog_transition_line(
+            Some("offline"), Some(1000), Some("offline"), 2000)
+            .is_none());
+        assert!(catalog_transition_line(None, None, None, 2000)
+            .is_none());
     }
     #[test]
     fn names_prettify() {
@@ -1797,6 +1896,7 @@ mod tests {
         let first = icon_thumb_in(&dir, "PaperTrail", &raw, 144)
             .unwrap();
         assert!(!first.cache_hit);
+        assert_eq!(first.miss_reason, "no-entry");
         assert_eq!((first.image.width(), first.image.height()),
                    (144, 144));
         let second = icon_thumb_in(&dir, "PaperTrail", &raw, 144)
@@ -1841,6 +1941,7 @@ mod tests {
         let healed = icon_thumb_in(&dir, "Picket", &raw, 144)
             .unwrap();
         assert!(!healed.cache_hit);
+        assert_eq!(healed.miss_reason, "healed");
         assert_eq!(healed.image.width(), 144);
         assert!(icon_thumb_in(&dir, "Picket", &raw, 144)
             .unwrap().cache_hit);

@@ -656,7 +656,8 @@ impl App {
             }
             diag::log(format!(
                 "icons: {repo} {} target={target}px cache hits={} misses={}",
-                if thumb.cache_hit { "hit" } else { "miss" },
+                if thumb.cache_hit { "hit".to_string() }
+                else { format!("miss ({})", thumb.miss_reason) },
                 self.icon_cache_hits, self.icon_cache_misses));
             let size = [thumb.image.width() as usize,
                         thumb.image.height() as usize];
