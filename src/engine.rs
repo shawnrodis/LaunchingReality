@@ -295,12 +295,29 @@ fn active_install_attempt(repo: &str, fingerprint: &str)
 fn last_updated_path() -> PathBuf {
     diag::app_dir().join("last-updated.json")
 }
+fn last_updated_cached() -> HashMap<String, u64> {
+    // One disk read per detection pass, not per app:
+    // 2s TTL covers a pass; record/clear invalidate.
+    static CACHE: std::sync::Mutex<Option<(u64, HashMap<String, u64>)>> =
+        std::sync::Mutex::new(None);
+    let now = now_epoch();
+    if let Ok(mut slot) = CACHE.lock() {
+        if let Some((at, map)) = slot.as_ref() {
+            if now.saturating_sub(*at) < 2 { return map.clone(); }
+        }
+        let map = load_last_updated();
+        *slot = Some((now, map.clone()));
+        return map;
+    }
+    load_last_updated()
+}
 fn load_last_updated() -> HashMap<String, u64> {
     std::fs::read_to_string(last_updated_path()).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 fn save_last_updated(m: &HashMap<String, u64>) {
+    if &load_last_updated() == m { return; }
     let _ = std::fs::create_dir_all(diag::app_dir());
     if let Ok(json) = serde_json::to_string_pretty(m) {
         let _ = std::fs::write(last_updated_path(), json);
@@ -728,6 +745,7 @@ fn publish_state(shared: &SharedState, reason: &str) {
     let backoffs = load_force_backoff();
     let holds = load_rollback_holds();
     let root = installcache::cache_root();
+    let cache_index = installcache::load_index(&root);
     let now = now_epoch();
     let stale = meta.stale();
     let never = meta.last_success_at.is_none();
@@ -736,7 +754,9 @@ fn publish_state(shared: &SharedState, reason: &str) {
         let state = remote::update_state(a, stale, never);
         if state == "owed" { owed += 1; }
         let asset = a.platform_asset();
-        let previous = installcache::previous_entry(&root, &a.repo);
+        let previous = installcache::previous_entry_in(&cache_index, &root, &a.repo);
+        let fingerprint = asset.map(|x| x.fingerprint());
+        let verdict = a.platform_verdict();
         remote::AppState {
             id: a.repo.clone(),
             label: a.name.clone(),
@@ -755,19 +775,19 @@ fn publish_state(shared: &SharedState, reason: &str) {
             update_state: state.to_string(),
             force_backoff: published_force_backoff(
                 backoffs.get(&a.repo), a.update_needed,
-                &asset.map(|x| x.fingerprint())
-                    .unwrap_or_default(), now),
-            rollback_available: installcache::rollback_available(
-                &root, &a.repo,
+                fingerprint.as_deref().unwrap_or_default(),
+                now),
+            rollback_available:
+                installcache::rollback_available_in(
+                &cache_index, &root, &a.repo,
                 rollback_excluded(&a.repo, &prefs)),
             rollback_version: previous
                 .map(|e| e.version),
-            rollback_hold: asset.map(|x|
-                rollback_hold_blocks(&holds, &a.repo,
-                                     &x.fingerprint()))
+            rollback_hold: fingerprint.as_deref().map(|f|
+                rollback_hold_blocks(&holds, &a.repo, f))
                 .unwrap_or(false),
             download_size: asset.map(|x| x.size),
-            latest_fingerprint: asset.map(|x| x.fingerprint()),
+            latest_fingerprint: fingerprint,
             busy: a.busy.clone(),
             note: a.note.clone(),
             description: a.description.clone(),
@@ -782,8 +802,8 @@ fn publish_state(shared: &SharedState, reason: &str) {
                 .map(|x| x.size).unwrap_or(0),
             android_digest: a.android.as_ref()
                 .map(|x| x.digest.clone()).unwrap_or_default(),
-            platform_supported: a.platform_verdict().0,
-            platform_reason: a.platform_verdict().1,
+            platform_supported: verdict.0,
+            platform_reason: verdict.1,
         }
     }).collect();
     let state = remote::StateFile {
@@ -812,7 +832,7 @@ fn publish_state(shared: &SharedState, reason: &str) {
         Ok(()) => {
             let state_path = remote::state_path();
             let line = format!(
-                "state published reason={reason} apps={} owed={owed} stale={stale} {} next_check_at={next_check_at} source={} path={} purpose=lr-state/catalog for Homestead/Companion",
+                "state published reason={reason} apps={} owed={owed} stale={stale} index_loads=1 {} next_check_at={next_check_at} source={} path={} purpose=lr-state/catalog for Homestead/Companion",
                 state.apps.len(),
                 remote::catalog_age_label(meta.last_success_at, now,
                     meta.stale_reason.as_deref()),
@@ -1686,9 +1706,12 @@ fn detect_installed_body_common(app: &mut AppInfo,
                         bundle.display().to_string();
                     app.installed = true;
                     app.exe_path = bundle.display().to_string();
-                    if let Ok(plist) = std::fs::read_to_string(
+                    // XML or binary plist: binary read as
+                    // text failed and version stayed unknown
+                    // (File Namer AI field 2026-12-30).
+                    if let Ok(bytes) = std::fs::read(
                         bundle.join("Contents/Info.plist")) {
-                        if let Some(v) = plist_version(&plist) {
+                        if let Some(v) = plist_version_bytes(&bytes) {
                             app.installed_version = v;
                         }
                     }
@@ -1872,6 +1895,37 @@ fn plist_version(plist: &str) -> Option<String> {
     None
 }
 
+/// Version from plist bytes: XML parse, else binary-plist
+/// scan for a semver string object after the version key.
+/// Pure.
+fn plist_version_bytes(bytes: &[u8]) -> Option<String> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Some(v) = plist_version(text) { return Some(v); }
+    }
+    let lossy = String::from_utf8_lossy(bytes);
+    let start = lossy.find("CFBundleShortVersionString")
+        .or_else(|| lossy.find("CFBundleVersion"))
+        .unwrap_or(0);
+    let tail = &lossy[start..];
+    let bytes = tail.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit()
+                || bytes[j] == b'.') { j += 1; }
+            let cand = &tail[i..j];
+            let parts: Vec<&str> = cand.split('.').collect();
+            if parts.len() == 3 && parts.iter().all(|p| {
+                !p.is_empty() && p.len() <= 4 }) {
+                return Some(cand.to_string());
+            }
+            i = j;
+        } else { i += 1; }
+    }
+    None
+}
+
 /// Latest fleet status line from the app's diagnostics log
 /// tail, if it proves the installed copy is this asset.
 /// Only the newest fleet line counts: an older up-to-date
@@ -1914,7 +1968,7 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
     assess_inner(app, tracked);
     // Tile timestamps, filled on every pass so a just-landed
     // install shows its time after the post-install re-detect.
-    fill_last_updated(app, &load_last_updated());
+    fill_last_updated(app, &last_updated_cached());
     app.patch_epoch = if app.installed {
         patch_epoch_from(tracked.get(&app.repo), &app.exe_path)
     } else { 0 };
@@ -5428,16 +5482,36 @@ fn manual_install(shared: &SharedState, repo: &str,
 }
 
 fn matching_pids(exe_path: &str) -> Vec<u32> {
-    let mut sys = sysinfo::System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    sys.processes().values()
-        .filter(|p| p.pid().as_u32() != std::process::id()
-            && process_matches(
-                exe_path,
-                &p.name().to_string_lossy(),
-                &p.exe().map(|e| e.to_string_lossy().into_owned())
-                    .unwrap_or_default()))
-        .map(|p| p.pid().as_u32()).collect()
+    // 100ms snapshot cache: action paths asked
+    // process_running + matching_pids back to back, each a
+    // full process scan. Kill/wait loops poll slower than
+    // the TTL, so they still see fresh state.
+    static SNAP: std::sync::Mutex<Option<(
+        std::time::Instant, Vec<(u32, String, String)>)>> =
+        std::sync::Mutex::new(None);
+    let procs = {
+        let mut slot = SNAP.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = slot.as_ref().map(|(at, _)| {
+            at.elapsed() < std::time::Duration::from_millis(100)
+        }).unwrap_or(false);
+        if !fresh {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_processes(
+                sysinfo::ProcessesToUpdate::All, true);
+            *slot = Some((std::time::Instant::now(),
+                sys.processes().values().map(|p| (
+                    p.pid().as_u32(),
+                    p.name().to_string_lossy().into_owned(),
+                    p.exe().map(|e| e.to_string_lossy()
+                        .into_owned()).unwrap_or_default(),
+                )).collect()));
+        }
+        slot.as_ref().unwrap().1.clone()
+    };
+    procs.iter()
+        .filter(|(pid, name, exe)| *pid != std::process::id()
+            && process_matches(exe_path, name, exe))
+        .map(|(pid, _, _)| *pid).collect()
 }
 
 

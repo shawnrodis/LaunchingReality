@@ -1649,11 +1649,21 @@ pub fn refresh_icons(repos: &[String]) {
             continue;
         }
         let path = icon_path(r);
-        let raw = std::fs::read(&path).unwrap_or_default();
+        // Header only: PNG validity needs 8 bytes, not the
+        // whole raw icon on every pass.
+        let raw = {
+            use std::io::Read;
+            let mut buf = vec![0u8; 8];
+            let n = std::fs::File::open(&path)
+                .and_then(|mut f| f.read(&mut buf))
+                .unwrap_or(0);
+            buf.truncate(n);
+            buf
+        };
         let had_icon = ICON_FILES.iter()
             .any(|f| etags.contains_key(&icon_url(r, f)));
         let broken = (!raw.is_empty()
-                && (raw.len() <= 8 || &raw[1..4] != b"PNG"))
+                && (raw.len() < 8 || &raw[1..4] != b"PNG"))
             || (raw.is_empty() && had_icon);
         // Fall back to the raw file's mtime for caches from
         // before the check-stamp file existed.
@@ -1685,9 +1695,12 @@ pub fn refresh_icons(repos: &[String]) {
         .filter(|r| *r != "HomesteadCompanion"
             && *r != "LaunchingReality")
         .filter(|r| {
-            let raw = std::fs::read(icon_path(r))
-                .unwrap_or_default();
-            raw.len() <= 8 || &raw[1..4] != b"PNG"
+            use std::io::Read;
+            let mut buf = [0u8; 8];
+            let n = std::fs::File::open(icon_path(r))
+                .and_then(|mut f| f.read(&mut buf))
+                .unwrap_or(0);
+            n < 8 || &buf[1..4] != b"PNG"
         })
         .map(|r| r.as_str()).collect();
     crate::diag::log_transition("icons-refresh", format!(

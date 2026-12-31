@@ -37,6 +37,10 @@ pub fn write_json_atomic<T: Serialize>(path: &PathBuf, value: &T)
 }
 pub fn write_text_atomic(path: &PathBuf, text: &str)
     -> Result<(), String> {
+    if std::fs::read_to_string(path)
+        .map(|old| old == text).unwrap_or(false) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

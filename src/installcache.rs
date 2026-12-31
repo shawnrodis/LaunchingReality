@@ -82,8 +82,16 @@ pub fn now_epoch() -> u64 {
 }
 
 pub fn sha256_file(path: &PathBuf) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(format!("{:x}", sha2::Sha256::digest(&bytes)))
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Some(format!("{:x}", h.finalize()))
 }
 
 fn ext_of(asset_name: &str) -> String {
@@ -119,6 +127,14 @@ pub fn load_index(root: &PathBuf) -> Index {
         .unwrap_or_default()
 }
 pub fn save_index(root: &PathBuf, index: &Index) {
+    // Skip the write when nothing changed (heartbeat and
+    // no-op promotions were rewriting index.json).
+    if let Ok(new) = serde_json::to_string(index) {
+        if std::fs::read_to_string(index_path(root))
+            .map(|old| old == new).unwrap_or(false) {
+            return;
+        }
+    }
     let _ = crate::remote::write_json_atomic(
         &index_path(root), index);
 }
@@ -301,7 +317,7 @@ pub fn store_pending(root: &PathBuf, src: &PathBuf, repo: &str,
         last_used_at: now,
     };
     let dest = entry_path(root, &entry);
-    if dest.exists() && verify_entry(root, &entry) {
+    if existing.is_some() {
         diag::log(format!(
             "installer cache: {} already cached by SHA \
              (dedupe, no second copy)", asset.name));
@@ -379,7 +395,10 @@ pub fn clear_pending(root: &PathBuf, repo: &str) {
 /// publish.)
 pub fn previous_entry(root: &PathBuf, repo: &str)
     -> Option<Entry> {
-    let index = load_index(root);
+    previous_entry_in(&load_index(root), root, repo)
+}
+pub fn previous_entry_in(index: &Index, root: &PathBuf,
+                         repo: &str) -> Option<Entry> {
     let sha = index.slots.get(repo)?.previous_sha.clone()?;
     let entry = index.entries.get(&sha)?.clone();
     let path = entry_path(root, &entry);
@@ -394,6 +413,11 @@ pub fn previous_entry(root: &PathBuf, repo: &str)
 pub fn rollback_available(root: &PathBuf, repo: &str,
                           excluded: bool) -> bool {
     !excluded && previous_entry(root, repo).is_some()
+}
+pub fn rollback_available_in(index: &Index, root: &PathBuf,
+                             repo: &str, excluded: bool)
+    -> bool {
+    !excluded && previous_entry_in(index, root, repo).is_some()
 }
 
 /// Rollback landed: current and previous swap, so rolling

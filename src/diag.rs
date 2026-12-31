@@ -50,6 +50,11 @@ pub fn app_dir_for(is_macos: bool,
 }
 
 pub fn app_dir() -> PathBuf {
+    static CACHE: std::sync::OnceLock<PathBuf> =
+        std::sync::OnceLock::new();
+    return CACHE.get_or_init(resolve_app_dir).clone();
+}
+fn resolve_app_dir() -> PathBuf {
     // Known Folder Documents (may be redirected, e.g. OneDrive),
     // not USERPROFILE\Documents. Only consulted off-Mac,
     // so a Mac never even resolves Documents for its
