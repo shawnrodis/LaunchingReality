@@ -185,6 +185,11 @@ struct App {
     last_frame_at: Option<std::time::Instant>,
     prev_repaint_s: f32,
     prev_hidden: bool,
+    // Hidden-render stop: frames skipped while tray-hidden
+    // or minimized (layout/render never runs), and whether
+    // the last frame was gated, for transition logging.
+    hidden_frames_skipped: u64,
+    render_gated: bool,
     frame_hist: [u32; 6], frame_hist_n: u32,
     last_search_len: usize,
     // Geometry audit: search text rects/baselines, magnifier
@@ -211,6 +216,17 @@ struct App {
 
 
 
+
+/// Pure hidden-render decision: skip layout/render only
+/// when tray-hidden or minimized, and never while a
+/// screenshot flow needs frames. Everything that must keep
+/// working hidden (engine catalog/auto-update, Companion
+/// commands, tray actions) runs off the UI thread or above
+/// this gate in ui(), so gating here cannot stall it.
+fn render_gate(hidden: bool, minimized: bool,
+               screenshot_active: bool) -> bool {
+    (hidden || minimized) && !screenshot_active
+}
 
 /// Which resize edge/corner a pointer position is on, if any.
 /// 6px edges, 12px corners. Pure pointer math, no widgets:
@@ -533,7 +549,7 @@ impl App {
             icon_cache_hits: 0, icon_cache_misses: 0,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
             last_window: None, last_refresh_click: None, resize_drag: None,
-            last_viewport: None, last_frame_at: None, prev_repaint_s: 5.0, prev_hidden: start_hidden, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
+            last_viewport: None, last_frame_at: None, prev_repaint_s: 5.0, prev_hidden: start_hidden, hidden_frames_skipped: 0, render_gated: false, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
             geo_search: None, geo_menu_rows: Vec::new(),
             geo_deferred: None, geo_settings_was_open: false,
             screenshot_arm: false,
@@ -1049,6 +1065,50 @@ impl eframe::App for App {
             if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
         }
         self.prev_focused = focused;
+        // Hidden-render stop: while tray-hidden or minimized,
+        // no layout/render work runs at all — the frame ends
+        // here, before snapshot, panels, and painting. This
+        // gates drawing only. Catalog checks, auto-update,
+        // the Companion command channel, and housekeeping
+        // live on the engine thread (spawn_engine) and the
+        // tray dispatch thread, neither of which ever waits
+        // on a frame; tray actions and close/focus handling
+        // above still run so a show request lands instantly.
+        // A screenshot in flight is the one exception: it
+        // was armed from the visible window and needs frames.
+        let minimized = ctx.input(|i| i.viewport()
+            .minimized.unwrap_or(false));
+        let gated = render_gate(self.hidden, minimized,
+            self.screenshot_pending.is_some()
+                || self.screenshot_arm);
+        if gated {
+            self.hidden_frames_skipped += 1;
+            if !self.render_gated {
+                self.render_gated = true;
+                diag::log(format!(
+                    "render gate: hidden/minimized, frame \
+                     rendering stopped (hidden={} \
+                     minimized={minimized}; engine, catalog, \
+                     auto-update and command channel keep \
+                     running)", self.hidden));
+            }
+            diag::log_throttled("hidden-frames-skipped",
+                format!("render gate: {} frames skipped \
+                         while hidden/minimized",
+                        self.hidden_frames_skipped), 600);
+            return;
+        }
+        if self.render_gated {
+            self.render_gated = false;
+            diag::log(format!(
+                "render gate: visible again, fresh redraw \
+                 ({} frames skipped while hidden/minimized)",
+                self.hidden_frames_skipped));
+            // Fresh redraw on show: this frame already
+            // paints current state; one more repaint settles
+            // textures/geometry measured while hidden.
+            ctx.request_repaint();
+        }
         // Ctrl+K search. From the settings page it returns to
         // the apps first, since search lives there.
         if ctx.input(|i| i.modifiers.command
@@ -3674,6 +3734,19 @@ mod click_tests {
             println!("maximized={maximized} clicked={clicked:?}");
             assert!(!clicked.is_empty(), "no clicks maximized={maximized}");
         }
+    }
+
+    #[test]
+    fn render_gate_only_hidden_or_minimized() {
+        use super::render_gate;
+        assert!(render_gate(true, false, false));
+        assert!(render_gate(false, true, false));
+        assert!(render_gate(true, true, false));
+        assert!(!render_gate(false, false, false));
+        // A screenshot armed from the visible window keeps
+        // its frames even if the window hides mid-flow.
+        assert!(!render_gate(true, false, true));
+        assert!(!render_gate(false, true, true));
     }
 
     #[test]
