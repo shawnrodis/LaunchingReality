@@ -3,6 +3,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      cold:
+        description: "Cold build (skip cache restore)"
+        type: boolean
+        default: false
+  # Weekly cold build: cache disabled, the baseline that
+  # proves a from-scratch build still works and what the
+  # cache actually saves.
+  schedule:
+    - cron: "23 6 * * 1"
 permissions:
   contents: read
 jobs:
@@ -13,6 +23,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Cache key + build clock
+        id: cachekey
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "start=$(date +%s)" >> "$GITHUB_ENV"
+          RUSTC=$(rustc -Vv | shasum -a 256 | cut -c1-16)
+          ARCH=$(rustc -vV | sed -n 's/^host: //p')
+          XCODE=$(xcodebuild -version | tr '\n' ' ' | shasum -a 256 | cut -c1-12)
+          echo "rustc=$RUSTC" >> "$GITHUB_OUTPUT"
+          echo "arch=$ARCH" >> "$GITHUB_OUTPUT"
+          echo "xcode=$XCODE" >> "$GITHUB_OUTPUT"
+          echo "toolchain: $(rustc -V) host=$ARCH xcode: $(xcodebuild -version | head -1)"
+      # Exact key only: OS + arch + both targets + toolchain
+      # + Xcode version + lockfile hash. No restore-keys: a
+      # partial restore of compiled artifacts is how stale
+      # objects ship. Scheduled/cold runs skip the cache.
+      - name: Restore cargo cache
+        id: cache
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: lr-macos-${{ steps.cachekey.outputs.arch }}-aarch64+x86_64-apple-darwin-rustc${{ steps.cachekey.outputs.rustc }}-xcode${{ steps.cachekey.outputs.xcode }}-lock${{ hashFiles('Cargo.lock') }}
+      - name: Cache report
+        shell: bash
+        run: |
+          echo "cache key: lr-macos-${{ steps.cachekey.outputs.arch }}-aarch64+x86_64-apple-darwin-rustc${{ steps.cachekey.outputs.rustc }}-xcode${{ steps.cachekey.outputs.xcode }}-lock${{ hashFiles('Cargo.lock') }}"
+          echo "cache hit: ${{ steps.cache.outputs.cache-hit }} (empty = cold build, cache skipped)"
       - name: Tests
         run: cargo test --lib --bin launching_reality
       - name: Build universal
@@ -57,6 +99,30 @@ jobs:
             -srcfolder "$STAGE" -ov -format ULMO "dist/$DMG"
           hdiutil verify "dist/$DMG"
           shasum -a 256 "dist/$DMG"
+      # Fail-closed post-build stamp check: bundle version
+      # must equal the Cargo version, both archs present,
+      # DMG hash printed for the release record. A cached
+      # build that stamps the wrong version never uploads.
+      - name: Verify bundle stamp + hash
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          APP="dist/stage/Launching Reality.app"
+          STAMP=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")
+          echo "bundle CFBundleShortVersionString=$STAMP CargoVersion=$VERSION"
+          [ "$STAMP" = "$VERSION" ] || { echo "version stamp mismatch"; exit 1; }
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/LaunchingReality")
+          echo "bundle archs: $ARCHS"
+          case "$ARCHS" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "not universal"; exit 1;; esac
+          DMG="dist/LaunchingReality-macOS-v${VERSION}.dmg"
+          [ -f "$DMG" ] || { echo "DMG missing: $DMG"; exit 1; }
+          echo "dmg size=$(stat -f%z "$DMG") sha256=$(shasum -a 256 "$DMG" | cut -d' ' -f1)"
+      - name: Build duration
+        if: always()
+        shell: bash
+        run: |-
+          echo "build duration: $(( $(date +%s) - start ))s (cache hit: ${{ steps.cache.outputs.cache-hit }})"
       - uses: actions/upload-artifact@v4
         with:
           name: launching-reality-macos

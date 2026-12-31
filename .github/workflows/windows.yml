@@ -3,6 +3,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      cold:
+        description: "Cold build (skip cache restore)"
+        type: boolean
+        default: false
+  # Weekly cold build: cache disabled, the baseline that
+  # proves a from-scratch build still works and what the
+  # cache actually saves.
+  schedule:
+    - cron: "17 6 * * 1"
 permissions:
   contents: read
 jobs:
@@ -11,6 +21,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache key + build clock
+        id: cachekey
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "start=$(date +%s)" >> "$GITHUB_ENV"
+          RUSTC=$(rustc -Vv | sha256sum | cut -c1-16)
+          ARCH=$(rustc -vV | sed -n 's/^host: //p')
+          echo "rustc=$RUSTC" >> "$GITHUB_OUTPUT"
+          echo "arch=$ARCH" >> "$GITHUB_OUTPUT"
+          echo "toolchain: $(rustc -V) host=$ARCH"
+      # Exact key only: OS + arch/target + toolchain +
+      # lockfile hash. No restore-keys: a partial restore
+      # of compiled artifacts is how stale objects ship.
+      # Scheduled runs and cold dispatches skip the cache.
+      - name: Restore cargo cache
+        id: cache
+        if: github.event_name != 'schedule' && inputs.cold != true
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: lr-windows-${{ steps.cachekey.outputs.arch }}-rustc${{ steps.cachekey.outputs.rustc }}-lock${{ hashFiles('Cargo.lock') }}
+      - name: Cache report
+        shell: bash
+        run: |
+          echo "cache key: lr-windows-${{ steps.cachekey.outputs.arch }}-rustc${{ steps.cachekey.outputs.rustc }}-lock${{ hashFiles('Cargo.lock') }}"
+          echo "cache hit: ${{ steps.cache.outputs.cache-hit }} (empty = cold build, cache skipped)"
       - name: Tests
         run: cargo test --lib --bin launching_reality
       - name: Build
@@ -36,15 +76,32 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: '& "C:\Program Files (x86)\NSIS\makensis.exe" installer/installer.nsi'
-      - name: Verify installer VERSIONINFO
+      # Fail-closed post-build stamp check: installer
+      # version must equal the Cargo version, and its
+      # SHA-256 is printed for the release record. A cached
+      # build that stamps the wrong version never uploads.
+      - name: Verify installer stamp + hash
         shell: pwsh
         run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $exe = Get-ChildItem installer/LaunchingReality-Setup-*.exe | Select-Object -First 1
+          if ($exe.Name -ne "LaunchingReality-Setup-$version.exe") {
+            throw "installer name $($exe.Name) != LaunchingReality-Setup-$version.exe"
+          }
           $vi = $exe.VersionInfo
-          Write-Host "installer CompanyName=$($vi.CompanyName) ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion)"
+          Write-Host "installer CompanyName=$($vi.CompanyName) ProductName=$($vi.ProductName) FileVersion=$($vi.FileVersion) CargoVersion=$version"
           if ($vi.CompanyName -ne "Shawn Rodis") { throw "installer CompanyName wrong" }
           if ($vi.ProductName -ne "Launching Reality") { throw "installer ProductName wrong" }
-          if (-not $vi.FileVersion) { throw "installer FileVersion missing" }
+          if ($vi.FileVersion -ne $version -and $vi.FileVersion -ne "$version.0") {
+            throw "installer FileVersion $($vi.FileVersion) != Cargo version $version"
+          }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          Write-Host "installer $($exe.Name) size=$($exe.Length) sha256=$hash"
+      - name: Build duration
+        if: always()
+        shell: bash
+        run: |-
+          echo "build duration: $(( $(date +%s) - start ))s (cache hit: ${{ steps.cache.outputs.cache-hit }})"
       - uses: actions/upload-artifact@v4
         with:
           name: launching-reality-windows
