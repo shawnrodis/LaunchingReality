@@ -14,13 +14,22 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+fn default_true() -> bool { true }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prefs {
+    // Missing fields fall back per-field, not all-or-nothing:
+    // a prefs.json from an older build (or a torn write that
+    // still parses) must not silently reset boot_minimized.
+    #[serde(default = "default_true")]
     pub start_with_windows: bool,
+    #[serde(default = "default_true")]
     pub boot_minimized: bool,
+    #[serde(default)]
     pub server_mode: bool,
     #[serde(default)]
     pub always_force_update: bool, // close+update+reopen running apps
+    #[serde(default)]
     pub auto_update: HashMap<String, bool>, // per repo, default true
     #[serde(default)]
     pub pinned: Vec<String>,               // repos, shown first
@@ -573,14 +582,53 @@ fn force_decision_line(name: &str, decision: &str,
             .unwrap_or_else(|| "-".into()))
 }
 
-pub fn load_prefs() -> Prefs {
-    std::fs::read_to_string(prefs_path()).ok()
-        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+/// Prefs plus where they came from, for the startup-decision
+/// log line: a boot that opens the window must say whether
+/// boot_minimized was read from disk or defaulted, and why.
+pub fn load_prefs_with_source() -> (Prefs, &'static str) {
+    match std::fs::read_to_string(prefs_path()) {
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(p) => (p, "prefs.json"),
+            Err(_) => (Prefs::default(),
+                       "prefs.json-invalid-defaults"),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            (Prefs::default(), "prefs.json-missing-defaults"),
+        Err(_) => (Prefs::default(),
+                   "prefs.json-unreadable-defaults"),
+    }
 }
+pub fn load_prefs() -> Prefs { load_prefs_with_source().0 }
 pub fn save_prefs(p: &Prefs) {
-    let _ = std::fs::create_dir_all(diag::app_dir());
-    if let Ok(s) = serde_json::to_string_pretty(p) {
-        let _ = std::fs::write(prefs_path(), s);
+    // Atomic: a torn prefs.json read at next boot parsed as
+    // defaults (or failed outright), so the saved
+    // boot_minimized could silently not be the one applied.
+    if let Err(e) = remote::write_json_atomic(&prefs_path(), p) {
+        diag::log(format!("prefs save failed: {e}"));
+    }
+}
+
+/// Effective initial visibility for this launch. An explicit
+/// flag describes THIS launch and wins: --minimized (autostart
+/// entry, self-update relaunch) hides, --window/--show (Start
+/// Menu / Desktop shortcuts) shows. With no flag the saved
+/// boot_minimized decides — before this, only the flag was
+/// consulted, so a bare-exe relaunch with no command line at
+/// all (Windows' restartable-apps sign-in relaunch, a pinned
+/// taskbar button, Task Manager's startup entry) opened a
+/// visible window whatever Settings said. Returns
+/// (start_hidden, decision source) for the startup log.
+pub fn resolve_start_hidden(args: &[String],
+                            boot_minimized: bool)
+    -> (bool, &'static str) {
+    if args.iter().any(|a| a == "--minimized") {
+        (true, "arg:--minimized")
+    } else if args.iter().any(|a| a == "--window" || a == "--show") {
+        (false, "arg:--window")
+    } else if boot_minimized {
+        (true, "pref:boot_minimized")
+    } else {
+        (false, "pref:boot_minimized-off")
     }
 }
 fn load_tracked() -> HashMap<String, Tracked> {
@@ -1494,6 +1542,37 @@ fn shortcut_target_path(link: &std::path::Path) -> Option<String> {
     }
 }
 
+/// Arguments stored in a .lnk via IShellLinkW, for read-back
+/// verification of the autostart entry. No child process.
+#[cfg(target_os = "windows")]
+fn shortcut_arguments_path(link: &std::path::Path) -> Option<String> {
+    use windows::core::{HSTRING, Interface};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let out = (|| -> windows::core::Result<String> {
+            let shell_link: IShellLinkW = CoCreateInstance(
+                &ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let persist: IPersistFile = shell_link.cast()?;
+            persist.Load(
+                &HSTRING::from(link.to_string_lossy().as_ref()),
+                STGM_READ)?;
+            let mut buf = vec![0u16; 1024];
+            shell_link.GetArguments(&mut buf)?;
+            let end = buf.iter().position(|u| *u == 0)
+                .unwrap_or(buf.len());
+            Ok(String::from_utf16_lossy(&buf[..end]))
+        })().ok();
+        if hr.is_ok() { CoUninitialize(); }
+        out
+    }
+}
+
 /// Write a .lnk via IShellLinkW. No child process.
 #[cfg(target_os = "windows")]
 fn create_shortcut(link: &std::path::Path,
@@ -1517,6 +1596,17 @@ fn create_shortcut(link: &std::path::Path,
             shell_link.SetPath(&HSTRING::from(
                 target.to_string_lossy().as_ref()))?;
             shell_link.SetArguments(&HSTRING::from(args))?;
+            // Show command matches the intent, so the shell
+            // itself never presents a boot launch normally:
+            // SW_SHOWMINNOACTIVE for --minimized entries,
+            // SW_SHOWNORMAL for everything else.
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SW_SHOWNORMAL, SW_SHOWMINNOACTIVE,
+            };
+            let _ = shell_link.SetShowCmd(
+                if args == "--minimized" {
+                    SW_SHOWMINNOACTIVE
+                } else { SW_SHOWNORMAL });
             if let Some(dir) = target.parent() {
                 let _ = shell_link.SetWorkingDirectory(
                     &HSTRING::from(dir.to_string_lossy().as_ref()));
@@ -4404,8 +4494,12 @@ pub fn add_desktop_shortcut(app: &AppInfo) -> Result<(), String> {
         let desktop = dirs::desktop_dir()
             .ok_or("no Desktop folder")?;
         let link = desktop.join(format!("{}.lnk", app.name));
+        // A manual shortcut for this launcher asks for the
+        // window explicitly; a bare launch now follows the
+        // boot-minimized pref instead.
         create_shortcut(&link,
-                        &PathBuf::from(&app.exe_path), "")?;
+                        &PathBuf::from(&app.exe_path),
+                        if app.is_self() { "--window" } else { "" })?;
         if link.exists() { Ok(()) }
         else { Err("shortcut creation failed".into()) }
     }
@@ -4490,14 +4584,33 @@ fn windows_autostart(prefs: &Prefs, exe: &std::path::Path) {
             existed && !target.is_empty()
                 && !PathBuf::from(&target).exists()));
     }
-    match create_shortcut(&lnk, exe,
-        if prefs.boot_minimized { "--minimized" } else { "" }) {
-        Ok(()) => { diag::log_transition("autostart-state",
-            format!("autostart: on, Startup shortcut present={} \
-                     target={} run_value_present={run_present}",
-                    lnk.exists(),
-                    diag::sanitize_spawn_arg(
-                        &exe.to_string_lossy()))); }
+    let want_args =
+        if prefs.boot_minimized { "--minimized" } else { "" };
+    match create_shortcut(&lnk, exe, want_args) {
+        Ok(()) => {
+            // Read the entry back: the next boot launches
+            // whatever is actually stored here, so a write
+            // that landed without its arguments must be
+            // named in the log, not discovered at sign-in.
+            let stored = shortcut_arguments_path(&lnk)
+                .unwrap_or_else(|| "<unreadable>".into());
+            if stored != want_args {
+                diag::log(format!(
+                    "autostart: Startup shortcut arguments \
+                     mismatch stored=\"{stored}\" \
+                     want=\"{want_args}\" \
+                     boot_minimized={}",
+                    prefs.boot_minimized));
+            }
+            diag::log_transition("autostart-state",
+                format!("autostart: on, Startup shortcut \
+                         present={} args=\"{stored}\" \
+                         boot_minimized={} target={} \
+                         run_value_present={run_present}",
+                        lnk.exists(), prefs.boot_minimized,
+                        diag::sanitize_spawn_arg(
+                            &exe.to_string_lossy())));
+        }
         Err(e) => diag::log(format!(
             "autostart: Startup shortcut write failed: {e}")),
     }
@@ -4542,9 +4655,13 @@ pub fn reconcile_autostart(prefs: &Prefs) {
             let _ = std::fs::remove_file(&plist);
         }
         diag::log_transition("autostart-state", format!(
-            "autostart: {} LaunchAgent present={}",
+            "autostart: {} LaunchAgent present={} \
+             boot_minimized={} args=\"{}\"",
             if prefs.start_with_windows { "on" } else { "off" },
-            plist.exists()));
+            plist.exists(), prefs.boot_minimized,
+            if prefs.start_with_windows && prefs.boot_minimized {
+                "--minimized"
+            } else { "" }));
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     { let _ = (prefs, exe); }
@@ -8339,6 +8456,36 @@ mod tests {
             r#"{"start_with_windows":true,"boot_minimized":true,
                 "server_mode":false,"auto_update":{}}"#).unwrap();
         assert!(!old.always_force_update);
+        // Missing fields default per-field: boot_minimized
+        // stays on instead of the whole file being rejected.
+        let sparse: Prefs =
+            serde_json::from_str(r#"{"server_mode":true}"#).unwrap();
+        assert!(sparse.start_with_windows);
+        assert!(sparse.boot_minimized);
+        assert!(sparse.server_mode);
+    }
+    #[test]
+    fn start_hidden_resolution() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        // Autostart flag hides regardless of the pref.
+        assert_eq!(resolve_start_hidden(&a(&["--minimized"]), false),
+                   (true, "arg:--minimized"));
+        // Manual shortcut flag shows regardless of the pref.
+        assert_eq!(resolve_start_hidden(&a(&["--window"]), true),
+                   (false, "arg:--window"));
+        // Bare launch (restartable-apps relaunch, pinned
+        // button): the saved pref decides. This is the
+        // 2026-12-31 boot bug shape.
+        assert_eq!(resolve_start_hidden(&a(&[]), true),
+                   (true, "pref:boot_minimized"));
+        assert_eq!(resolve_start_hidden(&a(&[]), false),
+                   (false, "pref:boot_minimized-off"));
+        // Both flags: minimized wins, the conservative read.
+        assert_eq!(
+            resolve_start_hidden(&a(&["--window", "--minimized"]),
+                                 false),
+            (true, "arg:--minimized"));
     }
 #[test]
     fn apply_update_args_roundtrip() {

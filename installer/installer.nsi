@@ -85,10 +85,18 @@ Section "Launching Reality"
   ; reads as a RAT to Defender (quarantined 2026-12-28).
   ; Remove the old Run value on upgrade.
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LaunchingReality"
-  CreateShortcut "$SMSTARTUP\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "--minimized" "$INSTDIR\LaunchingReality-icon.ico"
+  ; Keep an existing Startup entry as the app last wrote it
+  ; (it carries the user's boot-minimized choice); only a
+  ; fresh install gets the default minimized entry. The app
+  ; reconciles it against Settings on every launch anyway.
+  IfFileExists "$SMSTARTUP\Launching Reality.lnk" startup_done 0
+    CreateShortcut "$SMSTARTUP\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "--minimized" "$INSTDIR\LaunchingReality-icon.ico"
+  startup_done:
   CreateDirectory "$SMPROGRAMS\Launching Reality"
-  CreateShortcut "$SMPROGRAMS\Launching Reality\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "" "$INSTDIR\LaunchingReality-icon.ico"
-  CreateShortcut "$DESKTOP\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "" "$INSTDIR\LaunchingReality-icon.ico"
+  ; Manual shortcuts ask for the window explicitly: a bare
+  ; launch follows the boot-minimized setting instead.
+  CreateShortcut "$SMPROGRAMS\Launching Reality\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "--window" "$INSTDIR\LaunchingReality-icon.ico"
+  CreateShortcut "$DESKTOP\Launching Reality.lnk" "$INSTDIR\LaunchingReality.exe" "--window" "$INSTDIR\LaunchingReality-icon.ico"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 SectionEnd
 

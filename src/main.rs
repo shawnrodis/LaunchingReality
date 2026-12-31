@@ -26,7 +26,7 @@ const BORDER: egui::Color32 = egui::Color32::from_rgb(0x1e, 0x2a, 0x3d);
 // never run a frame, so the tray thread also shows the window
 // directly through the OS) ----
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum TrayAction { Show, Check, ToggleServer, Quit }
+enum TrayAction { Show(&'static str), Check, ToggleServer, Quit }
 static TRAY_QUEUE: Mutex<Vec<TrayAction>> = Mutex::new(Vec::new());
 // Tray actions that must work while the window is hidden are
 // handled in the dispatch thread against these, instead of
@@ -47,7 +47,7 @@ fn dispatch_tray(a: TrayAction) {
     match a {
         // Only Open shows the window. Toggle/Check/Quit act in
         // place, hidden or not, exactly once per click.
-        TrayAction::Show => {
+        TrayAction::Show(_) => {
             if let Ok(mut q) = TRAY_QUEUE.lock() { q.push(a); }
             #[cfg(target_os = "windows")]
             win32_show_main();
@@ -151,6 +151,15 @@ struct App {
     action_states: HashMap<String, engine::ActionState>,
     quitting: bool,
     hidden: bool,
+    // Startup-visibility proof: when this process started,
+    // whether the first legitimate show has been logged yet
+    // (reason + timestamp), last frame's focus (a focus gain
+    // while hidden with no show request is a spurious show),
+    // and how many of those were re-hidden.
+    started_at: std::time::Instant,
+    first_show_logged: bool,
+    prev_focused: bool,
+    spurious_rehides: u32,
     // repo -> (raw icon mtime, thumbnail px, texture).
     // None texture = known missing/corrupt at that mtime,
     // so a bad icon isn't re-decoded every frame.
@@ -439,7 +448,10 @@ fn icon_button(ui: &mut egui::Ui, kind: &str, hover: &str)
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool,
+           prefs: engine::Prefs, prefs_source: &'static str,
+           started_at: std::time::Instant)
+        -> Self {
         diag::init();
         // GPU adapter the renderer actually picked (wgpu): name +
         // backend + driver, the trio behind "flashes/stutters on
@@ -474,12 +486,15 @@ impl App {
         if let Ok(mut slot) = WAKE_CTX.lock() {
             *slot = Some(cc.egui_ctx.clone());
         }
-        let prefs = engine::load_prefs();
         diag::log(format!(
-            "prefs: start_with_windows={} boot_minimized={} server_mode={} always_force_update={} diagnostics={}",
+            "prefs: source={prefs_source} start_with_windows={} boot_minimized={} server_mode={} always_force_update={} diagnostics={}",
             prefs.start_with_windows, prefs.boot_minimized,
             prefs.server_mode, prefs.always_force_update,
             diag::enabled()));
+        if !start_hidden {
+            diag::log(
+                "first show: reason=initial-window at startup");
+        }
         engine::reconcile_autostart(&prefs);
         diag::log("autostart registration reconciled");
         let shared: SharedState = Arc::new(Mutex::new(Shared {
@@ -511,6 +526,9 @@ impl App {
             press_at: HashMap::new(),
             action_states: HashMap::new(),
             quitting: false, hidden: start_hidden,
+            started_at,
+            first_show_logged: !start_hidden,
+            prev_focused: false, spurious_rehides: 0,
             textures: HashMap::new(), icon_stat_at: None,
             icon_cache_hits: 0, icon_cache_misses: 0,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
@@ -526,6 +544,19 @@ impl App {
             _tray: tray,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             tray_server_item,
+        }
+    }
+
+    /// First legitimate show of a hidden start: reason and
+    /// how long after startup, once. The log line's own
+    /// epoch prefix is the timestamp.
+    fn note_first_show(&mut self, reason: &str) {
+        if !self.first_show_logged {
+            self.first_show_logged = true;
+            diag::log(format!(
+                "first show: reason={reason} \
+                 after_start={:.1}s",
+                self.started_at.elapsed().as_secs_f32()));
         }
     }
 
@@ -750,13 +781,13 @@ fn build_tray(server_mode: bool)
                         && *button_state == MouseButtonState::Up,
                 _ => false,
             };
-            if show { dispatch_tray(TrayAction::Show); }
+            if show { dispatch_tray(TrayAction::Show("tray-icon")); }
         }
     });
     std::thread::spawn(move || {
         let rx = tray_icon::menu::MenuEvent::receiver();
         while let Ok(ev) = rx.recv() {
-            let a = if ev.id() == &open_id { Some(TrayAction::Show) }
+            let a = if ev.id() == &open_id { Some(TrayAction::Show("tray-menu")) }
                 else if ev.id() == &check_id { Some(TrayAction::Check) }
                 else if ev.id() == &server_id {
                     Some(TrayAction::ToggleServer)
@@ -907,11 +938,17 @@ impl eframe::App for App {
                  v.close_requested())
             });
             if self.last_viewport != Some(vp) {
-                if self.last_viewport.is_some() {
-                    diag::log(format!(
-                        "viewport: focused={} maximized={} minimized={} close_requested={} hidden={}",
-                        vp.0, vp.1, vp.2, vp.3, self.hidden));
-                }
+                // First frame included: a hidden start that
+                // nevertheless came up focused must be
+                // visible in the log, not suppressed as the
+                // initial state.
+                diag::log(format!(
+                    "viewport{}: focused={} maximized={} minimized={} close_requested={} hidden={} after_start={:.1}s",
+                    if self.last_viewport.is_none() {
+                        " (first frame)"
+                    } else { "" },
+                    vp.0, vp.1, vp.2, vp.3, self.hidden,
+                    self.started_at.elapsed().as_secs_f32()));
                 self.last_viewport = Some(vp);
             }
         }
@@ -933,7 +970,8 @@ impl eframe::App for App {
             .map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
         for a in actions {
             match a {
-                TrayAction::Show => {
+                TrayAction::Show(source) => {
+                    self.note_first_show(source);
                     self.hidden = false;
                     if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -979,10 +1017,38 @@ impl eframe::App for App {
             if let Ok(mut s) = self.shared.lock() { s.window_hidden = true; }
             diag::log("window hidden to tray (engine keeps updating)");
         }
-        if ctx.input(|i| i.focused) {
+        // Focus bookkeeping. A legitimate show (tray,
+        // second launch) clears `hidden` above before this
+        // runs, so a focus GAIN while still hidden means the
+        // OS presented the window on its own — the boot
+        // race. Re-hide instead of adopting it as shown
+        // (the old code flipped hidden=false here, so a
+        // spurious show stuck). Focus already held from the
+        // previous frame (close-to-tray snapshot) is not a
+        // gain and does not trigger this.
+        let focused = ctx.input(|i| i.focused);
+        // Windows only: on Mac a Dock-click reopen legitimately
+        // focuses the hidden window and must not be fought.
+        if cfg!(target_os = "windows")
+            && focused && !self.prev_focused && self.hidden {
+            self.spurious_rehides += 1;
+            diag::log(format!(
+                "spurious show re-hidden: focus gained while \
+                 hidden, no show request (count={}, \
+                 after_start={:.1}s)",
+                self.spurious_rehides,
+                self.started_at.elapsed().as_secs_f32()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if focused && self.hidden
+            && !cfg!(target_os = "windows") {
+            // Mac reopen: adopt the OS-presented window.
+            self.note_first_show("os-reopen");
             self.hidden = false;
             if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
+        } else if focused && !self.hidden {
+            if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
         }
+        self.prev_focused = focused;
         // Ctrl+K search. From the settings page it returns to
         // the apps first, since search lives there.
         if ctx.input(|i| i.modifiers.command
@@ -3366,43 +3432,56 @@ fn title_font_id(ctx: &egui::Context) -> egui::FontId {
 }
 
 // ---- single instance (Windows): a second launch shows the
-// running copy instead of starting another tray icon ----
+// running copy instead of starting another tray icon — but
+// only when that launch actually wants the window. At sign-in
+// the Startup shortcut (--minimized) and Windows' bare-exe
+// restartable-apps relaunch can both fire; whichever came
+// second used to signal Show unconditionally and pop the
+// window open on boot.
 #[cfg(target_os = "windows")]
-fn single_instance() -> bool {
+fn single_instance(show_intent: bool) -> bool {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, OpenEventW, SetEvent,
-        WaitForSingleObject, EVENT_MODIFY_STATE,
+        CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
     };
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
     unsafe {
+        // Event before mutex: whichever process wins the
+        // mutex has necessarily created the event already,
+        // so a secondary can always signal it (CreateEventW
+        // opens the existing one). The old order raced —
+        // a fast second launch found no event to open.
+        let event_name = wide("LaunchingReality.ShowWindow");
+        let ev = CreateEventW(std::ptr::null(), 0, 0,
+                              event_name.as_ptr());
         let mutex_name = wide("LaunchingReality.SingleInstance");
         let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let event_name = wide("LaunchingReality.ShowWindow");
-            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
-            if !ev.is_null() {
-                SetEvent(ev);
-                CloseHandle(ev);
-            }
             diag::init();
-            diag::log("second launch: signalled running copy, exiting");
+            if show_intent {
+                if !ev.is_null() { SetEvent(ev); }
+                diag::log("second launch: signalled running copy \
+                           to show, exiting");
+            } else {
+                diag::log("second launch: hidden intent, running \
+                           copy left hidden, exiting");
+            }
+            if !ev.is_null() { CloseHandle(ev); }
+            if !mutex.is_null() { CloseHandle(mutex); }
             return false;
         }
-        // Leak the mutex handle on purpose: held for process life.
+        // Leak both handles on purpose: held for process life.
         let _ = mutex;
-        let event_name = wide("LaunchingReality.ShowWindow");
-        let ev = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
         let ev_addr = ev as usize;
         std::thread::spawn(move || {
             let ev = ev_addr as *mut core::ffi::c_void;
             loop {
                 if WaitForSingleObject(ev, u32::MAX) == WAIT_OBJECT_0 {
-                    dispatch_tray(TrayAction::Show);
+                    dispatch_tray(TrayAction::Show("second-launch"));
                 } else { break; }
             }
         });
@@ -3410,7 +3489,7 @@ fn single_instance() -> bool {
     }
 }
 #[cfg(not(target_os = "windows"))]
-fn single_instance() -> bool { true }
+fn single_instance(_show_intent: bool) -> bool { true }
 
 fn main() -> eframe::Result<()> {
     // Self-update helper mode first: no GUI, no single-instance
@@ -3425,10 +3504,28 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     diag::install_crash_hook();
-    if !single_instance() { return Ok(()); }
     let started = std::time::Instant::now();
-    let start_hidden = std::env::args().any(|a| a == "--minimized");
-    diag::init();
+    // Startup visibility decision, before the viewport and
+    // before single-instance: explicit flag wins, otherwise
+    // the saved boot_minimized decides (a bare sign-in
+    // relaunch carries no flag). Logged in full so a boot
+    // that opens the window names its own cause.
+    let args: Vec<String> = std::env::args().collect();
+    let (prefs, prefs_source) = engine::load_prefs_with_source();
+    let (start_hidden, decision_source) =
+        engine::resolve_start_hidden(&args, prefs.boot_minimized);
+    diag::log(format!(
+        "startup decision: args=[{}] setting_source={prefs_source} \
+         boot_minimized={} start_with_windows={} \
+         decision={decision_source} initial_hidden={start_hidden} \
+         viewport_visible={} first_show={}",
+        args.iter().skip(1)
+            .map(|a| diag::sanitize_spawn_arg(a))
+            .collect::<Vec<_>>().join(" "),
+        prefs.boot_minimized, prefs.start_with_windows,
+        !start_hidden,
+        if start_hidden { "pending" } else { "initial-window" }));
+    if !single_instance(!start_hidden) { return Ok(()); }
     diag::log(format!(
         "session start: Launching Reality {} build={} os={} arch={} elevated={} hidden={} pid={} boot={}",
         catalog::VERSION, diag::BUILD_STAMP,
@@ -3474,7 +3571,8 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     let result = eframe::run_native("Launching Reality", options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, start_hidden)))));
+        Box::new(move |cc| Ok(Box::new(
+            App::new(cc, start_hidden, prefs, prefs_source, started)))));
     if let Err(e) = &result {
         diag::log(format!("startup: window/runtime failed error={e}"));
     }
