@@ -1814,10 +1814,14 @@ fn self_report_log_paths(app: &AppInfo) -> Vec<PathBuf> {
 }
 
 /// Pure path decision. On macOS the only self-report
-/// logs read are Application Support ones (Homestead,
-/// Mastering Reality, Leveling Reality); Documents is
+/// logs read are Application Support ones; Documents is
 /// never constructed, let alone opened — opening it
 /// TCC-prompts on every refresh. Off-Mac unchanged.
+/// Every app with a known log name gets its Application
+/// Support folders tried (display name and repo): File
+/// Namer AI was excluded here, so its Mac self-report was
+/// never read and an externally updated copy read
+/// Unknown at the latest version (field 2026-12-30).
 fn self_report_log_paths_for(app: &AppInfo, is_macos: bool,
                              data_dir: Option<&std::path::Path>,
                              documents: Option<&std::path::Path>)
@@ -1840,9 +1844,9 @@ fn self_report_log_paths_for(app: &AppInfo, is_macos: bool,
     if is_macos {
         // data_dir is ~/Library/Application Support.
         if let (Some(name), Some(support)) = (log_name, data_dir) {
-            if matches!(app.repo.as_str(),
-                "LevelingReality" | "MasteringReality") {
-                out.push(support.join(&app.name).join(name));
+            out.push(support.join(&app.name).join(name));
+            if app.repo != app.name {
+                out.push(support.join(&app.repo).join(name));
             }
         }
     } else if let (Some(name), Some(docs)) =
@@ -1926,13 +1930,157 @@ fn plist_version_bytes(bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// Existing files with these exact names under the app-data
+/// root, its immediate subfolders, and (off-Mac, where
+/// Flutter uses <company>/<product>) one level deeper.
+/// Flutter's macOS support folder is the bundle id, which
+/// is not guessable from the repo name; scanning immediate
+/// subfolders for a distinctive file name finds it without
+/// naming it. Application Support / Roaming only — never
+/// Documents, so no TCC prompt on Mac.
+fn app_support_files(file_names: &[&str]) -> Vec<PathBuf> {
+    // One scan per name set per minute: assess runs every
+    // pass for every app, the folder set rarely changes.
+    static CACHE: std::sync::Mutex<Option<(
+        std::time::Instant, String, Vec<PathBuf>)>> =
+        std::sync::Mutex::new(None);
+    let key = file_names.join(",");
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((when, k, files)) = cache.as_ref() {
+            if *k == key && when.elapsed().as_secs() < 60 {
+                return files.clone();
+            }
+        }
+    }
+    let found = app_support_files_uncached(file_names);
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((std::time::Instant::now(), key,
+                       found.clone()));
+    }
+    found
+}
+
+fn app_support_files_uncached(file_names: &[&str])
+    -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Some(root) = dirs::data_dir() else { return out };
+    let mut dirs = vec![root.clone()];
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for e in entries.flatten().take(512) {
+            if e.path().is_dir() { dirs.push(e.path()); }
+        }
+    }
+    if !cfg!(target_os = "macos") {
+        let first: Vec<PathBuf> = dirs.clone();
+        for d in first.iter().skip(1) {
+            if let Ok(entries) = std::fs::read_dir(d) {
+                for e in entries.flatten().take(128) {
+                    if e.path().is_dir() { dirs.push(e.path()); }
+                }
+            }
+        }
+    }
+    for d in dirs {
+        for name in file_names {
+            let f = d.join(name);
+            if f.is_file() && !out.contains(&f) { out.push(f); }
+        }
+    }
+    out
+}
+
+/// What an app's own installed-fingerprint marker proves
+/// about the latest asset.
+#[derive(Debug, PartialEq)]
+enum MarkerVerdict {
+    Current,
+    /// Marker names a different build of this same asset
+    /// (same asset name, different fingerprint): a
+    /// same-version patch is genuinely owed.
+    Owed(String),
+    /// No marker, or it names another version's asset
+    /// (stale until the app next runs): proves nothing.
+    None,
+}
+
+/// Pure marker comparison. The marker fingerprint format
+/// is the fleet format: name|size|updated_at|digest.
+fn marker_fingerprint_verdict(marker_fp: &str,
+                              asset: &Asset) -> MarkerVerdict {
+    let marker_fp = marker_fp.trim();
+    if marker_fp.is_empty() { return MarkerVerdict::None; }
+    if marker_fp == asset.fingerprint() {
+        return MarkerVerdict::Current;
+    }
+    if marker_fp.starts_with(&format!("{}|", asset.name)) {
+        return MarkerVerdict::Owed(marker_fp.to_string());
+    }
+    MarkerVerdict::None
+}
+
+/// File Namer AI records the fingerprint it installed in
+/// filenamer_update_state.json (installedFingerprint) in
+/// its app-support folder, and promotes
+/// filenamer_update_installed.txt when its own bundle
+/// swap lands. Either naming the latest asset is proof
+/// current even when this launcher never recorded the
+/// install (field 2026-12-30: updated by its own updater
+/// to the latest patched DMG, tile still Unknown).
+fn app_marker_verdict(app: &AppInfo,
+                      asset: &Asset) -> MarkerVerdict {
+    if app.repo != "FileNamerAI" { return MarkerVerdict::None; }
+    let mut owed = MarkerVerdict::None;
+    for path in app_support_files(&[
+        "filenamer_update_state.json",
+        "filenamer_update_installed.txt"]) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue };
+        let marker_fp = if path.extension()
+            .map(|e| e == "json").unwrap_or(false) {
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("installedFingerprint")
+                    .and_then(|f| f.as_str())
+                    .map(|f| f.to_string()))
+                .unwrap_or_default()
+        } else {
+            text.trim().to_string()
+        };
+        match marker_fingerprint_verdict(&marker_fp, asset) {
+            MarkerVerdict::Current => return MarkerVerdict::Current,
+            // The installed.txt marker is transient (a
+            // pending promotion); only the state file's
+            // mismatch is owed evidence.
+            MarkerVerdict::Owed(fp) if path.extension()
+                .map(|e| e == "json").unwrap_or(false) => {
+                owed = MarkerVerdict::Owed(fp);
+            }
+            _ => {}
+        }
+    }
+    owed
+}
+
 /// Latest fleet status line from the app's diagnostics log
 /// tail, if it proves the installed copy is this asset.
 /// Only the newest fleet line counts: an older up-to-date
 /// line must not override a newer owed report.
 fn self_reported_current(app: &AppInfo, asset: &Asset) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    for path in self_report_log_paths(app) {
+    let mut paths = self_report_log_paths(app);
+    // Distinctive log names are also discovered under the
+    // app-data root (bundle-id support folders on Mac).
+    let distinctive: Vec<&str> = paths.iter()
+        .filter_map(|p| p.file_name()
+            .and_then(|n| n.to_str()))
+        .filter(|n| *n != "diagnostics.log")
+        .collect();
+    if !distinctive.is_empty() {
+        for f in app_support_files(&distinctive) {
+            if !paths.contains(&f) { paths.push(f); }
+        }
+    }
+    for path in paths {
         let Ok(mut f) = std::fs::File::open(&path) else {
             continue };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1948,44 +2096,111 @@ fn self_reported_current(app: &AppInfo, asset: &Asset) -> bool {
     false
 }
 
+/// Where a Mac DMG bundle lands. An already-installed
+/// bundle is replaced in place (~/Applications included);
+/// self replaces the running bundle. Always writing
+/// /Applications left a second copy and relaunched the
+/// old running bundle when the app lived elsewhere, so
+/// the update never landed. Pure.
+fn mac_install_dest(bundle_file_name: &str,
+                    installed_path: &str,
+                    is_self: bool,
+                    current_exe: &std::path::Path) -> PathBuf {
+    if is_self {
+        let mut dir = current_exe.parent();
+        while let Some(d) = dir {
+            if d.extension().map(|e| e == "app")
+                .unwrap_or(false) {
+                return d.to_path_buf();
+            }
+            dir = d.parent();
+        }
+    } else if installed_path.ends_with(".app") {
+        return PathBuf::from(installed_path);
+    }
+    PathBuf::from("/Applications").join(bundle_file_name)
+}
+
 /// Epoch when an auto-force cooldown ends: failure time
 /// plus one hour, never in the past. Pure.
 fn cooling_until_epoch(now: u64, elapsed_secs: u64) -> u64 {
     now + 3600u64.saturating_sub(elapsed_secs)
 }
 
-/// Decide update_needed honestly. Same-version patches are
-/// caught by fingerprint. What used to baseline silently —
-/// first sighting, unknown installed version, exe newer
-/// than the asset — masked real patches: an old installer
-/// run after a patch published has a newer exe mtime than
-/// the asset, and a first-seen copy can be any patch of
-/// that version. None of those prove the installed copy is
-/// the latest asset, so they read owed/unknown and one
-/// verified reinstall establishes the fingerprint, after
-/// which same-version swaps are caught exactly.
+/// True when the running build predates the latest asset
+/// by more than the build-to-upload window: a same-version
+/// patch was published after this build was made, so the
+/// patch is owed even with no recorded fingerprint. Pure.
+fn self_patch_owed(build_stamp_epoch: u64,
+                   asset_epoch: u64) -> bool {
+    build_stamp_epoch > 0
+        && asset_epoch > build_stamp_epoch + 3600
+}
+
+/// Decide update_needed / update_unknown, and log the
+/// verdict with its reason on every change (transition
+/// only): installed, latest, fingerprint state, asset
+/// matched, reason — so a field log explains an Unknown
+/// or Current tile without guessing.
+///
+/// Same-version patches are caught by fingerprint: a
+/// recorded fingerprint (ours at a verified install, or
+/// the app's own marker) that differs from the latest
+/// asset is owed. Equal version with no fingerprint
+/// evidence either way reads Current and baselines the
+/// latest fingerprint as first-seen (at_install=false),
+/// so the next same-version swap is caught exactly;
+/// reading Unknown forever for an externally updated
+/// copy at the latest version was the field complaint
+/// (File Namer AI on Mac, 2026-12-30). Unknown installed
+/// version and newer-than-catalog still read Unknown.
 fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
-    assess_inner(app, tracked);
+    let (reason, fp_state) = assess_inner(app, tracked);
     // Tile timestamps, filled on every pass so a just-landed
     // install shows its time after the post-install re-detect.
     fill_last_updated(app, &last_updated_cached());
     app.patch_epoch = if app.installed {
         patch_epoch_from(tracked.get(&app.repo), &app.exe_path)
     } else { 0 };
+    let verdict = if !app.installed {
+        "not-installed"
+    } else if app.platform_asset().is_none() {
+        "no-platform-asset"
+    } else if app.update_needed {
+        "owed"
+    } else if app.update_unknown {
+        "unknown"
+    } else {
+        "current"
+    };
+    diag::log_transition(
+        &format!("verdict-{}", app.repo), format!(
+        "verdict {}: installed={} installed_version={} \
+         latest={} verdict={verdict} \
+         fingerprint_state={fp_state} asset={} reason={reason}",
+        app.repo, app.installed,
+        if app.installed_version.is_empty() { "unknown" }
+            else { &app.installed_version },
+        if app.version.is_empty() { "unknown" }
+            else { &app.version },
+        app.platform_asset().map(|a| a.name.as_str())
+            .unwrap_or("none")));
 }
 
+/// Returns (reason, fingerprint_state) for the verdict log.
 fn assess_inner(app: &mut AppInfo,
-                tracked: &mut HashMap<String, Tracked>) {
+                tracked: &mut HashMap<String, Tracked>)
+    -> (&'static str, &'static str) {
     app.update_needed = false;
     app.update_unknown = false;
     let Some(asset) = app.platform_asset().cloned() else {
-        return };
+        return ("no-platform-asset", "none") };
     if !app.installed {
-        return;
+        return ("not-installed", "none");
     }
     if app.version.is_empty() {
         app.update_unknown = true;
-        return;
+        return ("no-latest-version", "none");
     }
     let fp = asset.fingerprint();
     let tracked_match = tracked.get(&app.repo)
@@ -2001,85 +2216,171 @@ fn assess_inner(app: &mut AppInfo,
         if app.installed_version != app.version {
             diag::log_transition(
                 &format!("assess-landed-{}", app.repo), format!(
-                "assess {}: landed fingerprint matches latest                  v{} (detected version {:?} lags), current",
+                "assess {}: landed fingerprint matches latest \
+                 v{} (detected version {:?} lags), current",
                 app.name, app.version, app.installed_version));
             app.installed_version = app.version.clone();
         }
-        return;
+        return ("landed-fingerprint-match", "match");
     }
     // External install reconciliation: the app's own updater
     // (Mac DMG swap) or a manual install landed this exact
-    // asset without us, and the app self-reports up-to-date
-    // on its fingerprint. Baseline it as a landed install
-    // and drop any force/attempt backoff recorded against
-    // the false-owed state, instead of deferring/cooling
-    // down on an update that is not owed.
+    // asset without us. The app's marker / self-report
+    // naming the latest fingerprint is proof current;
+    // a marker naming a different build of the same asset
+    // is proof a patch is owed. Baseline current as a
+    // landed install and drop any force/attempt backoff
+    // recorded against the false-owed state.
     if !tracked_match
         && (app.installed_version.is_empty()
-            || app.installed_version == app.version)
-        && self_reported_current(app, &asset) {
-        diag::log_transition(
-            &format!("assess-self-report-{}", app.repo), format!(
-            "assess {}: self-reported up-to-date on latest              fingerprint {} (external install), baselining",
-            app.name, diag::fingerprint_short(&fp)));
-        tracked.insert(app.repo.clone(), Tracked {
-            version: app.version.clone(),
-            fingerprint: fp.clone(),
-            at_install: true,
-        });
-        app.installed_version = app.version.clone();
-        clear_force_backoff(&app.repo);
-        clear_install_attempt(&app.repo);
-        return;
+            || app.installed_version == app.version) {
+        match app_marker_verdict(app, &asset) {
+            MarkerVerdict::Current => {
+                diag::log_transition(
+                    &format!("assess-marker-{}", app.repo),
+                    format!(
+                    "assess {}: app marker matches latest \
+                     fingerprint {} (external install), \
+                     baselining current",
+                    app.name, diag::fingerprint_short(&fp)));
+                tracked.insert(app.repo.clone(), Tracked {
+                    version: app.version.clone(),
+                    fingerprint: fp.clone(),
+                    at_install: true,
+                });
+                app.installed_version = app.version.clone();
+                clear_force_backoff(&app.repo);
+                clear_install_attempt(&app.repo);
+                return ("marker-fingerprint-match",
+                        "marker-match");
+            }
+            MarkerVerdict::Owed(marker_fp) => {
+                app.update_needed = true;
+                diag::log_transition(
+                    &format!("assess-marker-{}", app.repo),
+                    format!(
+                    "assess {}: app marker fingerprint {} \
+                     differs from latest {}, patch owed",
+                    app.name,
+                    diag::fingerprint_short(&marker_fp),
+                    diag::fingerprint_short(&fp)));
+                return ("marker-fingerprint-mismatch",
+                        "marker-mismatch");
+            }
+            MarkerVerdict::None => {}
+        }
+        if self_reported_current(app, &asset) {
+            diag::log_transition(
+                &format!("assess-self-report-{}", app.repo),
+                format!(
+                "assess {}: self-reported up-to-date on latest \
+                 fingerprint {} (external install), baselining",
+                app.name, diag::fingerprint_short(&fp)));
+            tracked.insert(app.repo.clone(), Tracked {
+                version: app.version.clone(),
+                fingerprint: fp.clone(),
+                at_install: true,
+            });
+            app.installed_version = app.version.clone();
+            clear_force_backoff(&app.repo);
+            clear_install_attempt(&app.repo);
+            return ("self-report-fingerprint-match",
+                    "self-report-match");
+        }
     }
     if app.is_self() {
         let cur = catalog::version_tuple(catalog::VERSION);
         let new = catalog::version_tuple(&app.version);
         if new > cur {
             app.update_needed = true;
-        } else if new < cur {
+            return ("newer-version", "none");
+        }
+        if new < cur {
             // Catalog older than the running build: unknown,
             // never a downgrade.
             app.update_unknown = true;
-        } else if !tracked_match {
-            // Known fingerprint mismatch is owed; no record
-            // at all is unknown (explicit update resolves
-            // it, scheduled passes do not reinstall the
-            // whole fleet on first sighting).
-            app.update_needed = tracked.get(&app.repo)
-                .map(|t| t.version == app.version)
-                .unwrap_or(false);
-            app.update_unknown = !app.update_needed;
+            return ("installed-newer-than-catalog", "none");
         }
-        return;
+        if tracked_match {
+            return ("fingerprint-match", "match");
+        }
+        if tracked.get(&app.repo)
+            .map(|t| t.version == app.version)
+            .unwrap_or(false) {
+            // Recorded fingerprint differs: patch owed.
+            app.update_needed = true;
+            return ("fingerprint-mismatch", "mismatch");
+        }
+        // No recorded fingerprint for this version. The
+        // running build stamp decides: an asset published
+        // well after this build was made is a patch this
+        // copy predates (owed — scheduled passes skip
+        // Unknown, so reading Unknown here stranded Mac
+        // self-updates, field 2026-12-30). Otherwise
+        // current, baselined first-seen so the next swap
+        // is caught.
+        let stamp = diag::BUILD_STAMP.parse::<u64>()
+            .unwrap_or(0);
+        let asset_epoch = parse_rfc3339(&asset.updated_at)
+            .filter(|e| *e > 0).unwrap_or(0) as u64;
+        if self_patch_owed(stamp, asset_epoch) {
+            app.update_needed = true;
+            return ("self-build-predates-asset", "none");
+        }
+        tracked.insert(app.repo.clone(), Tracked {
+            version: app.version.clone(),
+            fingerprint: fp.clone(),
+            at_install: false,
+        });
+        return ("equal-version-fingerprint-unknown-baselined",
+                "none");
     }
     if !app.installed_version.is_empty() {
         let cur = catalog::version_tuple(&app.installed_version);
         let new = catalog::version_tuple(&app.version);
         if new > cur {
             app.update_needed = true;
-        } else if new < cur {
+            return ("newer-version", "none");
+        }
+        if new < cur {
             app.update_unknown = true;
-        } else if !tracked_match {
-            // Same version, fingerprint differs or was never
-            // recorded: a patch is owed or unprovable. The
-            // exe being newer than the asset proves nothing
+            return ("installed-newer-than-catalog", "none");
+        }
+        if tracked_match {
+            return ("fingerprint-match", "match");
+        }
+        if tracked.get(&app.repo)
+            .map(|t| t.version == app.version)
+            .unwrap_or(false) {
+            // Same version, recorded fingerprint differs:
+            // a known same-version patch is owed. The exe
+            // being newer than the asset proves nothing
             // about which patch it is.
-            app.update_needed = tracked.get(&app.repo)
-                .map(|t| t.version == app.version)
-                .unwrap_or(false);
-            app.update_unknown = !app.update_needed;
+            app.update_needed = true;
             diag::log_transition(
                 &format!("assess-{}", app.repo), format!(
-                "assess {}: same version {} but fingerprint {}                  (tracked {}), update owed",
+                "assess {}: same version {} but fingerprint {} \
+                 (tracked {}), update owed",
                 app.name, app.version,
                 diag::fingerprint_short(&fp),
                 tracked.get(&app.repo)
                     .map(|t| diag::fingerprint_short(
                         &t.fingerprint))
                     .unwrap_or_else(|| "none recorded".into())));
+            return ("fingerprint-mismatch", "mismatch");
         }
-        return;
+        // Equal version, fingerprint never recorded and no
+        // marker/self-report evidence of a newer patch:
+        // current. Baseline the latest fingerprint as
+        // first-seen so a later same-version swap reads
+        // owed instead of unknown forever.
+        tracked.insert(app.repo.clone(), Tracked {
+            version: app.version.clone(),
+            fingerprint: fp.clone(),
+            at_install: false,
+        });
+        return ("equal-version-fingerprint-unknown-baselined",
+                "none");
     }
     // Unknown installed version. A tracked fingerprint that
     // matches the latest asset is proof (we installed it);
@@ -2089,22 +2390,27 @@ fn assess_inner(app: &mut AppInfo,
     match tracked.get(&app.repo) {
         Some(t) if tracked_match => {
             app.installed_version = t.version.clone();
+            ("fingerprint-match", "match")
         }
         Some(t) => {
             let cur = catalog::version_tuple(&t.version);
             let new = catalog::version_tuple(&app.version);
             if new < cur {
                 app.update_unknown = true;
+                ("installed-newer-than-catalog", "mismatch")
             } else if new > cur {
                 app.update_needed = true;
+                ("newer-version", "mismatch")
             } else {
                 // Same tracked version, fingerprint differs:
                 // a known same-version patch is owed.
                 app.update_needed = true;
+                ("fingerprint-mismatch", "mismatch")
             }
         }
         None => {
             app.update_unknown = true;
+            ("installed-version-unknown", "none")
         }
     }
 }
@@ -3051,12 +3357,23 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
                                st.code()));
         }
         let mut result = Err("no .app in DMG".to_string());
+        let mut installed_dest: Option<PathBuf> = None;
         if let Ok(entries) = std::fs::read_dir(&mount) {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.extension().map(|x| x == "app").unwrap_or(false) {
-                    let dest = PathBuf::from("/Applications")
-                        .join(p.file_name().unwrap_or_default());
+                    let dest = mac_install_dest(
+                        &p.file_name()
+                            .map(|n| n.to_string_lossy()
+                                .into_owned())
+                            .unwrap_or_default(),
+                        &app.exe_path, app.is_self(),
+                        &std::env::current_exe()
+                            .unwrap_or_default());
+                    diag::log(format!(
+                        "install {}: mac bundle dest={}",
+                        app.name, dest.display()));
+                    installed_dest = Some(dest.clone());
                     // Stage beside the live bundle and swap
                     // only after the copy succeeds: deleting
                     // dest first left no app at all when the
@@ -3113,7 +3430,18 @@ fn install_from_file_inner(app: &AppInfo, shared: &SharedState,
         result?;
         if app.is_self() {
             // Relaunch the new copy minimized, exit this one.
-            let exe = std::env::current_exe().unwrap_or_default();
+            // The exe inside the bundle just swapped in, not
+            // current_exe: if the running copy lived outside
+            // /Applications those differ and the old build
+            // relaunched.
+            let cur = std::env::current_exe()
+                .unwrap_or_default();
+            let exe = installed_dest.as_ref()
+                .map(|d| d.join("Contents").join("MacOS")
+                    .join(cur.file_name()
+                        .unwrap_or_default()))
+                .filter(|p| p.exists())
+                .unwrap_or(cur);
             match std::process::Command::new(&exe)
                 .arg("--minimized").spawn() {
                 Ok(child) => diag::log_spawn(
@@ -7919,12 +8247,14 @@ mod tests {
     }
 
     #[test]
-    fn first_sighting_is_unknown_and_owed_not_baselined() {
-        // Same version, no recorded fingerprint: the copy on
-        // disk can be any patch of that version. Baselining
-        // it as current masked same-version patches; now it
-        // reads owed/unknown until a verified install
-        // records the fingerprint, after which a swap counts.
+    fn first_sighting_equal_version_current_baselined() {
+        // Same version, no recorded fingerprint and no
+        // marker evidence of a newer patch: current, with
+        // the latest fingerprint baselined first-seen so a
+        // later swap counts. Reading Unknown forever for
+        // an externally updated copy at the latest version
+        // was the field complaint (File Namer AI Mac
+        // 2026-12-30).
         let asset = Asset { name: "PaperTrail-v0.2.0.dmg".into(),
             url: "u".into(), size: 1, updated_at: "t".into(),
             digest: "sha256:a".into() };
@@ -7935,11 +8265,14 @@ mod tests {
             ..Default::default() };
         let mut tracked = HashMap::new();
         assess(&mut app, &mut tracked);
-        assert!(!app.update_needed,
-                "unknown does not auto-reinstall the fleet");
-        assert!(app.update_unknown);
-        assert!(!tracked.contains_key("PaperTrail"),
-                "no silent baseline");
+        assert!(!app.update_needed);
+        assert!(!app.update_unknown,
+                "equal version, no patch evidence: current");
+        assert_eq!(tracked["PaperTrail"].fingerprint,
+                   app.platform_asset().unwrap()
+                       .fingerprint());
+        assert!(!tracked["PaperTrail"].at_install,
+                "first-seen baseline, not a landed install");
         // Verified install records it: current.
         tracked.insert("PaperTrail".into(), Tracked {
             version: "0.2.0".into(),
@@ -7996,6 +8329,83 @@ mod tests {
         assert!(!self_report_matches(&proving, &asset));
     }
 
+    #[test]
+    fn marker_verdict_match_mismatch_stale() {
+        // File Namer AI Mac field shape: marker names the
+        // latest DMG fingerprint -> current; a different
+        // build of the same asset -> patch owed; another
+        // version's asset -> proves nothing.
+        let asset = Asset {
+            name: "FileNamerAI-v1.4.13.dmg".into(),
+            url: "u".into(), size: 29142012,
+            updated_at: "2026-12-30T21:15:56Z".into(),
+            digest: "sha256:e8e42977c8c0".into() };
+        assert_eq!(marker_fingerprint_verdict(
+            &asset.fingerprint(), &asset),
+            MarkerVerdict::Current);
+        assert!(matches!(marker_fingerprint_verdict(
+            "FileNamerAI-v1.4.13.dmg|1|2026-12-24T00:00:00Z|\
+             sha256:old", &asset),
+            MarkerVerdict::Owed(_)));
+        assert_eq!(marker_fingerprint_verdict(
+            "FileNamerAI-v1.4.12.dmg|1|t|sha256:old", &asset),
+            MarkerVerdict::None);
+        assert_eq!(marker_fingerprint_verdict("", &asset),
+                   MarkerVerdict::None);
+    }
+    #[test]
+    fn self_patch_owed_only_well_after_build() {
+        // Asset uploaded minutes after the build: this
+        // build. Published a day later: a patch predating
+        // no record must still self-update, not sit Unknown
+        // (scheduled passes skip Unknown).
+        assert!(!self_patch_owed(1_000_000, 1_000_600));
+        assert!(!self_patch_owed(1_000_000, 1_003_600));
+        assert!(self_patch_owed(1_000_000, 1_086_400));
+        assert!(!self_patch_owed(0, 1_086_400));
+    }
+    #[test]
+    fn mac_install_dest_replaces_in_place() {
+        use std::path::Path;
+        // Self running from ~/Applications: replace that
+        // bundle, not a fresh /Applications copy.
+        assert_eq!(mac_install_dest(
+            "Launching Reality.app", "", true,
+            Path::new("/Users/x/Applications/\
+                Launching Reality.app/Contents/MacOS/\
+                LaunchingReality")),
+            PathBuf::from("/Users/x/Applications/\
+                Launching Reality.app"));
+        // Installed elsewhere: replace in place.
+        assert_eq!(mac_install_dest(
+            "FileNamerAI.app",
+            "/Users/x/Applications/FileNamerAI.app", false,
+            Path::new("/Applications/Launching Reality.app/\
+                Contents/MacOS/LaunchingReality")),
+            PathBuf::from(
+                "/Users/x/Applications/FileNamerAI.app"));
+        // Fresh install: /Applications.
+        assert_eq!(mac_install_dest(
+            "FileNamerAI.app", "", false,
+            Path::new("/x")),
+            PathBuf::from("/Applications/FileNamerAI.app"));
+    }
+    #[test]
+    fn mac_self_report_paths_include_file_namer() {
+        // Regression: File Namer AI was excluded from Mac
+        // self-report paths, so its proof was never read.
+        let app = AppInfo { repo: "FileNamerAI".into(),
+            name: "File Namer AI".into(),
+            ..Default::default() };
+        let support = PathBuf::from(
+            "/Users/x/Library/Application Support");
+        let paths = self_report_log_paths_for(
+            &app, true, Some(&support), None);
+        assert!(paths.iter().any(|p| p.ends_with(
+            "filenamer_diagnostics.log")), "{paths:?}");
+        assert!(paths.iter().all(|p|
+            !p.to_string_lossy().contains("Documents")));
+    }
     #[test]
     fn mac_bundle_names_and_plist_version() {
         let app = AppInfo {
