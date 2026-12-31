@@ -50,7 +50,7 @@ jobs:
         shell: bash
         run: |
           echo "cache key: lr-windows-${{ steps.cachekey.outputs.arch }}-rustc${{ steps.cachekey.outputs.rustc }}-lock${{ hashFiles('Cargo.lock') }}"
-          echo "cache hit: ${{ steps.cache.outputs.cache-hit }} (empty = cold build, cache skipped)"
+          echo "cache hit: ${{ steps.cache.outputs.cache-hit }} (true = exact hit, empty/false = miss or cold build)"
       - name: Tests
         run: cargo test --lib --bin launching_reality
       - name: Build

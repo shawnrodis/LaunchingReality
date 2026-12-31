@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           echo "cache key: lr-macos-${{ steps.cachekey.outputs.arch }}-aarch64+x86_64-apple-darwin-rustc${{ steps.cachekey.outputs.rustc }}-xcode${{ steps.cachekey.outputs.xcode }}-lock${{ hashFiles('Cargo.lock') }}"
-          echo "cache hit: ${{ steps.cache.outputs.cache-hit }} (empty = cold build, cache skipped)"
+          echo "cache hit: ${{ steps.cache.outputs.cache-hit }} (true = exact hit, empty/false = miss or cold build)"
       - name: Tests
         run: cargo test --lib --bin launching_reality
       - name: Build universal
