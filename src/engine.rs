@@ -712,6 +712,10 @@ fn heartbeat_log_due(last: Option<(&str, u64)>, signature: &str,
 }
 static HEARTBEAT_LOG: std::sync::Mutex<Option<(String, u64)>> =
     std::sync::Mutex::new(None);
+static PHONE_STATE_LOG: std::sync::LazyLock<std::sync::Mutex<
+    std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(
+        std::collections::HashMap::new()));
 
 /// Force backoff as published to Companion/Homestead
 /// (pure): only a pause that still applies — update owed,
@@ -743,6 +747,8 @@ fn publish_state(shared: &SharedState, reason: &str) {
         Err(_) => return,
     };
     let backoffs = load_force_backoff();
+    let api_verified = catalog::load_api_verified();
+    let feed_checked = catalog::load_feed_checked();
     let holds = load_rollback_holds();
     let root = installcache::cache_root();
     let cache_index = installcache::load_index(&root);
@@ -802,6 +808,14 @@ fn publish_state(shared: &SharedState, reason: &str) {
                 .map(|x| x.size).unwrap_or(0),
             android_digest: a.android.as_ref()
                 .map(|x| x.digest.clone()).unwrap_or_default(),
+            android_fingerprint: catalog::android_fingerprint(a),
+            android_patch_at: catalog::android_patch_at(a),
+            catalog_verified_at:
+                catalog::repo_stamp_for_app(&a.repo,
+                                            &api_verified),
+            catalog_feed_at:
+                catalog::repo_stamp_for_app(&a.repo,
+                                            &feed_checked),
             platform_supported: verdict.0,
             platform_reason: verdict.1,
         }
@@ -839,6 +853,38 @@ fn publish_state(shared: &SharedState, reason: &str) {
                 diag::app_dir_source(&state_path),
                 diag::sanitize_spawn_arg(
                     &state_path.to_string_lossy()));
+            // Phone-app discrepancy line: fingerprint or
+            // verified stamp changed since last publish.
+            // Signature-keyed (age is in the line, not the
+            // signature) so heartbeats never spam it.
+            for a in state.apps.iter().filter(|a| matches!(
+                a.id.as_str(), "Toolbox"
+                | "PhotoCraftExpress" | "HomesteadCompanion"
+                | "Homestead")) {
+                let sig = format!("{:?}|{:?}|{:?}",
+                    a.android_fingerprint,
+                    a.catalog_verified_at, a.catalog_feed_at);
+                let changed = PHONE_STATE_LOG.lock()
+                    .map(|mut map| {
+                        let prev = map.insert(
+                            a.id.clone(), sig.clone());
+                        prev.as_deref() != Some(sig.as_str())
+                    }).unwrap_or(false);
+                if changed {
+                    diag::log(format!(
+                        "state phone-app {}: android_fp={} android_patch_at={:?} catalog_verified_at={:?} verified_age_secs={} catalog_feed_at={:?} latest={:?} reason={reason}",
+                        a.id,
+                        diag::fingerprint_short(
+                            a.android_fingerprint.as_deref()
+                                .unwrap_or_default()),
+                        a.android_patch_at,
+                        a.catalog_verified_at,
+                        a.catalog_verified_at.map(|t|
+                            now.saturating_sub(t).to_string())
+                            .unwrap_or_else(|| "unknown".into()),
+                        a.catalog_feed_at, a.latest_version));
+                }
+            }
             if reason == "heartbeat" {
                 // Transition or 10 minutes, never every 60s.
                 // Age/next-check are excluded from the
@@ -5003,8 +5049,25 @@ fn set_status(shared: &SharedState, status: String) {
 
 fn refresh_apps(shared: &SharedState, force: bool)
     -> Result<(Vec<AppInfo>, bool, bool, String), String> {
+    refresh_apps_inner(shared, force, None)
+}
+
+/// Targeted re-verify of one app's repo (check-updates
+/// with an app): forces that repo's releases API fetch,
+/// publishes state with the fresh per-app stamps.
+fn refresh_apps_targeted(shared: &SharedState, app_id: &str)
+    -> Result<(Vec<AppInfo>, bool, bool, String), String> {
+    refresh_apps_inner(shared, true, Some(app_id))
+}
+
+fn refresh_apps_inner(shared: &SharedState, force: bool,
+                      target: Option<&str>)
+    -> Result<(Vec<AppInfo>, bool, bool, String), String> {
     if let Ok(mut s) = shared.lock() { s.checking = true; }
-    let result = catalog::fetch_catalog(force);
+    let result = match target {
+        Some(app_id) => catalog::fetch_catalog_targeted(app_id),
+        None => catalog::fetch_catalog(force),
+    };
     if let Ok(mut s) = shared.lock() { s.checking = false; }
     let fetched = result?;
     let (stale, network, note) =
@@ -5015,7 +5078,7 @@ fn refresh_apps(shared: &SharedState, force: bool)
     let mut apps = fetched.apps;
     let server_mode = shared.lock().map(|s| s.prefs.server_mode)
         .unwrap_or(false);
-    if !server_mode {
+    if !server_mode && target.is_none() {
         let repos: Vec<String> = apps.iter().map(|a| a.repo.clone()).collect();
         catalog::refresh_icons(&repos);
     }
@@ -5056,6 +5119,25 @@ fn refresh_apps(shared: &SharedState, force: bool)
                         "catalog diff: {} update_needed {} -> {}",
                         a.repo, o.update_needed, a.update_needed)),
                 _ => {}
+            }
+            // Same-version Android patch swaps move only
+            // the fingerprint; log that transition even
+            // when the version line above stayed silent.
+            if let Some(o) = s.apps.iter()
+                .find(|o| o.repo == a.repo) {
+                let (old_fp, new_fp) = (
+                    catalog::android_fingerprint(o),
+                    catalog::android_fingerprint(a));
+                if old_fp != new_fp {
+                    diag::log(format!(
+                        "catalog diff: {} android_fp {} -> {} (version {})",
+                        a.repo,
+                        diag::fingerprint_short(
+                            old_fp.as_deref().unwrap_or_default()),
+                        diag::fingerprint_short(
+                            new_fp.as_deref().unwrap_or_default()),
+                        a.version));
+                }
             }
         }
         for o in &s.apps {
@@ -7126,7 +7208,12 @@ fn force_update(shared: &SharedState, repo: &str,
 
 fn resolve_app(shared: &SharedState, name: &str) -> Option<AppInfo> {
     let apps = shared.lock().ok()?.apps.clone();
-    apps.iter().find(|a| a.repo == name || a.name == name)
+    // Phone slugs (toolbox/photocraft/companion) land on
+    // their catalog entry even if a client queued the
+    // slug instead of the broker-translated repo id.
+    let canonical = catalog::canonical_app_repo(name);
+    apps.iter().find(|a| a.repo == name || a.name == name
+        || a.repo == canonical)
         .cloned()
         .or_else(|| apps.iter().find(|a|
             a.repo.eq_ignore_ascii_case(name)
@@ -7274,6 +7361,69 @@ fn execute_remote_inner(shared: &SharedState,
                 }
                 Err(e) => RemoteOutcome::failed(
                     format!("catalog refresh failed: {e}")),
+            }
+        }
+        "check-updates" if cmd.app.as_deref()
+            .map(str::trim).filter(|a| !a.is_empty())
+            .is_some() => {
+            // Targeted re-verify: Companion queues this
+            // for a phone app whose catalog knowledge may
+            // lag (asset-only patch swap). Force that
+            // repo's releases API fetch only, publish the
+            // fresh fingerprint/stamps, install nothing.
+            let raw = cmd.app.clone().unwrap_or_default();
+            let Some(app) = resolve_app(shared, &raw) else {
+                diag::log(format!(
+                    "command check-updates app={raw:?}: REFUSED unknown app (not in catalog)"));
+                return RemoteOutcome::failed(format!(
+                    "unknown app {raw:?} (not in catalog)"));
+            };
+            let old_fp = catalog::android_fingerprint(&app)
+                .unwrap_or_default();
+            diag::log(format!(
+                "command check-updates: targeted re-verify app={raw:?} resolved={} repo={} old_android_fp={}",
+                app.repo,
+                catalog::repo_for_app_id(&app.repo),
+                diag::fingerprint_short(&old_fp)));
+            match refresh_apps_targeted(shared, &app.repo) {
+                Ok((apps, _stale, _network, note)) => {
+                    let fresh = apps.iter()
+                        .find(|a| a.repo == app.repo);
+                    let new_fp = fresh
+                        .and_then(catalog::android_fingerprint)
+                        .unwrap_or_default();
+                    let verified = catalog::repo_stamp_for_app(
+                        &app.repo,
+                        &catalog::load_api_verified());
+                    let feed = catalog::repo_stamp_for_app(
+                        &app.repo,
+                        &catalog::load_feed_checked());
+                    diag::log(format!(
+                        "command check-updates targeted {}: android_fp {} -> {} catalog_verified_at={verified:?} catalog_feed_at={feed:?} note={note:?}",
+                        app.repo,
+                        diag::fingerprint_short(&old_fp),
+                        diag::fingerprint_short(&new_fp)));
+                    publish_state(shared, "remote-check-targeted");
+                    // Verified stamp must have moved to now
+                    // for this to count as landed; a
+                    // rate-limit deferral is an honest fail.
+                    let fresh_enough = verified
+                        .map(|t| now_epoch().saturating_sub(t)
+                            < 300).unwrap_or(false);
+                    if fresh_enough {
+                        RemoteOutcome::landed(format!(
+                            "{} catalog re-verified · android {} · verified just now",
+                            app.name,
+                            diag::fingerprint_short(&new_fp)))
+                    } else {
+                        RemoteOutcome::failed(format!(
+                            "{} catalog not re-verified (rate-limit backoff or fetch failed) · {note}",
+                            app.name))
+                    }
+                }
+                Err(e) => RemoteOutcome::failed(format!(
+                    "targeted check for {} failed: {e}",
+                    app.name)),
             }
         }
         "check-updates" => {

@@ -148,6 +148,30 @@ pub struct AppState {
     pub android_size: u64,
     #[serde(default)]
     pub android_digest: String,
+    /// Chosen Android asset fingerprint
+    /// (name|size|updated_at|digest); null when the app
+    /// has no Android asset. Companion judges the phone
+    /// copy against this, not the version alone — a
+    /// same-version patch swap moves only this.
+    #[serde(default)]
+    pub android_fingerprint: Option<String>,
+    /// Publish epoch of the chosen Android asset; null
+    /// when none / unparsable.
+    #[serde(default)]
+    pub android_patch_at: Option<u64>,
+    /// Epoch this app's repo releases were last verified
+    /// against the GitHub API (200/304); null = never.
+    /// Per-app trust stamp: a fresh value proves the
+    /// Android fingerprint current even when the wider
+    /// catalog is stale.
+    #[serde(default)]
+    pub catalog_verified_at: Option<u64>,
+    /// Epoch this app's repo atom feed was last checked
+    /// (changed or unchanged verdict); null = never.
+    /// Feed-fresh is weaker than API-verified: an
+    /// asset-only swap can slip past the feed.
+    #[serde(default)]
+    pub catalog_feed_at: Option<u64>,
     /// Platform verdict on this computer: Companion hides
     /// install actions and shows the reason when false.
     #[serde(default = "default_true")]
@@ -547,6 +571,16 @@ mod tests {
         assert_eq!(parse_command(
             r#"{"id":"c10","action":"check-updates"}"#, "c10")
             .unwrap().action, "check-updates");
+        // Targeted check-updates keeps its app (the broker
+        // translates slugs; LR resolves repo/name/alias).
+        for app in ["Toolbox", "PhotoCraftExpress",
+                    "HomesteadCompanion", "toolbox",
+                    "photocraft", "companion"] {
+            let text = format!(
+                r#"{{"id":"c10","action":"check-updates","app":"{app}"}}"#);
+            let cmd = parse_command(&text, "c10").unwrap();
+            assert_eq!(cmd.app.as_deref(), Some(app));
+        }
         assert_eq!(parse_command(
             r#"{"id":"c11","action":"always-force-on"}"#, "c11")
             .unwrap_err(), "confirm-required");
@@ -616,9 +650,14 @@ mod tests {
                 web_url: String::new(),
                 notes: "Fixed things".into(),
                 auto_update: false,
-                android_url: String::new(),
-                android_size: 0,
-                android_digest: String::new(),
+                android_url: "https://example.invalid/Picket.apk".into(),
+                android_size: 42,
+                android_digest: "sha256:abc".into(),
+                android_fingerprint: Some(
+                    "Picket.apk|42|2026-12-30T00:00:00Z|sha256:abc".into()),
+                android_patch_at: Some(1798489293),
+                catalog_verified_at: Some(1798489700),
+                catalog_feed_at: Some(1798489600),
                 platform_supported: true,
                 platform_reason: String::new(),
             }],
@@ -632,6 +671,11 @@ mod tests {
         assert!(v["apps"][0]["latest_fingerprint"].as_str()
             .unwrap().starts_with("Picket-Setup.exe|123|"));
         assert_eq!(v["catalog"]["api_verified_at"], 1798489700);
+        assert_eq!(v["apps"][0]["android_fingerprint"],
+            "Picket.apk|42|2026-12-30T00:00:00Z|sha256:abc");
+        assert_eq!(v["apps"][0]["android_patch_at"], 1798489293);
+        assert_eq!(v["apps"][0]["catalog_verified_at"], 1798489700);
+        assert_eq!(v["apps"][0]["catalog_feed_at"], 1798489600);
         assert_eq!(v["catalog"]["rate_remaining"], 42);
         // Older state.json without the new fields parses.
         let old: AppState = serde_json::from_value(serde_json::json!({
@@ -641,6 +685,11 @@ mod tests {
             "last_updated_at": null, "update_state": "current",
             "force_backoff": null })).unwrap();
         assert_eq!(old.latest_fingerprint, None);
+        // Pre-patch state.json: new fields default null.
+        assert_eq!(old.android_fingerprint, None);
+        assert_eq!(old.android_patch_at, None);
+        assert_eq!(old.catalog_verified_at, None);
+        assert_eq!(old.catalog_feed_at, None);
         assert!(old.auto_update);
         assert_eq!(v["always_force_update"], true);
         assert_eq!(v["apps"][0]["auto_update"], false);

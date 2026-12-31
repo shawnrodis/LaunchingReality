@@ -1044,7 +1044,7 @@ fn finish_meta(meta: &mut CatalogMeta, stale_reason: Option<String>,
 fn api_verified_path() -> PathBuf {
     cache_dir().join("api-verified.json")
 }
-fn load_api_verified() -> HashMap<String, i64> {
+pub fn load_api_verified() -> HashMap<String, i64> {
     std::fs::read_to_string(api_verified_path()).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
@@ -1058,6 +1058,100 @@ fn save_api_verified(m: &HashMap<String, i64>) {
 /// the last hour needs no fresh conditional call.
 fn api_fresh(verified_at: Option<i64>, now: i64) -> bool {
     verified_at.map(|t| now - t < 3600).unwrap_or(false)
+}
+
+/// Per-repo epoch of the last completed atom-feed check
+/// (Changed or Unchanged verdict; an unreachable feed
+/// records nothing). Published per app as
+/// catalog_feed_at so a consumer can tell "feed checked
+/// 2m ago, API verified 50m ago" apart — an asset-only
+/// same-version swap can slip past the feed, so the two
+/// stamps must never be conflated.
+fn feed_checked_path() -> PathBuf {
+    cache_dir().join("feed-checked.json")
+}
+pub fn load_feed_checked() -> HashMap<String, i64> {
+    std::fs::read_to_string(feed_checked_path()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn save_feed_checked(m: &HashMap<String, i64>) {
+    if let Ok(s) = serde_json::to_string(m) {
+        write_atomic(&feed_checked_path(), &s);
+    }
+}
+
+/// GitHub repo that carries an app id's releases (pure).
+/// Companion is a track (companion-v*) of the Homestead
+/// repo, not a repo of its own; the phone slugs map to
+/// their repos so a targeted check works whichever id a
+/// client queued. Anything else is its own repo name.
+pub fn repo_for_app_id(app_id: &str) -> String {
+    match app_id.trim().to_ascii_lowercase().as_str() {
+        "companion" | "homesteadcompanion"
+        | "homestead-companion" => "Homestead".into(),
+        "toolbox" => "Toolbox".into(),
+        "photocraft" | "photocraftexpress"
+        | "photocraft-express" => "PhotoCraftExpress".into(),
+        _ => app_id.trim().to_string(),
+    }
+}
+
+/// Catalog app id (AppInfo.repo) for a targeted-check
+/// app reference (pure): phone slugs and the Companion
+/// track name land on the catalog entry; anything else
+/// passes through for repo/name resolution.
+pub fn canonical_app_repo(app_id: &str) -> String {
+    match app_id.trim().to_ascii_lowercase().as_str() {
+        "companion" | "homestead-companion"
+            => "HomesteadCompanion".into(),
+        "toolbox" => "Toolbox".into(),
+        "photocraft" | "photocraft-express"
+            => "PhotoCraftExpress".into(),
+        _ => app_id.trim().to_string(),
+    }
+}
+
+/// Per-app verified/feed epoch from a per-repo map (pure):
+/// the app's own repo stamp, with Companion reading the
+/// Homestead repo stamp. None = never verified (unknown,
+/// never dressed as fresh).
+pub fn repo_stamp_for_app(app_repo: &str,
+                          stamps: &HashMap<String, i64>)
+    -> Option<u64> {
+    stamps.get(&repo_for_app_id(app_repo))
+        .copied().filter(|t| *t > 0).map(|t| t as u64)
+}
+
+/// Chosen Android asset fingerprint for state.json
+/// (name|size|updated_at|digest), None when the app has
+/// no Android asset in the catalog.
+pub fn android_fingerprint(app: &AppInfo) -> Option<String> {
+    app.android.as_ref().map(|a| a.fingerprint())
+}
+/// Publish epoch of the chosen Android asset.
+pub fn android_patch_at(app: &AppInfo) -> Option<u64> {
+    app.android.as_ref()
+        .and_then(|a| rfc3339_epoch(&a.updated_at))
+}
+
+/// Targeted re-verify decision (pure): a check-updates
+/// naming one app forces that repo's releases API call
+/// even when its feed is unchanged and the hourly safety
+/// refresh is not due. Every other repo in a targeted
+/// pass serves cache — no feed, no API. Rate-limit
+/// backoff still wins over the force (checked by the
+/// caller before any call is spent).
+pub fn targeted_api_needed(targeted_pass: bool,
+                           is_target: bool,
+                           feed_unchanged: bool,
+                           feed_unknown: bool,
+                           explicit: bool) -> bool {
+    if targeted_pass && !is_target { return false; }
+    if is_target { return true; }
+    if feed_unchanged { return false; }
+    if feed_unknown { return explicit; }
+    true
 }
 
 fn cached_fetch(note: String, reason: &str) -> CatalogFetch {
@@ -1086,6 +1180,23 @@ fn cached_fetch(note: String, reason: &str) -> CatalogFetch {
 ///   allows. A manual check still does not refetch every
 ///   repo's releases: that was 12 API calls a click.
 pub fn fetch_catalog(force: bool) -> Result<CatalogFetch, String> {
+    fetch_catalog_inner_guarded(force, None)
+}
+
+/// Targeted re-verify for one app (check-updates with an
+/// app): forces that repo's releases API fetch only,
+/// bypassing the feed-unchanged and hourly-skip gates;
+/// rate-limit backoff is still honored. Other repos
+/// serve cached releases untouched.
+pub fn fetch_catalog_targeted(app_id: &str)
+    -> Result<CatalogFetch, String> {
+    fetch_catalog_inner_guarded(true,
+        Some(repo_for_app_id(app_id)))
+}
+
+fn fetch_catalog_inner_guarded(force: bool,
+                               target: Option<String>)
+    -> Result<CatalogFetch, String> {
     use std::sync::atomic::Ordering;
     if PASS_RUNNING.swap(true, Ordering::SeqCst) {
         // Serve cache with freshness untouched: marking this
@@ -1101,15 +1212,20 @@ pub fn fetch_catalog(force: bool) -> Result<CatalogFetch, String> {
             apps: cached_catalog(), stale, network: false,
             note: "check already running".into(), meta });
     }
-    let result = fetch_catalog_inner(force);
+    let result = fetch_catalog_inner(force, target.as_deref());
     PASS_RUNNING.store(false, Ordering::SeqCst);
     result
 }
 
-fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
+fn fetch_catalog_inner(force: bool, target: Option<&str>)
+    -> Result<CatalogFetch, String> {
     let now = now_secs();
     let backoff = backoff_secs();
     if backoff > 0 {
+        if let Some(repo) = target {
+            crate::diag::log(format!(
+                "catalog targeted: repo={repo} reason=check-updates deferred rate-limit backoff {backoff}s, serving cache; api_verified unchanged"));
+        }
         crate::diag::log_throttled("catalog-backoff", format!(
             "catalog: GitHub rate-limit backoff {backoff}s, serving cache labeled stale"), 300);
         return Ok(cached_fetch(format!(
@@ -1138,7 +1254,10 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
             meta,
         });
     }
-    if force {
+    if let Some(repo) = target {
+        crate::diag::log(format!(
+            "catalog targeted: repo={repo} reason=check-updates forcing releases API for this repo only (feed/hourly gates bypassed, backoff honored)"));
+    } else if force {
         crate::diag::log(
             "catalog: explicit check, bypassing pass dedupe");
     }
@@ -1154,6 +1273,13 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         }
     };
     let mut etags = load_etags();
+    // Pre-pass Android fingerprints, for the targeted
+    // transition line (old -> new) after the fetch.
+    let old_android: HashMap<String, String> = target
+        .map(|_| cached_catalog().iter().filter_map(|a|
+            android_fingerprint(a)
+                .map(|fp| (a.repo.clone(), fp))).collect())
+        .unwrap_or_default();
     let repos_url = format!(
         "https://api.github.com/users/{OWNER}/repos?per_page=100&type=owner");
     let cached_repos = read_cached_json(&repos_url);
@@ -1171,8 +1297,12 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
                 hourly / 3600,
                 github_api_interval_secs(rate, backoff)), 3600);
     }
-    let repos_due = cached_repos.is_none() || force
-        || now - last_repos > hourly + phase;
+    // Targeted: cached repo list is enough (the target
+    // repo is known); only a missing cache spends the
+    // repo-list call. Explicit full checks still refetch.
+    let repos_due = cached_repos.is_none()
+        || (force && target.is_none())
+        || (target.is_none() && now - last_repos > hourly + phase);
     let repos = if repos_due {
         match get_json_cached(&repos_url, &mut etags) {
             Ok(fetched) => {
@@ -1223,7 +1353,8 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
     let last_full = read_stamp("last-full-check.txt");
     let quota_ok = rate_remaining().map(|r| r > 30)
         .unwrap_or(true);
-    let full_due = now - last_full > hourly + phase;
+    let full_due = target.is_none()
+        && now - last_full > hourly + phase;
     let full = full_due && quota_ok;
     if full_due && !quota_ok {
         crate::diag::log_throttled("catalog-full-deferred",
@@ -1231,6 +1362,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
                 rate_remaining()), 3600);
     }
     let mut api_verified = load_api_verified();
+    let mut feed_checked = load_feed_checked();
     let mut releases = HashMap::new();
     let mut api_calls = 0u32;
     let mut feed_unknown = 0u32;
@@ -1242,30 +1374,39 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         let url = format!(
             "https://api.github.com/repos/{OWNER}/{name}/releases?per_page=10");
         let cached = read_cached_json(&url);
+        let is_target = target == Some(name.as_str());
+        if target.is_some() && !is_target {
+            // Targeted pass: every other repo serves its
+            // cached releases — no feed check, no API call.
+            if let Some(v) = cached {
+                releases.insert(name, v);
+            }
+            continue;
+        }
         // Full refresh skips repos the API verified within
-        // the hour; their feed still gets checked.
-        let feed = if cached.is_none()
+        // the hour; their feed still gets checked. The
+        // targeted repo always gets a real feed check (so
+        // catalog_feed_at moves) and then the API anyway.
+        let feed = if !is_target && (cached.is_none()
             || (full && !api_fresh(
-                api_verified.get(&name).copied(), now)) {
+                api_verified.get(&name).copied(), now))) {
             FeedStatus::Changed
         } else {
             releases_changed(&name, &mut etags)
         };
-        if feed == FeedStatus::Unchanged {
+        if feed != FeedStatus::Unknown {
+            feed_checked.insert(name.clone(), now);
+        }
+        if feed == FeedStatus::Unchanged && !is_target {
             verified_any = true;
         }
-        let need_api = match feed {
-            FeedStatus::Changed => true,
-            FeedStatus::Unchanged => false,
-            FeedStatus::Unknown => {
-                feed_unknown += 1;
-                // Explicit check: spend the API call to get a
-                // verified answer. Scheduled: serve cache
-                // labeled stale rather than burn quota
-                // guessing — but never call it unchanged.
-                force
-            }
-        };
+        let need_api = targeted_api_needed(target.is_some(),
+            is_target,
+            feed == FeedStatus::Unchanged,
+            feed == FeedStatus::Unknown, force);
+        if feed == FeedStatus::Unknown {
+            feed_unknown += 1;
+        }
         if need_api && !backoff_active() {
             api_calls += 1;
             match get_json_cached(&url, &mut etags) {
@@ -1313,6 +1454,7 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
         write_stamp("last-full-check.txt", now);
     }
     save_api_verified(&api_verified);
+    save_feed_checked(&feed_checked);
     save_etags(&etags);
     crate::diag::log(format!(
         "catalog: pass done, {api_calls} releases API call(s), verified_any={verified_any}, rate {:?}",
@@ -1337,11 +1479,37 @@ fn fetch_catalog_inner(force: bool) -> Result<CatalogFetch, String> {
             stale_reason = Some("empty-check".into());
         }
     }
+    if let Some(repo) = target {
+        // A targeted pass verified one repo, not the whole
+        // catalog: a pre-existing stale reason from other
+        // repos stands until a full pass clears it. A
+        // fresh catalog stays fresh on the target's proof.
+        if stale_reason.is_none() {
+            stale_reason = meta.stale_reason.clone();
+        }
+        for a in apps.iter().filter(|a|
+            repo_for_app_id(&a.repo) == repo) {
+            let new_fp = android_fingerprint(a)
+                .unwrap_or_default();
+            let old_fp = old_android.get(&a.repo)
+                .cloned().unwrap_or_default();
+            crate::diag::log(format!(
+                "catalog targeted: app={} repo={repo} reason=check-updates android_fp {} -> {} catalog_verified_at={:?} catalog_feed_at={:?} version={}",
+                a.repo,
+                crate::diag::fingerprint_short(&old_fp),
+                crate::diag::fingerprint_short(&new_fp),
+                repo_stamp_for_app(&a.repo, &api_verified),
+                repo_stamp_for_app(&a.repo, &feed_checked),
+                a.version));
+        }
+    }
     let stale = stale_reason.is_some();
     finish_meta(&mut meta, stale_reason, verified_any, now);
     Ok(CatalogFetch {
         apps, stale, network: true,
-        note: if stale {
+        note: if stale && target.is_some() && verified_any {
+            "targeted repo re-verified; rest of catalog as last known".into()
+        } else if stale {
             "some checks failed — showing last known catalog".into()
         } else { String::new() },
         meta,
@@ -2181,5 +2349,63 @@ mod tests {
         // Unknown never fabricates a label.
         assert_eq!(updated_label(0, false), "");
         assert_eq!(patch_label(0), "");
+    }
+    #[test]
+    fn targeted_repo_mapping_and_decision() {
+        // Companion lives on the Homestead repo track;
+        // phone slugs map to their repos.
+        assert_eq!(repo_for_app_id("companion"), "Homestead");
+        assert_eq!(repo_for_app_id("HomesteadCompanion"),
+                   "Homestead");
+        assert_eq!(repo_for_app_id("toolbox"), "Toolbox");
+        assert_eq!(repo_for_app_id("photocraft"),
+                   "PhotoCraftExpress");
+        assert_eq!(repo_for_app_id("PhotoCraftExpress"),
+                   "PhotoCraftExpress");
+        assert_eq!(repo_for_app_id("Picket"), "Picket");
+        assert_eq!(canonical_app_repo("companion"),
+                   "HomesteadCompanion");
+        assert_eq!(canonical_app_repo("photocraft"),
+                   "PhotoCraftExpress");
+        // Target forces the API even feed-unchanged;
+        // non-targets in a targeted pass never spend.
+        assert!(targeted_api_needed(true, true, true, false, true));
+        assert!(targeted_api_needed(true, true, false, true, true));
+        assert!(!targeted_api_needed(true, false, false, false, true));
+        // Feed unknown: explicit spends, scheduled does not.
+        assert!(targeted_api_needed(false, false, false, true, true));
+        assert!(!targeted_api_needed(false, false, false, true, false));
+        assert!(targeted_api_needed(false, false, false, false, false));
+        assert!(!targeted_api_needed(false, false, true, false, true));
+    }
+
+    #[test]
+    fn android_state_fields_from_asset() {
+        let mut app = AppInfo::default();
+        app.repo = "Toolbox".into();
+        assert_eq!(android_fingerprint(&app), None);
+        assert_eq!(android_patch_at(&app), None);
+        app.android = Some(Asset {
+            name: "Toolbox_v1.3.22.apk".into(),
+            url: "https://example.invalid/x.apk".into(),
+            size: 123,
+            updated_at: "2026-12-30T21:20:00Z".into(),
+            digest: "sha256:abc".into(),
+        });
+        assert_eq!(android_fingerprint(&app).unwrap(),
+            "Toolbox_v1.3.22.apk|123|2026-12-30T21:20:00Z|sha256:abc");
+        assert_eq!(android_patch_at(&app),
+                   rfc3339_epoch("2026-12-30T21:20:00Z"));
+        // Per-repo stamps: Companion reads Homestead's.
+        let mut stamps = HashMap::new();
+        stamps.insert("Homestead".to_string(), 111i64);
+        stamps.insert("Toolbox".to_string(), 222i64);
+        assert_eq!(repo_stamp_for_app("HomesteadCompanion",
+                                      &stamps), Some(111));
+        assert_eq!(repo_stamp_for_app("Toolbox", &stamps),
+                   Some(222));
+        assert_eq!(repo_stamp_for_app("Picket", &stamps), None);
+        stamps.insert("Picket".to_string(), 0i64);
+        assert_eq!(repo_stamp_for_app("Picket", &stamps), None);
     }
 }
