@@ -58,7 +58,14 @@ pub struct AppInfo {
     pub release_date: String,  // published_at, for Recently updated sort
     pub windows: Option<Asset>,
     pub macos: Option<Asset>,
-    pub android: Option<Asset>, // APK for QR
+    pub android: Option<Asset>, // APK for QR (universal preferred)
+    /// Every .apk asset in the release (universal +
+    /// per-ABI variants), name-sorted. The installed
+    /// phone copy may be an arm64 variant while the
+    /// primary is universal; Companion matches its
+    /// digest against any of these, not just primary.
+    #[serde(default)]
+    pub android_variants: Vec<Asset>,
     pub web_url: String,        // web version, "" if none
     #[serde(default)]
     pub releases: Vec<ReleaseOption>, // for Choose version
@@ -297,7 +304,12 @@ fn classify(app: &mut AppInfo, assets: &[Asset]) {
             };
             if better { app.macos = Some(a.clone()); }
         } else if n.ends_with(".apk") {
-            // Prefer the universal APK over per-ABI splits for QR.
+            // Keep every variant; prefer the universal
+            // APK over per-ABI splits as the primary.
+            if !app.android_variants.iter()
+                .any(|v| v.name == a.name) {
+                app.android_variants.push(a.clone());
+            }
             let better = match &app.android {
                 None => true,
                 Some(cur) => cur.name.contains("arm64") && !n.contains("arm64"),
@@ -308,6 +320,7 @@ fn classify(app: &mut AppInfo, assets: &[Asset]) {
     if let Some((_, a)) = best_win {
         app.windows = Some(a);
     }
+    app.android_variants.sort_by(|a, b| a.name.cmp(&b.name));
 }
 
 fn release_track(tag: &str, companion: bool) -> bool {
@@ -1129,6 +1142,13 @@ pub fn repo_stamp_for_app(app_repo: &str,
 pub fn android_fingerprint(app: &AppInfo) -> Option<String> {
     app.android.as_ref().map(|a| a.fingerprint())
 }
+/// Fingerprints of every Android variant asset
+/// (name|size|updated_at|digest each), for state.json.
+pub fn android_variant_fingerprints(app: &AppInfo)
+    -> Vec<String> {
+    app.android_variants.iter()
+        .map(|a| a.fingerprint()).collect()
+}
 /// Publish epoch of the chosen Android asset.
 pub fn android_patch_at(app: &AppInfo) -> Option<u64> {
     app.android.as_ref()
@@ -1494,10 +1514,14 @@ fn fetch_catalog_inner(force: bool, target: Option<&str>)
             let old_fp = old_android.get(&a.repo)
                 .cloned().unwrap_or_default();
             crate::diag::log(format!(
-                "catalog targeted: app={} repo={repo} reason=check-updates android_fp {} -> {} catalog_verified_at={:?} catalog_feed_at={:?} version={}",
+                "catalog targeted: app={} repo={repo} reason=check-updates android_fp {} -> {} android_variants={} [{}] catalog_verified_at={:?} catalog_feed_at={:?} version={}",
                 a.repo,
                 crate::diag::fingerprint_short(&old_fp),
                 crate::diag::fingerprint_short(&new_fp),
+                a.android_variants.len(),
+                a.android_variants.iter()
+                    .map(|v| v.name.as_str())
+                    .collect::<Vec<_>>().join(","),
                 repo_stamp_for_app(&a.repo, &api_verified),
                 repo_stamp_for_app(&a.repo, &feed_checked),
                 a.version));
@@ -2408,4 +2432,45 @@ mod tests {
         stamps.insert("Picket".to_string(), 0i64);
         assert_eq!(repo_stamp_for_app("Picket", &stamps), None);
     }
+    #[test]
+    fn android_variants_keep_every_apk() {
+        // Installed phone copy may be the arm64 variant
+        // while the primary catalog asset is universal:
+        // every .apk must survive classification.
+        let repos = serde_json::json!([{
+            "name": "PhotoCraftExpress",
+            "topics": [TOPIC], "fork": false,
+            "archived": false, "description": "",
+            "homepage": "", "html_url": "",
+        }]);
+        let asset = |name: &str, size: u64| serde_json::json!({
+            "name": name, "size": size,
+            "browser_download_url":
+                format!("https://example.invalid/{name}"),
+            "updated_at": "2026-12-30T21:20:00Z",
+            "digest": format!("sha256:{}", "a".repeat(64)),
+        });
+        let mut releases = HashMap::new();
+        releases.insert("PhotoCraftExpress".to_string(),
+            serde_json::json!([{
+                "tag_name": "v0.2.11", "draft": false,
+                "prerelease": false, "body": "",
+                "published_at": "2026-12-30T21:20:00Z",
+                "assets": [
+                    asset("PhotoCraft-arm64-v0.2.11.apk", 10),
+                    asset("PhotoCraft-v0.2.11.apk", 20),
+                    asset("PhotoCraft-v0.2.11.apk", 20),
+                ],
+            }]));
+        let apps = build_catalog(&repos, &releases);
+        let app = &apps[0];
+        assert_eq!(app.android.as_ref().unwrap().name,
+                   "PhotoCraft-v0.2.11.apk");
+        let fps = android_variant_fingerprints(app);
+        assert_eq!(fps.len(), 2, "{fps:?}");
+        assert!(fps[0].starts_with(
+            "PhotoCraft-arm64-v0.2.11.apk|10|"));
+        assert!(fps[1].starts_with("PhotoCraft-v0.2.11.apk|20|"));
+    }
 }
+

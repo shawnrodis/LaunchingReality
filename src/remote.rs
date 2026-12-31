@@ -157,6 +157,14 @@ pub struct AppState {
     pub android_fingerprint: Option<String>,
     /// Publish epoch of the chosen Android asset; null
     /// when none / unparsable.
+    /// Every Android variant fingerprint
+    /// (name|size|updated_at|digest per .apk asset,
+    /// universal + per-ABI). Companion matches the
+    /// installed APK digest against any variant; the
+    /// primary android_* fields stay the universal pick.
+    /// Empty when no Android asset / older catalog.
+    #[serde(default)]
+    pub android_variants: Vec<String>,
     #[serde(default)]
     pub android_patch_at: Option<u64>,
     /// Epoch this app's repo releases were last verified
@@ -655,6 +663,9 @@ mod tests {
                 android_digest: "sha256:abc".into(),
                 android_fingerprint: Some(
                     "Picket.apk|42|2026-12-30T00:00:00Z|sha256:abc".into()),
+                android_variants: vec![
+                    "Picket.apk|42|2026-12-30T00:00:00Z|sha256:abc".into(),
+                    "Picket-arm64.apk|40|2026-12-30T00:00:00Z|sha256:def".into()],
                 android_patch_at: Some(1798489293),
                 catalog_verified_at: Some(1798489700),
                 catalog_feed_at: Some(1798489600),
@@ -674,6 +685,10 @@ mod tests {
         assert_eq!(v["apps"][0]["android_fingerprint"],
             "Picket.apk|42|2026-12-30T00:00:00Z|sha256:abc");
         assert_eq!(v["apps"][0]["android_patch_at"], 1798489293);
+        assert_eq!(v["apps"][0]["android_variants"]
+            .as_array().unwrap().len(), 2);
+        assert!(v["apps"][0]["android_variants"][1].as_str()
+            .unwrap().starts_with("Picket-arm64.apk|40|"));
         assert_eq!(v["apps"][0]["catalog_verified_at"], 1798489700);
         assert_eq!(v["apps"][0]["catalog_feed_at"], 1798489600);
         assert_eq!(v["catalog"]["rate_remaining"], 42);
@@ -688,6 +703,7 @@ mod tests {
         // Pre-patch state.json: new fields default null.
         assert_eq!(old.android_fingerprint, None);
         assert_eq!(old.android_patch_at, None);
+        assert!(old.android_variants.is_empty());
         assert_eq!(old.catalog_verified_at, None);
         assert_eq!(old.catalog_feed_at, None);
         assert!(old.auto_update);

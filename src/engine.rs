@@ -809,6 +809,8 @@ fn publish_state(shared: &SharedState, reason: &str) {
             android_digest: a.android.as_ref()
                 .map(|x| x.digest.clone()).unwrap_or_default(),
             android_fingerprint: catalog::android_fingerprint(a),
+            android_variants:
+                catalog::android_variant_fingerprints(a),
             android_patch_at: catalog::android_patch_at(a),
             catalog_verified_at:
                 catalog::repo_stamp_for_app(&a.repo,
@@ -861,8 +863,8 @@ fn publish_state(shared: &SharedState, reason: &str) {
                 a.id.as_str(), "Toolbox"
                 | "PhotoCraftExpress" | "HomesteadCompanion"
                 | "Homestead")) {
-                let sig = format!("{:?}|{:?}|{:?}",
-                    a.android_fingerprint,
+                let sig = format!("{:?}|{:?}|{:?}|{:?}",
+                    a.android_fingerprint, a.android_variants,
                     a.catalog_verified_at, a.catalog_feed_at);
                 let changed = PHONE_STATE_LOG.lock()
                     .map(|mut map| {
@@ -872,11 +874,16 @@ fn publish_state(shared: &SharedState, reason: &str) {
                     }).unwrap_or(false);
                 if changed {
                     diag::log(format!(
-                        "state phone-app {}: android_fp={} android_patch_at={:?} catalog_verified_at={:?} verified_age_secs={} catalog_feed_at={:?} latest={:?} reason={reason}",
+                        "state phone-app {}: android_fp={} android_variants={} [{}] android_patch_at={:?} catalog_verified_at={:?} verified_age_secs={} catalog_feed_at={:?} latest={:?} reason={reason}",
                         a.id,
                         diag::fingerprint_short(
                             a.android_fingerprint.as_deref()
                                 .unwrap_or_default()),
+                        a.android_variants.len(),
+                        a.android_variants.iter()
+                            .map(|fp| fp.split('|').next()
+                                .unwrap_or(fp))
+                            .collect::<Vec<_>>().join(","),
                         a.android_patch_at,
                         a.catalog_verified_at,
                         a.catalog_verified_at.map(|t|
@@ -5128,6 +5135,21 @@ fn refresh_apps_inner(shared: &SharedState, force: bool,
                 let (old_fp, new_fp) = (
                     catalog::android_fingerprint(o),
                     catalog::android_fingerprint(a));
+                let (old_vars, new_vars) = (
+                    catalog::android_variant_fingerprints(o),
+                    catalog::android_variant_fingerprints(a));
+                if old_vars != new_vars {
+                    diag::log(format!(
+                        "catalog diff: {} android_variants {} [{}] -> {} [{}]",
+                        a.repo, old_vars.len(),
+                        old_vars.iter().map(|fp|
+                            fp.split('|').next().unwrap_or(fp))
+                            .collect::<Vec<_>>().join(","),
+                        new_vars.len(),
+                        new_vars.iter().map(|fp|
+                            fp.split('|').next().unwrap_or(fp))
+                            .collect::<Vec<_>>().join(",")));
+                }
                 if old_fp != new_fp {
                     diag::log(format!(
                         "catalog diff: {} android_fp {} -> {} (version {})",
