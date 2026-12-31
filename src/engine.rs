@@ -92,6 +92,11 @@ pub struct Shared {
     // queued/running lock the button, landed/failed are
     // terminal and unlock with the reason shown.
     pub action_states: HashMap<String, ActionState>,
+    // repo -> how its last installer was acquired this
+    // session ("delta-applied …" / "full …" / "fallback …"
+    // / "cache …"), mirrored into state.json so Companion
+    // shows delta-vs-full without parsing logs.
+    pub download_paths: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -789,9 +794,11 @@ fn published_force_backoff(entry: Option<&ForceBackoff>,
 /// detection, and action. This is the shared catalog cache:
 /// Homestead/Companion read it instead of calling GitHub.
 fn publish_state(shared: &SharedState, reason: &str) {
-    let (apps, meta, next_check_at, prefs) = match shared.lock() {
+    let (apps, meta, next_check_at, prefs, download_paths) =
+        match shared.lock() {
         Ok(s) => (s.apps.clone(), s.catalog_meta.clone(),
-                  s.next_check_at, s.prefs.clone()),
+                  s.next_check_at, s.prefs.clone(),
+                  s.download_paths.clone()),
         Err(_) => return,
     };
     let backoffs = load_force_backoff();
@@ -868,6 +875,7 @@ fn publish_state(shared: &SharedState, reason: &str) {
                                             &feed_checked),
             platform_supported: verdict.0,
             platform_reason: verdict.1,
+            download_path: download_paths.get(&a.repo).cloned(),
         }
     }).collect();
     let state = remote::StateFile {
@@ -3023,6 +3031,267 @@ fn verify_file(path: &PathBuf, asset: &Asset) -> Result<(), String> {
     Ok(())
 }
 
+// ---- delta acquire (bsdiff vs cached previous installer) ----
+
+enum DeltaOutcome {
+    /// Verified full installer on disk + status label.
+    Applied(PathBuf, String),
+    /// Reason + whether a manifest was present (fallback
+    /// vs plain full in the log/status wording).
+    Skip(String, bool),
+}
+
+/// Log + publish how an installer was acquired
+/// (delta-applied / full / fallback+reason / cache), so
+/// Companion reads delta-vs-full from state.json and the
+/// log bundle carries the same line.
+fn record_download_path(shared: &SharedState, repo: &str,
+                        label: String) {
+    diag::log(format!("download path {repo}: {label}"));
+    if let Ok(mut s) = shared.lock() {
+        s.download_paths.insert(repo.to_string(), label);
+    }
+    publish_state(shared, "download-path");
+}
+
+fn delta_platform() -> &'static str {
+    #[cfg(target_os = "macos")]
+    { "macos" }
+    #[cfg(not(target_os = "macos"))]
+    { "windows" }
+}
+
+/// Fetch a small asset fully into memory, capped, with its
+/// catalog size/digest verified. Used for the manifest.
+fn fetch_bytes_capped(asset: &Asset, cap: u64)
+    -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if asset.size > cap {
+        return Err(format!("{} is {} bytes, over {cap} cap",
+                           asset.name, asset.size));
+    }
+    let resp = ureq::get(&asset.url)
+        .set("User-Agent", "LaunchingReality")
+        .call().map_err(|e| match e {
+            ureq::Error::Status(code, _) =>
+                format!("HTTP {code} for {}", asset.name),
+            other => format!("transport error: {other}"),
+        })?;
+    diag::log_clock_skew(resp.header("date"));
+    let mut bytes = Vec::new();
+    resp.into_reader().take(cap + 1)
+        .read_to_end(&mut bytes).map_err(io_err)?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{} over {cap} cap", asset.name));
+    }
+    if asset.size > 0 && bytes.len() as u64 != asset.size {
+        return Err(format!("{} size mismatch ({} vs {})",
+                           asset.name, bytes.len(), asset.size));
+    }
+    if let Some(want) = asset.digest.strip_prefix("sha256:") {
+        if !crate::delta::sha256_hex(&bytes)
+            .eq_ignore_ascii_case(want) {
+            return Err(format!("{} digest mismatch",
+                               asset.name));
+        }
+    }
+    Ok(bytes)
+}
+
+/// Try to reconstruct `asset` from a cached previous
+/// installer + a bsdiff delta named by the release's
+/// delta-manifest.json. Every check the shared format
+/// requires, in order: manifest entry matches this
+/// platform/asset and the catalog size+digest; a delta's
+/// from_sha256 matches a verified cached installer; the
+/// delta download verifies size+SHA-256; the reconstructed
+/// bytes verify size+SHA-256 == full_sha256 (and the
+/// catalog digest) before the real installer name appears.
+/// Any failure is a Skip with its reason — the caller then
+/// does the full download. Nothing partial is installed.
+fn try_delta(app: &AppInfo, asset: &Asset,
+             manifest_asset: Option<&Asset>,
+             delta_assets: &[Asset]) -> DeltaOutcome {
+    let Some(manifest_asset) = manifest_asset else {
+        return DeltaOutcome::Skip(
+            "no-delta-manifest".into(), false);
+    };
+    let skip = |reason: String| DeltaOutcome::Skip(reason, true);
+    let bytes = match fetch_bytes_capped(
+        manifest_asset, crate::delta::MAX_MANIFEST_BYTES) {
+        Ok(b) => b,
+        Err(e) => return skip(format!("manifest-fetch: {e}")),
+    };
+    let manifest: crate::delta::Manifest =
+        match serde_json::from_slice(&bytes) {
+            Ok(m) => m,
+            Err(e) => return skip(format!(
+                "manifest-parse: {}", bounded_reason(&e.to_string()))),
+        };
+    let entry = match crate::delta::select(&manifest,
+            delta_platform(), &asset.name, asset.size,
+            &asset.digest) {
+        Ok(e) => e.clone(),
+        Err(reason) => return skip(reason),
+    };
+    let usable = crate::delta::usable_deltas(&entry);
+    if usable.is_empty() {
+        return skip(format!(
+            "no-usable-delta ({} listed)",
+            entry.deltas.len()));
+    }
+    // Previous installer bytes: installer cache only, and
+    // only bytes proven to hash to the delta's from_sha256.
+    let root = installcache::cache_root();
+    let mut chosen = None;
+    for d in &usable {
+        if let Some((cached, path)) =
+            installcache::verified_entry_by_sha(
+                &root, &d.from_sha256) {
+            if cached.size == d.from_size {
+                chosen = Some(((*d).clone(), path));
+                break;
+            }
+            diag::log(format!(
+                "delta {}: cached base size {} != manifest \
+                 from_size {}, not using it",
+                app.repo, cached.size, d.from_size));
+        }
+    }
+    let Some((delta, base_path)) = chosen else {
+        return skip(
+            "no-cached-previous-installer-matching-from-sha"
+                .into());
+    };
+    let Some(delta_asset) = delta_assets.iter()
+        .find(|a| a.name == delta.delta_asset) else {
+        return skip(format!(
+            "delta-asset-missing-from-release {}",
+            delta.delta_asset));
+    };
+    if delta_asset.size != delta.delta_size {
+        return skip(format!(
+            "delta-size-vs-catalog-mismatch manifest={} \
+             catalog={}", delta.delta_size, delta_asset.size));
+    }
+    if let Some(want) =
+        delta_asset.digest.strip_prefix("sha256:") {
+        if !delta.delta_sha256.eq_ignore_ascii_case(want) {
+            return skip(
+                "delta-sha-vs-catalog-mismatch".into());
+        }
+    }
+    diag::log(format!(
+        "delta {}: trying {} ({} bytes) against cached \
+         previous {} (from_sha256 {}…) to reconstruct {} \
+         ({} bytes)",
+        app.repo, delta.delta_asset, delta.delta_size,
+        diag::sanitize_spawn_arg(&base_path.to_string_lossy()),
+        &delta.from_sha256[..12], asset.name, asset.size));
+    // Download the delta beside the installers, stem +
+    // .download like every partial (never an exe name).
+    let dir = root.join("downloads");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return skip(format!("delta-dir: {}", io_err(e)));
+    }
+    let part = dir.join(format!("{}.download",
+                                delta.delta_asset));
+    let synth = Asset {
+        name: delta.delta_asset.clone(),
+        url: delta_asset.url.clone(),
+        size: delta.delta_size,
+        updated_at: delta_asset.updated_at.clone(),
+        digest: format!("sha256:{}", delta.delta_sha256),
+    };
+    let mut delta_bytes = None;
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            let _ = std::fs::remove_file(&part);
+        }
+        match download_once(&synth, &part) {
+            Ok(()) => match std::fs::read(&part) {
+                Ok(b) if b.len() as u64 == delta.delta_size
+                    && crate::delta::sha256_hex(&b)
+                        .eq_ignore_ascii_case(
+                            &delta.delta_sha256) => {
+                    delta_bytes = Some(b);
+                    break;
+                }
+                Ok(b) => last_err = format!(
+                    "delta verify failed ({} bytes, sha \
+                     mismatch or size)", b.len()),
+                Err(e) => last_err = format!(
+                    "delta read failed: {}", io_err(e)),
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    let _ = std::fs::remove_file(&part);
+    let Some(delta_bytes) = delta_bytes else {
+        return skip(format!("delta-download: {last_err}"));
+    };
+    let base = match std::fs::read(&base_path) {
+        Ok(b) if b.len() as u64 == delta.from_size
+            && crate::delta::sha256_hex(&b)
+                .eq_ignore_ascii_case(&delta.from_sha256) => b,
+        Ok(_) => return skip(
+            "cached-previous-changed-under-us".into()),
+        Err(e) => return skip(format!(
+            "cached-previous-read: {}", io_err(e))),
+    };
+    let started = std::time::Instant::now();
+    let full = match crate::delta::bsdiff_apply(
+        &base, &delta_bytes) {
+        Ok(f) => f,
+        Err(e) => return skip(format!("bsdiff-apply: {e}")),
+    };
+    if full.len() as u64 != entry.full_size
+        || !crate::delta::sha256_hex(&full)
+            .eq_ignore_ascii_case(&entry.full_sha256) {
+        return skip(format!(
+            "reconstructed-sha-mismatch ({} bytes)", full.len()));
+    }
+    // Verified reconstruction lands exactly like a verified
+    // download: stem.download, verify_file, then rename to
+    // the real installer name.
+    let stem = asset.name.rsplit_once('.')
+        .map(|(s, _)| s).unwrap_or(&asset.name);
+    let out_part = dir.join(format!("{stem}.download"));
+    let file = dir.join(&asset.name);
+    if let Err(e) = std::fs::write(&out_part, &full) {
+        let _ = std::fs::remove_file(&out_part);
+        return skip(format!("reconstructed-write: {}",
+                            io_err(e)));
+    }
+    if let Err(e) = verify_file(&out_part, asset) {
+        let _ = std::fs::remove_file(&out_part);
+        return skip(format!("reconstructed-verify: {e}"));
+    }
+    let _ = std::fs::remove_file(&file);
+    if let Err(e) = std::fs::rename(&out_part, &file) {
+        let _ = std::fs::remove_file(&out_part);
+        return skip(format!("reconstructed-rename: {}",
+                            io_err(e)));
+    }
+    let label = format!(
+        "delta-applied {} of {} bytes (saved {}, {:.1}s)",
+        delta.delta_size, asset.size,
+        asset.size.saturating_sub(delta.delta_size),
+        started.elapsed().as_secs_f32());
+    diag::log(format!(
+        "delta {}: reconstructed {} verified sha256 {}… \
+         at {}",
+        app.repo, asset.name, &entry.full_sha256[..12],
+        diag::sanitize_spawn_arg(&file.to_string_lossy())));
+    DeltaOutcome::Applied(file, label)
+}
+
+/// Bound an error string before it rides a log/status line.
+fn bounded_reason(s: &str) -> String {
+    s.chars().take(160).collect()
+}
+
 // ---- self-update helper (no cmd.exe, no batch file) ----
 // The old flow wrote self-install.cmd and ran it via
 // `cmd /C start "" /min`: CREATE_NO_WINDOW covered only the
@@ -3330,31 +3599,73 @@ fn install_app(app: &AppInfo, shared: &SharedState)
 fn install_app_version(app: &AppInfo, shared: &SharedState,
                        version: Option<&str>)
     -> Result<InstallRun, String> {
-    let asset = match version {
-        Some(v) => app.releases.iter().find(|r| r.version == v)
-            .and_then(|r| r.platform_asset().cloned())
-            .ok_or("that version has no installer for this platform")?,
-        None => app.platform_asset().cloned()
+    let (asset, manifest_asset, delta_assets) = match version {
+        Some(v) => {
+            let rel = app.releases.iter()
+                .find(|r| r.version == v)
+                .ok_or("that version has no installer for this platform")?;
+            (rel.platform_asset().cloned()
+                .ok_or("that version has no installer for this platform")?,
+             rel.delta_manifest.clone(),
+             rel.delta_assets.clone())
+        }
+        None => (app.platform_asset().cloned()
             .ok_or("no installer for this platform")?,
+            app.delta_manifest.clone(),
+            app.delta_assets.clone()),
     };
     set_busy(shared, &app.repo, "Downloading…");
     // Shared installer cache: a verified cached copy of this
     // exact asset (by SHA) is reused, not downloaded again.
+    // Otherwise a delta against the cached previous
+    // installer is tried first; any delta problem falls
+    // back to the full download, never a partial install.
     // Stage timings ride one summary line per attempt, so a
     // slow or failed update says which stage ate the time.
     let total_start = std::time::Instant::now();
     let root = installcache::cache_root();
     let (file, acquire_source) =
         match installcache::find_reusable(&root, &asset) {
-            Some(cached) => (cached, "cache"),
-            None => match download_verified(&asset) {
-                Ok(f) => (f, "download"),
-                Err(e) => {
-                    diag::log(format!(
-                        "install {}: stage timings acquire=download {:.1}s outcome=failed stage=acquire error={e}",
-                        app.name,
-                        total_start.elapsed().as_secs_f32()));
-                    return Err(e);
+            Some(cached) => {
+                record_download_path(shared, &app.repo,
+                    format!("cache {} bytes, no download",
+                            asset.size));
+                (cached, "cache")
+            }
+            None => match try_delta(app, &asset,
+                    manifest_asset.as_ref(), &delta_assets) {
+                DeltaOutcome::Applied(f, label) => {
+                    record_download_path(shared, &app.repo,
+                        label);
+                    (f, "delta")
+                }
+                DeltaOutcome::Skip(reason, had_manifest) => {
+                    // Path taken, named honestly: a release
+                    // with no usable delta is a plain full
+                    // download; a manifest that could not be
+                    // used is a fallback with its reason.
+                    let label = if had_manifest {
+                        format!("fallback {reason}; \
+                                 full {} bytes", asset.size)
+                    } else {
+                        format!("full {reason}; \
+                                 {} bytes", asset.size)
+                    };
+                    match download_verified(&asset) {
+                        Ok(f) => {
+                            record_download_path(
+                                shared, &app.repo, label);
+                            (f, "download")
+                        }
+                        Err(e) => {
+                            diag::log(format!(
+                                "install {}: stage timings acquire=download {:.1}s outcome=failed stage=acquire error={e}",
+                                app.name,
+                                total_start.elapsed()
+                                    .as_secs_f32()));
+                            return Err(e);
+                        }
+                    }
                 }
             },
         };

@@ -33,6 +33,13 @@ pub struct ReleaseOption {
     pub windows: Option<Asset>,
     pub macos: Option<Asset>,
     pub android: Option<Asset>,
+    /// delta-manifest.json asset of this release, if any.
+    #[serde(default)]
+    pub delta_manifest: Option<Asset>,
+    /// bsdiff delta assets of this release (never picked
+    /// as installers themselves).
+    #[serde(default)]
+    pub delta_assets: Vec<Asset>,
 }
 impl ReleaseOption {
     pub fn platform_asset(&self) -> Option<&Asset> {
@@ -66,6 +73,13 @@ pub struct AppInfo {
     /// digest against any of these, not just primary.
     #[serde(default)]
     pub android_variants: Vec<Asset>,
+    /// delta-manifest.json asset of the latest release, if
+    /// the release carries one (delta update path).
+    #[serde(default)]
+    pub delta_manifest: Option<Asset>,
+    /// bsdiff delta assets of the latest release.
+    #[serde(default)]
+    pub delta_assets: Vec<Asset>,
     pub web_url: String,        // web version, "" if none
     #[serde(default)]
     pub releases: Vec<ReleaseOption>, // for Choose version
@@ -286,7 +300,16 @@ fn classify(app: &mut AppInfo, assets: &[Asset]) {
     let mut best_win: Option<(i32, Asset)> = None;
     for a in assets {
         let n = a.name.to_ascii_lowercase();
-        if n.ends_with(".exe") && !n.contains("uninstall") {
+        if n == crate::delta::MANIFEST_NAME {
+            app.delta_manifest = Some(a.clone());
+        } else if n.ends_with(".bsdiff") || n.ends_with(".delta")
+            || n.contains(".delta.") {
+            // Delta payloads are never installers, whatever
+            // else their name contains.
+            if !app.delta_assets.iter().any(|v| v.name == a.name) {
+                app.delta_assets.push(a.clone());
+            }
+        } else if n.ends_with(".exe") && !n.contains("uninstall") {
             let mut score = 0;
             if n.contains("setup") { score += 4; }
             if n.contains("x64") || n.contains("amd64") { score += 2; }
@@ -426,6 +449,8 @@ fn app_from(repo: &serde_json::Value, releases: &[serde_json::Value],
             windows: holder.windows,
             macos: holder.macos,
             android: holder.android,
+            delta_manifest: holder.delta_manifest,
+            delta_assets: holder.delta_assets,
         });
     }
     app
@@ -2290,6 +2315,31 @@ mod tests {
         let b = Asset { name: "Picket-v1.3.0.exe".into(),
             ..a.clone() };
         assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+    #[test]
+    fn delta_assets_never_classify_as_installers() {
+        let mut app = AppInfo::default();
+        let a = |name: &str| Asset {
+            name: name.into(), url: "u".into(), size: 1,
+            updated_at: "t".into(), digest: String::new() };
+        classify(&mut app, &[
+            a("Homestead-Setup-v2.12.0.exe"),
+            a("Homestead-Setup-v2.12.0.exe.bsdiff"),
+            a("Homestead-macOS-v2.12.0.dmg"),
+            a("Homestead-macOS-v2.12.0.dmg.bsdiff"),
+            a("Homestead.apk"),
+            a("Homestead.apk.bsdiff"),
+            a("delta-manifest.json"),
+        ]);
+        assert_eq!(app.windows.as_ref().unwrap().name,
+                   "Homestead-Setup-v2.12.0.exe");
+        assert_eq!(app.macos.as_ref().unwrap().name,
+                   "Homestead-macOS-v2.12.0.dmg");
+        assert_eq!(app.android.as_ref().unwrap().name,
+                   "Homestead.apk");
+        assert_eq!(app.delta_assets.len(), 3);
+        assert_eq!(app.delta_manifest.as_ref().unwrap().name,
+                   "delta-manifest.json");
     }
     #[test]
     fn rate_limit_backoff_decision() {

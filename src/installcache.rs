@@ -389,6 +389,27 @@ pub fn clear_pending(root: &PathBuf, repo: &str) {
     }
 }
 
+/// A cached installer by exact SHA-256, fully verified
+/// (size + hash of the bytes on disk). The delta path's
+/// "previous installer": reconstruction only ever starts
+/// from bytes proven to be the delta's from_sha256.
+pub fn verified_entry_by_sha(root: &PathBuf, sha: &str)
+    -> Option<(Entry, PathBuf)> {
+    let index = load_index(root);
+    let entry = index.entries.get(
+        &sha.to_ascii_lowercase())?.clone();
+    if verify_entry(root, &entry) {
+        let path = entry_path(root, &entry);
+        Some((entry, path))
+    } else {
+        diag::log(format!(
+            "installer cache: entry {}… failed SHA \
+             verification, not usable as a delta base",
+            &sha[..sha.len().min(12)]));
+        None
+    }
+}
+
 /// The previous installer kept for rollback, if its entry
 /// and file are present at the recorded size. (Full SHA
 /// verification runs at rollback time, not on every state

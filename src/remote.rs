@@ -186,6 +186,12 @@ pub struct AppState {
     pub platform_supported: bool,
     #[serde(default)]
     pub platform_reason: String,
+    /// How the last installer for this app was acquired:
+    /// "delta-applied …", "full …", "fallback …", or
+    /// "cache …"; null when nothing was acquired this
+    /// session. Companion shows delta-vs-full from this.
+    #[serde(default)]
+    pub download_path: Option<String>,
 }
 
 fn default_true() -> bool { true }
@@ -671,6 +677,9 @@ mod tests {
                 catalog_feed_at: Some(1798489600),
                 platform_supported: true,
                 platform_reason: String::new(),
+                download_path: Some(
+                    "delta-applied 900000 of 33000000 bytes"
+                        .into()),
             }],
         };
         let v: serde_json::Value =

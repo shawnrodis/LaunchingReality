@@ -11,6 +11,19 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2026-12-31 (v0.1.0):** updates can download a
+small delta instead of the whole installer when a release
+carries a `delta-manifest.json` and my installer cache
+holds the exact previous installer it was made from. I
+rebuild the full installer locally and verify its SHA-256
+before installing; anything that does not check out falls
+back to the full download, and the log and `state.json`
+say which path each update took. While the window is
+hidden in the tray or minimized I also stop drawing frames
+entirely — checks, updates, and remote commands keep
+running in the background, and the window redraws fresh
+when it comes back. Same v0.1.0, rebuilt in place.
+
 ## How it works
 
 - Card grid of every app: icon, description, download size,

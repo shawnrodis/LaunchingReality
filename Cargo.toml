@@ -23,6 +23,9 @@ png = "0.17"
 dirs = "6"
 qrcode = { version = "0.14", default-features = false }
 sha2 = "0.10"
+# BSDIFF40 delta apply: bzip2 blocks; 0.6 defaults to the
+# pure-Rust libbz2-rs-sys decoder, no C toolchain joins.
+bzip2 = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 fs2 = "0.4"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
