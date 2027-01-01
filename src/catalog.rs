@@ -1852,7 +1852,24 @@ fn load_icon_checks() -> HashMap<String, i64> {
         .unwrap_or_default()
 }
 
+/// My own icon lives embedded in the binary, so it was
+/// never written to the icon cache — anything reading
+/// the cache from outside (Homestead's broker serving
+/// Companion tile icons) found no LaunchingReality.png
+/// and 404'd. Write the embedded icon into the cache
+/// like every other repo's. Returns true when written.
+fn ensure_self_icon_in(icons: &std::path::Path) -> bool {
+    let bytes: &[u8] = include_bytes!("../assets/icon.png");
+    let path = icons.join("LaunchingReality.png");
+    if std::fs::read(&path).map(|b| b == bytes)
+        .unwrap_or(false) {
+        return false;
+    }
+    write_atomic_bytes(&path, bytes)
+}
+
 pub fn refresh_icons(repos: &[String]) {
+    ensure_self_icon_in(&icons_dir());
     // Icons change rarely: only fetch missing ones, or recheck
     // at most daily — not 11 raw requests on every 5-min pass.
     // A missing/corrupt copy of an icon we once had (ETag on
@@ -2171,6 +2188,21 @@ mod tests {
         assert_eq!(icon_target_px(0.0), 144);
         assert_eq!(icon_target_px(f32::NAN), 144);
     }
+    #[test]
+    fn self_icon_written_to_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "lr-self-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(ensure_self_icon_in(&dir));
+        let bytes = std::fs::read(
+            dir.join("LaunchingReality.png")).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
+        // Second pass is a no-op (mtime preserved).
+        assert!(!ensure_self_icon_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn icon_thumb_caches_at_display_size() {
         let dir = thumb_test_dir("cache");

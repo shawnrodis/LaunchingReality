@@ -22,7 +22,11 @@ say which path each update took. While the window is
 hidden in the tray or minimized I also stop drawing frames
 entirely — checks, updates, and remote commands keep
 running in the background, and the window redraws fresh
-when it comes back. Same v0.1.0, rebuilt in place.
+when it comes back. Patched 2026-12-31: my own icon is
+written into the icon cache like every other app's, so
+Companion's Launching Reality tile can show it instead
+of an initial-letter placeholder. Same v0.1.0, rebuilt
+in place.
 
 ## How it works
 
