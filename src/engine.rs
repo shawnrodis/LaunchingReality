@@ -473,8 +473,30 @@ pub fn log_startup_state() {
         cache.exists()));
     if !exe.exists() || exe_size == 0 {
         diag::log(
-            "defender-check: own exe missing/empty at startup \
-             quarantine_suspected=true");
+            "defender-check: own exe_missing=true at startup \
+             quarantine_suspected=unknown \
+             cause=unknown-check-protection-history");
+    }
+    // The installer keeps the previous exe as .old until
+    // a healthy launch of the new one: this launch is
+    // that proof, so the backup can go. If the new exe
+    // is quarantined before it ever runs, .old remains
+    // beside the shortcut target for manual restore
+    // instead of the folder being left empty.
+    if exe.exists() && exe_size > 0
+        && exe.file_name().map(|n| n == "LaunchingReality.exe")
+            .unwrap_or(false) {
+        let old = exe.with_extension("exe.old");
+        if old.exists() {
+            match std::fs::remove_file(&old) {
+                Ok(()) => diag::log(
+                    "startup: healthy launch confirmed, \
+                     removed previous-exe backup .old"),
+                Err(e) => diag::log(format!(
+                    "startup: could not remove previous-exe \
+                     backup .old: {e}")),
+            }
+        }
     }
 }
 
@@ -1247,35 +1269,141 @@ fn invalidate_detect_cache() {
 // spawning those on every detection pass is exactly the
 // shape Defender quarantined as a Trojan on 2026-12-28.
 
-/// Open HKCU/HKLM subkey read-only; None when absent.
+/// Registry access bits, mirrored from the windows crate
+/// constants (KEY_QUERY_VALUE=1, KEY_ENUMERATE_SUB_KEYS=8,
+/// KEY_WOW64_64KEY=0x100, KEY_WOW64_32KEY=0x200) so the
+/// mask decision is pure and testable off Windows. Field
+/// 2027-01-01: the uninstall key was opened with
+/// KEY_QUERY_VALUE only, and RegEnumKeyExW requires
+/// KEY_ENUMERATE_SUB_KEYS — enumeration failed with
+/// access denied, uninstall-registry detection was dead,
+/// and only known-folder detection found anything.
+/// Every read open now asks for query + enumerate.
+const REG_KEY_QUERY_VALUE: u32 = 0x0001;
+const REG_KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+const REG_KEY_WOW64_64KEY: u32 = 0x0100;
+const REG_KEY_WOW64_32KEY: u32 = 0x0200;
+
+/// Which registry view to open: the 64-bit view, or the
+/// 32-bit (WOW64) view where 32-bit NSIS installers
+/// register. Asked for explicitly with KEY_WOW64_*KEY
+/// instead of spelling WOW6432Node into the path, which
+/// only works from a 64-bit process and silently reads
+/// the wrong place from any other bitness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize,
+         Deserialize)]
+enum RegView { View64, View32 }
+impl RegView {
+    fn bits(self) -> u32 {
+        match self {
+            RegView::View64 => REG_KEY_WOW64_64KEY,
+            RegView::View32 => REG_KEY_WOW64_32KEY,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            RegView::View64 => "64",
+            RegView::View32 => "32",
+        }
+    }
+}
+const REG_VIEWS: [RegView; 2] =
+    [RegView::View64, RegView::View32];
+
+/// Access mask for a read open in one view (pure):
+/// query values AND enumerate subkeys, always.
+fn reg_read_access(view: RegView) -> u32 {
+    REG_KEY_QUERY_VALUE | REG_KEY_ENUMERATE_SUB_KEYS
+        | view.bits()
+}
+
+/// One uninstall-registry entry, subkey name kept: fleet
+/// NSIS installers register under the repo name itself
+/// (…\Uninstall\LaunchingReality), so the subkey is a
+/// match key beside DisplayName, not noise to drop.
+#[derive(Clone, Debug, Default, PartialEq, Serialize,
+         Deserialize)]
+struct UninstallEntry {
+    subkey: String,
+    display_name: String,
+    version: String,
+    uninstall_string: String,
+    install_location: String,
+    display_icon: String,
+    hive: String,
+    view: String,
+}
+
+/// How an uninstall entry matches an app (pure): subkey
+/// equal to the repo (or the display name / its spaceless
+/// form) first, then DisplayName equal, then the old
+/// DisplayName-prefix rule. None = not this app.
+fn uninstall_entry_match(entry: &UninstallEntry,
+                         repo: &str, name: &str)
+    -> Option<&'static str> {
+    let sub = entry.subkey.trim();
+    if !sub.is_empty()
+        && (sub.eq_ignore_ascii_case(repo)
+            || sub.eq_ignore_ascii_case(name)
+            || sub.eq_ignore_ascii_case(
+                &name.replace(' ', ""))) {
+        return Some("subkey");
+    }
+    let display = entry.display_name.trim();
+    if display.is_empty() {
+        return None;
+    }
+    if display.eq_ignore_ascii_case(name)
+        || display.eq_ignore_ascii_case(repo) {
+        return Some("display-name");
+    }
+    if display.to_lowercase()
+        .starts_with(&name.to_lowercase()) {
+        return Some("display-name-prefix");
+    }
+    None
+}
+
+/// Open HKCU/HKLM subkey read-only in one view; None when
+/// absent. The mask comes from reg_read_access, built
+/// from the crate constants so a constant drift breaks
+/// the build instead of detection.
 #[cfg(target_os = "windows")]
-fn reg_open(hive: &str, subkey: &str)
+fn reg_open_view(hive: &str, subkey: &str, view: RegView)
     -> Option<windows::Win32::System::Registry::HKEY> {
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::{
         RegOpenKeyExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-        KEY_QUERY_VALUE,
+        KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE,
+        KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_SAM_FLAGS,
     };
+    debug_assert_eq!(KEY_QUERY_VALUE.0, REG_KEY_QUERY_VALUE);
+    debug_assert_eq!(KEY_ENUMERATE_SUB_KEYS.0,
+                     REG_KEY_ENUMERATE_SUB_KEYS);
+    debug_assert_eq!(KEY_WOW64_64KEY.0, REG_KEY_WOW64_64KEY);
+    debug_assert_eq!(KEY_WOW64_32KEY.0, REG_KEY_WOW64_32KEY);
     let root = if hive == "HKLM" { HKEY_LOCAL_MACHINE }
                else { HKEY_CURRENT_USER };
     unsafe {
         let mut key = Default::default();
         if RegOpenKeyExW(root, &HSTRING::from(subkey), Some(0),
-                         KEY_QUERY_VALUE, &mut key).0 == 0 {
+                         REG_SAM_FLAGS(reg_read_access(view)),
+                         &mut key).0 == 0 {
             Some(key)
         } else { None }
     }
 }
 
-/// One string value (REG_SZ / REG_EXPAND_SZ, %VAR% expanded).
+/// One string value (REG_SZ / REG_EXPAND_SZ, %VAR% expanded)
+/// from one registry view.
 #[cfg(target_os = "windows")]
-fn reg_string(hive: &str, subkey: &str, name: &str)
-    -> Option<String> {
+fn reg_string_view(hive: &str, subkey: &str, name: &str,
+                   view: RegView) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegQueryValueExW, REG_VALUE_TYPE,
     };
-    let key = reg_open(hive, subkey)?;
+    let key = reg_open_view(hive, subkey, view)?;
     let out = unsafe {
         let mut ty = REG_VALUE_TYPE(0);
         let mut len = 0u32;
@@ -1312,15 +1440,28 @@ fn reg_string(hive: &str, subkey: &str, name: &str)
     out
 }
 
-/// Subkey names under hive\subkey.
+/// One string value from the 64-bit view.
 #[cfg(target_os = "windows")]
-fn reg_subkeys(hive: &str, subkey: &str) -> Vec<String> {
+fn reg_string(hive: &str, subkey: &str, name: &str)
+    -> Option<String> {
+    reg_string_view(hive, subkey, name, RegView::View64)
+}
+
+/// Subkey names under hive\subkey in one view, plus the
+/// enumeration error when it failed for a reason other
+/// than running out of subkeys (234) — an access-denied
+/// here is exactly the 2027-01-01 defect shape and must
+/// be named, never read as "no entries".
+#[cfg(target_os = "windows")]
+fn reg_subkeys_view(hive: &str, subkey: &str, view: RegView)
+    -> (Vec<String>, Option<u32>) {
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW,
     };
-    let Some(key) = reg_open(hive, subkey) else {
-        return Vec::new() };
+    let Some(key) = reg_open_view(hive, subkey, view) else {
+        return (Vec::new(), None) };
     let mut out = Vec::new();
+    let mut error = None;
     for idx in 0..4096u32 {
         let mut buf = vec![0u16; 512];
         let mut len = buf.len() as u32;
@@ -1329,47 +1470,90 @@ fn reg_subkeys(hive: &str, subkey: &str) -> Vec<String> {
                 Some(windows::core::PWSTR(buf.as_mut_ptr())),
                 &mut len, None, None, None, None)
         };
-        if rc.0 != 0 { break; }
+        if rc.0 != 0 {
+            // 234 = ERROR_NO_MORE_ITEMS, the normal end.
+            if rc.0 != 234 { error = Some(rc.0); }
+            break;
+        }
         buf.truncate(len as usize);
         out.push(String::from_utf16_lossy(&buf));
     }
     unsafe { let _ = RegCloseKey(key); }
-    out
+    (out, error)
 }
 
-/// (display_name, version, uninstall_string, install_location,
-/// display_icon) for every uninstall entry. Cached within a
-/// pass like the old probe output was.
+/// Every uninstall entry in both hives and both views,
+/// subkey names kept, duplicates across views folded.
+/// Cached within a pass like the old probe output was.
+/// The enumeration tally logs on transition: zero entries
+/// (or an enumeration error) is a detection failure to
+/// name, never a quiet "nothing installed".
 #[cfg(target_os = "windows")]
-fn uninstall_entries() -> Vec<(String, String, String, String, String)> {
+fn uninstall_entries() -> Vec<UninstallEntry> {
     if let Some(cached) = detect_cache_get("uninstall-entries") {
         if let Ok(v) = serde_json::from_str(&cached) { return v; }
     }
-    let mut out = Vec::new();
-    // WOW6432Node included: 32-bit NSIS installers (Utility
-    // Closet) register there and were invisible before.
-    for (hive, wow) in [("HKCU", ""), ("HKLM", ""),
-                        ("HKLM", r"WOW6432Node\"),
-                        ("HKCU", r"WOW6432Node\")] {
-        let base = format!(
-            r"Software\{wow}Microsoft\Windows\CurrentVersion\Uninstall");
-        for sub in reg_subkeys(hive, &base) {
-            let key = format!(r"{base}\{sub}");
-            let get = |n: &str| reg_string(hive, &key, n)
-                .unwrap_or_default();
-            let name = get("DisplayName");
-            if name.is_empty() { continue; }
-            out.push((name, get("DisplayVersion"),
-                      get("UninstallString"),
-                      get("InstallLocation"), get("DisplayIcon")));
+    let mut out: Vec<UninstallEntry> = Vec::new();
+    let mut tally: Vec<String> = Vec::new();
+    for hive in ["HKCU", "HKLM"] {
+        for view in REG_VIEWS {
+            let base = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+            let (subs, error) =
+                reg_subkeys_view(hive, base, view);
+            tally.push(format!("{hive}/{}={}{}", view.label(),
+                subs.len(),
+                error.map(|e| format!("(enum_error={e})"))
+                    .unwrap_or_default()));
+            for sub in subs {
+                let key = format!(r"{base}\{sub}");
+                let get = |n: &str| reg_string_view(
+                    hive, &key, n, view).unwrap_or_default();
+                let entry = UninstallEntry {
+                    subkey: sub,
+                    display_name: get("DisplayName"),
+                    version: get("DisplayVersion"),
+                    uninstall_string: get("UninstallString"),
+                    install_location: get("InstallLocation"),
+                    display_icon: get("DisplayIcon"),
+                    hive: hive.to_string(),
+                    view: view.label().to_string(),
+                };
+                // Keep an entry with no DisplayName when
+                // its subkey or uninstaller can still
+                // match an app; drop pure noise.
+                if entry.display_name.is_empty()
+                    && entry.uninstall_string.is_empty()
+                    && entry.install_location.is_empty()
+                    && entry.display_icon.is_empty() {
+                    continue;
+                }
+                // HKCU's views largely share one store;
+                // the same entry seen twice is one entry.
+                if out.iter().any(|e: &UninstallEntry|
+                    e.subkey.eq_ignore_ascii_case(
+                        &entry.subkey)
+                    && e.display_name == entry.display_name
+                    && e.uninstall_string
+                        == entry.uninstall_string) {
+                    continue;
+                }
+                out.push(entry);
+            }
         }
     }
+    diag::log_transition("uninstall-registry-enumeration",
+        format!(
+            "uninstall-registry enumeration: {} total={} \
+             access=query+enumerate views=64+32{}",
+            tally.join(" "), out.len(),
+            if out.is_empty() {
+                " detection_error=no-uninstall-entries"
+            } else { "" }));
     if let Ok(s) = serde_json::to_string(&out) {
         detect_cache_put("uninstall-entries", s);
     }
     out
 }
-
 
 #[cfg(target_os = "windows")]
 fn strip_quotes_path(s: &str) -> String {
@@ -1462,10 +1646,11 @@ fn fill_version(app: &mut AppInfo) {
         }
     }
     for hive in ["HKCU", "HKLM"] {
-        for wow in ["", r"WOW6432Node\"] {
-            let key = format!(r"Software\{wow}{}", app.repo);
+        for view in REG_VIEWS {
+            let key = format!(r"Software\{}", app.repo);
             for want in ["DisplayVersion", "Version"] {
-                if let Some(v) = reg_string(hive, &key, want) {
+                if let Some(v) =
+                    reg_string_view(hive, &key, want, view) {
                     app.installed_version =
                         v.trim_start_matches('v').to_string();
                     return;
@@ -1489,7 +1674,7 @@ pub fn detect_all(apps: &mut [AppInfo]) {
     }
 }
 
-type UninstallEntries = Vec<(String, String, String, String, String)>;
+type UninstallEntries = Vec<UninstallEntry>;
 
 pub fn detect_installed(app: &mut AppInfo) {
     #[cfg(target_os = "windows")]
@@ -1510,9 +1695,10 @@ fn detect_installed_with(app: &mut AppInfo, entries: &UninstallEntries) {
 #[cfg(target_os = "windows")]
 fn registry_install_dir(app: &AppInfo) -> Option<PathBuf> {
     for hive in ["HKCU", "HKLM"] {
-        for wow in ["", r"WOW6432Node\"] {
-            let key = format!(r"Software\{wow}{}", app.repo);
-            if let Some(v) = reg_string(hive, &key, "InstallDir") {
+        for view in REG_VIEWS {
+            let key = format!(r"Software\{}", app.repo);
+            if let Some(v) = reg_string_view(
+                hive, &key, "InstallDir", view) {
                 return Some(PathBuf::from(strip_quotes_path(&v)));
             }
         }
@@ -1668,7 +1854,7 @@ fn shortcut_target_uncached(app: &AppInfo) -> Option<PathBuf> {
             diag::log_transition(
                 &format!("shortcut-target-missing-{}", app.repo),
                 format!(
-                    "defender-check: {} shortcut {} target {}                      missing quarantine_suspected=true",
+                    "defender-check: {} shortcut {} target {} exe_missing=true quarantine_suspected=unknown cause=unknown-check-protection-history",
                     app.name,
                     diag::sanitize_spawn_arg(
                         &link.to_string_lossy()),
@@ -1697,6 +1883,96 @@ fn detect_installed_body_entries(app: &mut AppInfo,
 fn detect_installed_body(app: &mut AppInfo) {
     detect_installed_body_common(app, None);
 }
+/// Exe-presence watcher: remember the last time each
+/// app's exe was seen present, so a present -> missing
+/// transition logs the deleter window (last seen present
+/// .. first seen missing) instead of a bare "gone" that
+/// cannot be lined up against Protection History or an
+/// installer run. The transition line carries
+/// exe_missing=true, which drops a diagnostic copy in
+/// Downloads (diag::log). Cause stays unknown in the
+/// line: a quarantine, our own installer, and a manual
+/// delete all look the same from here.
+struct ExePresence {
+    exe_path: String,
+    present: bool,
+    last_present_epoch: u64,
+}
+static EXE_PRESENCE: std::sync::LazyLock<Mutex<
+    HashMap<String, ExePresence>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Pure transition decision: Some((window_start,
+/// window_end)) only when the same exe path was present
+/// before and is missing now. A path change (moved
+/// install) or a first sighting never fires.
+fn exe_missing_window(prev_path: &str, prev_present: bool,
+                      prev_last_present: u64,
+                      exe_path: &str, present: bool,
+                      now: u64) -> Option<(u64, u64)> {
+    if !prev_present || present || prev_path.is_empty() {
+        return None;
+    }
+    // Missing reads as an empty exe_path (not installed)
+    // or the same path no longer existing. A different
+    // non-empty path is a moved install, not a deletion.
+    if !exe_path.is_empty() && exe_path != prev_path {
+        return None;
+    }
+    Some((prev_last_present, now))
+}
+
+fn note_exe_presence(app: &AppInfo) {
+    let present = app.installed && !app.exe_path.is_empty()
+        && PathBuf::from(&app.exe_path).exists();
+    // Mid-install/uninstall the exe is legitimately in
+    // flight; keep the previous record so a still-missing
+    // exe fires once the action settles, not mid-swap.
+    let busy = app.busy.to_lowercase();
+    if ["installing", "downloading", "closing",
+        "uninstalling", "updating"].iter()
+        .any(|b| busy.contains(b)) {
+        return;
+    }
+    let now = now_epoch();
+    let transition = {
+        let Ok(mut map) = EXE_PRESENCE.lock() else { return };
+        let prev = map.get(&app.repo);
+        let window = prev.and_then(|p| exe_missing_window(
+            &p.exe_path, p.present, p.last_present_epoch,
+            &app.exe_path, present, now));
+        let prev_path = prev.map(|p| p.exe_path.clone())
+            .unwrap_or_default();
+        if present {
+            map.insert(app.repo.clone(), ExePresence {
+                exe_path: app.exe_path.clone(),
+                present: true,
+                last_present_epoch: now,
+            });
+        } else if window.is_some() {
+            // Fire once per disappearance: mark absent so
+            // repeat passes stay silent until it returns.
+            if let Some(p) = map.get_mut(&app.repo) {
+                p.present = false;
+            }
+        }
+        window.map(|w| (w, prev_path))
+    };
+    if let Some(((start, end), prev_path)) = transition {
+        diag::log(format!(
+            "exe-presence {}: transition present->missing \
+             exe_missing=true exe={} deleter_window={}..{} \
+             window_secs={} source={} registry_subkey={} \
+             registry_version={} quarantine_suspected=unknown \
+             cause=unknown-check-protection-history",
+            app.repo,
+            diag::sanitize_spawn_arg(&prev_path),
+            start, end, end.saturating_sub(start),
+            app.detect_source, app.registry_uninstall_subkey,
+            app.registry_display_version));
+    }
+}
+
 fn detect_installed_body_common(app: &mut AppInfo,
                                 entries: Option<&UninstallEntries>) {
     #[cfg(not(target_os = "windows"))]
@@ -1707,12 +1983,14 @@ fn detect_installed_body_common(app: &mut AppInfo,
     app.detect_source = "none".into();
     app.registry_display_version.clear();
     app.registry_install_location.clear();
+    app.registry_uninstall_subkey.clear();
     if app.is_self() {
         app.detect_source = "self".into();
         app.installed = true;
         app.installed_version = catalog::VERSION.into();
         app.exe_path = std::env::current_exe()
             .map(|p| p.display().to_string()).unwrap_or_default();
+        note_exe_presence(app);
         return;
     }
     #[cfg(target_os = "windows")]
@@ -1729,21 +2007,46 @@ fn detect_installed_body_common(app: &mut AppInfo,
                 app.name));
             return;
         }
-        // 1) Uninstall registry by display name.
+        // 1) Uninstall registry, matched by subkey name
+        // (the repo, as fleet NSIS writes it) as well as
+        // DisplayName. Subkey matches win over display
+        // matches: a stale display-name entry from another
+        // install must not shadow the repo's own key.
         let owned;
         let entries: &UninstallEntries = match entries {
             Some(e) => e,
             None => { owned = uninstall_entries(); &owned }
         };
-        for (name, ver, un, loc, icon) in entries {
-            if name.eq_ignore_ascii_case(&app.name)
-                || name.to_lowercase().starts_with(
-                    &app.name.to_lowercase()) {
+        let matched = entries.iter()
+            .filter_map(|e| uninstall_entry_match(
+                e, &app.repo, &app.name).map(|kind| (e, kind)))
+            .min_by_key(|(_, kind)| match *kind {
+                "subkey" => 0,
+                "display-name" => 1,
+                _ => 2,
+            });
+        if let Some((entry, kind)) = matched {
+            {
+                let (ver, un, loc, icon) = (
+                    &entry.version, &entry.uninstall_string,
+                    &entry.install_location,
+                    &entry.display_icon);
                 app.installed = true;
-                source = "uninstall-registry";
+                source = if kind == "subkey" {
+                    "uninstall-registry-subkey"
+                } else { "uninstall-registry" };
+                app.registry_uninstall_subkey =
+                    entry.subkey.clone();
                 app.installed_version = ver.clone();
                 app.registry_display_version = ver.clone();
                 app.registry_install_location = loc.clone();
+                diag::log_transition(
+                    &format!("registry-match-{}", app.repo),
+                    format!(
+                    "registry match {}: match={kind}                      subkey={} hive={} view={}                      display_name={:?} version={}                      install_location={}",
+                    app.repo, entry.subkey, entry.hive,
+                    entry.view, entry.display_name, ver,
+                    diag::sanitize_spawn_arg(loc)));
                 // InstallLocation is often absent; DisplayIcon and
                 // UninstallString still point into the install dir.
                 let mut dirs: Vec<PathBuf> = Vec::new();
@@ -1777,7 +2080,6 @@ fn detect_installed_body_common(app: &mut AppInfo,
                         }
                     }
                 }
-                break;
             }
         }
         // 2) The app's own Software\<Repo> InstallDir key
@@ -1821,24 +2123,33 @@ fn detect_installed_body_common(app: &mut AppInfo,
         }
         app.detect_source = source.into();
         if app.installed && app.exe_path.is_empty() {
-            // Registry/shortcut say installed, exe is gone:
-            // the Utility Closet field shape (shortcut
-            // remains, exe quarantined). Name it, and mark
-            // the source so state.json carries it too.
+            // Registry/shortcut say installed, exe is gone.
+            // That alone does not prove a quarantine — our
+            // own installer/uninstaller deletes exes too —
+            // so name it missing with the cause unknown;
+            // Protection History is the discriminator.
             app.detect_source =
-                format!("{source}+exe-missing-quarantine-suspected");
+                format!("{source}+exe-missing");
             diag::log_transition(
-                &format!("quarantine-suspected-{}", app.repo),
+                &format!("exe-missing-{}", app.repo),
                 format!(
-                    "defender-check: {} installed=true but exe                      missing (source={source} registry_version={}                      install_location={})                      quarantine_suspected=true",
-                    app.name, app.registry_display_version,
+                    "defender-check: {} installed=true but exe_missing=true (source={source} registry_subkey={} registry_version={} install_location={}) quarantine_suspected=unknown cause=unknown-check-protection-history",
+                    app.name, app.registry_uninstall_subkey,
+                    app.registry_display_version,
                     diag::sanitize_spawn_arg(
                         &app.registry_install_location)));
         }
         diag::log_transition(
             &format!("detect-source-{}", app.repo), format!(
-            "detect {}: source={source} installed={} exe={} candidates={:?}",
-            app.name, app.installed, app.exe_path,
+            "detect {}: source={source} installed={} exe={} exe_exists={} registry_subkey={} registry_version={} registry_location={} candidates={:?}",
+            app.name, app.installed,
+            diag::sanitize_spawn_arg(&app.exe_path),
+            !app.exe_path.is_empty()
+                && PathBuf::from(&app.exe_path).exists(),
+            app.registry_uninstall_subkey,
+            app.registry_display_version,
+            diag::sanitize_spawn_arg(
+                &app.registry_install_location),
             exe_candidates(app)));
     }
     #[cfg(target_os = "windows")]
@@ -1872,6 +2183,7 @@ fn detect_installed_body_common(app: &mut AppInfo,
                             version={:?} source=Info.plist",
                             app.name, bundle.display(),
                             app.installed_version));
+                    note_exe_presence(app);
                     return;
                 }
             }
@@ -1879,6 +2191,7 @@ fn detect_installed_body_common(app: &mut AppInfo,
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     { let _ = exe_candidates(app); }
+    note_exe_presence(app);
 }
 
 /// Does a process belong to the app at exe_path? Windows:
@@ -2305,6 +2618,26 @@ fn self_patch_owed(build_stamp_epoch: u64,
 /// copy at the latest version was the field complaint
 /// (File Namer AI on Mac, 2026-12-30). Unknown installed
 /// version and newer-than-catalog still read Unknown.
+/// Tile-vs-record discrepancy (pure): the tile will read
+/// Install (not installed) while the tracked record says
+/// this exact latest fingerprint was already landed here.
+/// That is a detection failure to name — field
+/// 2027-01-01, installed apps read Install while their
+/// tracked/catalog state was current — never a quiet
+/// Install button. A tracked record for an older
+/// fingerprint is not a discrepancy: the app may really
+/// have been uninstalled since.
+fn install_tile_discrepancy(installed: bool,
+                            tracked_fingerprint: &str,
+                            tracked_at_install: bool,
+                            latest_fingerprint: &str)
+    -> bool {
+    !installed
+        && tracked_at_install
+        && !latest_fingerprint.is_empty()
+        && tracked_fingerprint == latest_fingerprint
+}
+
 fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
     let (reason, fp_state) = assess_inner(app, tracked);
     // Tile timestamps, filled on every pass so a just-landed
@@ -2324,18 +2657,65 @@ fn assess(app: &mut AppInfo, tracked: &mut HashMap<String, Tracked>) {
     } else {
         "current"
     };
+    let tracked_fp = tracked.get(&app.repo)
+        .map(|t| t.fingerprint.as_str()).unwrap_or_default();
+    let tracked_at_install = tracked.get(&app.repo)
+        .map(|t| t.at_install).unwrap_or(false);
+    let latest_fp = app.platform_asset()
+        .map(|a| a.fingerprint()).unwrap_or_default();
+    // Per-tile verdict on transition, with the detection
+    // evidence beside it: source, registry traces, exe
+    // presence, and both fingerprints — a wrong tile in a
+    // field log names which link lied.
     diag::log_transition(
         &format!("verdict-{}", app.repo), format!(
         "verdict {}: installed={} installed_version={} \
-         latest={} verdict={verdict} \
-         fingerprint_state={fp_state} asset={} reason={reason}",
+         latest={} verdict={verdict} source={} \
+         registry_subkey={} registry_version={} \
+         registry_location={} exe={} exe_exists={} \
+         fingerprint_state={fp_state} tracked_fp={} \
+         tracked_at_install={tracked_at_install} \
+         latest_fp={} asset={} reason={reason}",
         app.repo, app.installed,
         if app.installed_version.is_empty() { "unknown" }
             else { &app.installed_version },
         if app.version.is_empty() { "unknown" }
             else { &app.version },
+        if app.detect_source.is_empty() { "none" }
+            else { &app.detect_source },
+        app.registry_uninstall_subkey,
+        app.registry_display_version,
+        diag::sanitize_spawn_arg(
+            &app.registry_install_location),
+        diag::sanitize_spawn_arg(&app.exe_path),
+        !app.exe_path.is_empty()
+            && PathBuf::from(&app.exe_path).exists(),
+        diag::fingerprint_short(tracked_fp),
+        diag::fingerprint_short(&latest_fp),
         app.platform_asset().map(|a| a.name.as_str())
             .unwrap_or("none")));
+    if install_tile_discrepancy(app.installed, tracked_fp,
+                                 tracked_at_install,
+                                 &latest_fp) {
+        diag::log_transition(
+            &format!("discrepancy-{}", app.repo), format!(
+            "discrepancy {}: tile=Install installed=false \
+             source={} but tracked fingerprint {} matches \
+             latest {} (landed here before) \
+             registry_subkey={} registry_version={} \
+             exe={} exe_exists={} \
+             detection_error=installed-app-not-detected",
+            app.repo,
+            if app.detect_source.is_empty() { "none" }
+                else { &app.detect_source },
+            diag::fingerprint_short(tracked_fp),
+            diag::fingerprint_short(&latest_fp),
+            app.registry_uninstall_subkey,
+            app.registry_display_version,
+            diag::sanitize_spawn_arg(&app.exe_path),
+            !app.exe_path.is_empty()
+                && PathBuf::from(&app.exe_path).exists()));
+    }
 }
 
 /// Returns (reason, fingerprint_state) for the verdict log.
@@ -3268,7 +3648,9 @@ fn try_delta(app: &AppInfo, asset: &Asset,
         let _ = std::fs::remove_file(&out_part);
         return skip(format!("reconstructed-verify: {e}"));
     }
-    let _ = std::fs::remove_file(&file);
+    // Rename replaces the previous verified installer in
+    // one step; deleting it first would leave a window
+    // with no installer at all if the rename then failed.
     if let Err(e) = std::fs::rename(&out_part, &file) {
         let _ = std::fs::remove_file(&out_part);
         return skip(format!("reconstructed-rename: {}",
@@ -4018,6 +4400,10 @@ pub fn run_force_update_helper_if_requested() -> bool {
                  repo={repo} {}",
                 helper.label(), std::process::id(),
                 process_elevation(std::process::id())));
+            // Before any kill: a SYSTEM-owned target is
+            // denied to an elevated token without
+            // SeDebugPrivilege enabled (field 2027-01-01).
+            enable_se_debug_privilege("elevated-helper");
             let shared: SharedState =
                 Arc::new(Mutex::new(Shared {
                     prefs: load_prefs(),
@@ -4468,21 +4854,65 @@ fn uninstall_app_inner(app: &AppInfo) -> Result<(), String> {
         return Err(
             "Launching Reality cannot uninstall itself".into());
     }
-    diag::log(format!("uninstall {}", app.name));
+    // Audit line with the detection evidence: which
+    // source said this app is installed, and where.
+    diag::log(format!(
+        "uninstall audit {}: start source={} \
+         registry_subkey={} registry_version={} \
+         registry_location={} exe={} exe_exists={} \
+         installed_version={} launcher_elevated={}",
+        app.repo,
+        if app.detect_source.is_empty() { "none" }
+            else { &app.detect_source },
+        app.registry_uninstall_subkey,
+        app.registry_display_version,
+        diag::sanitize_spawn_arg(
+            &app.registry_install_location),
+        diag::sanitize_spawn_arg(&app.exe_path),
+        !app.exe_path.is_empty()
+            && PathBuf::from(&app.exe_path).exists(),
+        app.installed_version, self_elevated()));
+    let result = uninstall_app_run(app);
+    diag::log(format!(
+        "uninstall audit {}: end source={} result={}",
+        app.repo,
+        if app.detect_source.is_empty() { "none" }
+            else { &app.detect_source },
+        match &result {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("failed: {e}"),
+        }));
+    result
+}
+
+fn uninstall_app_run(app: &AppInfo) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        for (name, _v, un, _l, _i) in uninstall_entries() {
-            if name.eq_ignore_ascii_case(&app.name) && !un.is_empty() {
+        for entry in uninstall_entries() {
+            let Some(kind) = uninstall_entry_match(
+                &entry, &app.repo, &app.name) else {
+                continue };
+            let un = &entry.uninstall_string;
+            if !un.is_empty() {
                 // UninstallString is a quoted exe path: run
                 // it directly with /S, never through cmd /C
                 // (a shell child is a Defender trigger shape).
-                let un_path = PathBuf::from(strip_quotes_path(&un));
+                let un_path = PathBuf::from(strip_quotes_path(un));
+                diag::log(format!(
+                    "uninstall {}: registry match={kind} \
+                     subkey={} hive={} view={} \
+                     uninstaller={} exists={}",
+                    app.repo, entry.subkey, entry.hive,
+                    entry.view,
+                    diag::sanitize_spawn_arg(
+                        &un_path.to_string_lossy()),
+                    un_path.exists()));
                 if needs_elevation(app) && !self_elevated() {
                     return run_elevated(&un_path, "/S", &app.name);
                 }
                 if !un_path.exists() {
                     diag::log(format!(
-                        "defender-check: uninstaller missing for                          {} at {} quarantine_suspected=true",
+                        "defender-check: uninstaller exe_missing=true for {} at {} quarantine_suspected=unknown cause=unknown-check-protection-history",
                         app.name,
                         diag::sanitize_spawn_arg(
                             &un_path.to_string_lossy())));
@@ -4508,6 +4938,13 @@ fn uninstall_app_inner(app: &AppInfo) -> Result<(), String> {
             if let Some(dir) = PathBuf::from(&app.exe_path).parent() {
                 let un = dir.join("Uninstall.exe");
                 if un.exists() {
+                    diag::log(format!(
+                        "uninstall {}: no registry uninstaller, \
+                         using install-dir {} source={}",
+                        app.repo,
+                        diag::sanitize_spawn_arg(
+                            &un.to_string_lossy()),
+                        app.detect_source));
                     let status = run_captured(
                         &format!("uninstall:{}", app.name),
                         &un.to_string_lossy(), &["/S".into()])
@@ -4844,6 +5281,8 @@ fn windows_autostart(prefs: &Prefs, exe: &std::path::Path) {
     };
 
     // Migrate the old Run value away (registry API only).
+    // Mask audit: RegDeleteValueW needs KEY_SET_VALUE;
+    // no enumeration happens here, so no enumerate bit.
     let run_present = reg_string(
         "HKCU",
         r"Software\Microsoft\Windows\CurrentVersion\Run",
@@ -6423,33 +6862,201 @@ fn process_elevation(pid: u32) -> String {
                 il = format!("{il}(0x{rid:x})");
             }
         }
+        // Session + owner kind: a SYSTEM-owned target in
+        // session 0 is a different kill problem than an
+        // elevated copy in the user's session.
+        let mut session = u32::MAX;
+        {
+            use windows_sys::Win32::System::RemoteDesktop::
+                ProcessIdToSessionId;
+            if ProcessIdToSessionId(pid, &mut session) == 0 {
+                session = u32::MAX;
+            }
+        }
+        let mut owner = "unknown";
+        {
+            use windows_sys::Win32::Security::{
+                TokenUser, TOKEN_USER};
+            use windows_sys::Win32::Security::Authorization::
+                ConvertSidToStringSidW;
+            let mut ubuf = [0u8; 512];
+            let mut ulen = 0u32;
+            if GetTokenInformation(token, TokenUser,
+                ubuf.as_mut_ptr() as *mut _,
+                ubuf.len() as u32, &mut ulen) != 0 {
+                let user = &*(ubuf.as_ptr()
+                    as *const TOKEN_USER);
+                let mut sid_str: windows_sys::core::PWSTR =
+                    std::ptr::null_mut();
+                if ConvertSidToStringSidW(
+                    user.User.Sid, &mut sid_str) != 0
+                    && !sid_str.is_null() {
+                    let mut units = Vec::new();
+                    let mut p = sid_str;
+                    while *p != 0 { units.push(*p); p = p.add(1); }
+                    let sid = String::from_utf16_lossy(&units);
+                    owner = owner_kind_from_sid(&sid);
+                    windows_sys::Win32::Foundation::LocalFree(
+                        sid_str as *mut _);
+                }
+            }
+        }
         CloseHandle(token); CloseHandle(h);
-        format!("elevated={elevated} integrity={il}")
+        format!("elevated={elevated} integrity={il} \
+                 session={} owner={owner}",
+            if session == u32::MAX { "unknown".to_string() }
+            else { session.to_string() })
     }
 }
 #[cfg(not(target_os = "windows"))]
 fn process_elevation(_pid: u32) -> String { "elevated=n/a".into() }
 
+/// Owner kind from a SID string (pure): SYSTEM and the
+/// service accounts are the targets an elevated kill can
+/// still be denied on; a plain user SID is not named in
+/// full in the log.
+fn owner_kind_from_sid(sid: &str) -> &'static str {
+    match sid {
+        "S-1-5-18" => "system",
+        "S-1-5-19" => "local-service",
+        "S-1-5-20" => "network-service",
+        s if s.starts_with("S-1-5-80-") => "service",
+        s if s.starts_with("S-1-5-21-") => "user",
+        "" => "unknown",
+        _ => "other",
+    }
+}
+
+/// Enable SeDebugPrivilege on this process token and say
+/// exactly how it went. An elevated (even SYSTEM-
+/// integrity) helper was still denied TerminateProcess
+/// error 5 on a Utility Closet pid in the field
+/// (2027-01-01): without SeDebug enabled, a target owned
+/// by SYSTEM / another account keeps its DACL. Enabling
+/// is attempted in the elevated helper before any kill,
+/// and retried once from the kill path itself.
+/// AdjustTokenPrivileges returns nonzero even when the
+/// privilege is not held — ERROR_NOT_ALL_ASSIGNED (1300)
+/// is the real verdict, so it is checked explicitly.
+#[cfg(target_os = "windows")]
+fn enable_se_debug_privilege(context: &str) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW,
+        LUID_AND_ATTRIBUTES, SE_DEBUG_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken};
+    let result = unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token) == 0 {
+            format!("failed open-token error={}",
+                    GetLastError())
+        } else {
+            let mut luid: LUID = std::mem::zeroed();
+            let out = if LookupPrivilegeValueW(
+                std::ptr::null(), SE_DEBUG_NAME,
+                &mut luid) == 0 {
+                format!("failed lookup error={}",
+                        GetLastError())
+            } else {
+                let privileges = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let ok = AdjustTokenPrivileges(
+                    token, 0, &privileges,
+                    std::mem::size_of::<TOKEN_PRIVILEGES>()
+                        as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut());
+                let err = GetLastError();
+                if ok == 0 {
+                    format!("failed adjust error={err}")
+                } else if err == 1300 {
+                    // ERROR_NOT_ALL_ASSIGNED: the token
+                    // does not hold SeDebugPrivilege
+                    // (unelevated, or stripped).
+                    "not-held error=1300".to_string()
+                } else {
+                    "enabled".to_string()
+                }
+            };
+            CloseHandle(token);
+            out
+        }
+    };
+    diag::log(format!(
+        "se-debug {context}: privilege=SeDebugPrivilege \
+         result={result} {}",
+        process_elevation(std::process::id())));
+    result == "enabled"
+}
+#[cfg(not(target_os = "windows"))]
+fn enable_se_debug_privilege(_context: &str) -> bool { false }
+
 /// Kill one pid, returning the OS error on failure (sysinfo's
 /// kill() is a bare bool — a resistant pid gave no reason).
 /// Windows: OpenProcess+TerminateProcess so GetLastError says
-/// why (5 = access denied, e.g. an elevated copy).
+/// why (5 = access denied, e.g. an elevated copy). On
+/// access denied from an elevated process, SeDebug is
+/// enabled and the kill retried exactly once, with the
+/// target's elevation/session/owner logged either way.
 #[cfg(target_os = "windows")]
 fn kill_pid(pid: u32) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h.is_null() {
-            return Err(format!("OpenProcess error {}", GetLastError()));
+    fn once(pid: u32) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                return Err(format!(
+                    "OpenProcess error {}", GetLastError()));
+            }
+            let ok = TerminateProcess(h, 1);
+            let err = if ok == 0 { GetLastError() } else { 0 };
+            CloseHandle(h);
+            if ok == 0 {
+                Err(format!("TerminateProcess error {err}"))
+            } else { Ok(()) }
         }
-        let ok = TerminateProcess(h, 1);
-        let err = if ok == 0 { GetLastError() } else { 0 };
-        CloseHandle(h);
-        if ok == 0 {
-            Err(format!("TerminateProcess error {err}"))
-        } else { Ok(()) }
+    }
+    match once(pid) {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("error 5") && self_elevated() => {
+            diag::log(format!(
+                "kill pid={pid}: access denied ({e}) {}; \
+                 enabling SeDebugPrivilege and retrying once",
+                process_elevation(pid)));
+            let enabled = enable_se_debug_privilege(
+                &format!("kill-retry pid={pid}"));
+            match once(pid) {
+                Ok(()) => {
+                    diag::log(format!(
+                        "kill pid={pid}: retry after \
+                         SeDebug enabled={enabled} ok=true"));
+                    Ok(())
+                }
+                Err(e2) => {
+                    diag::log(format!(
+                        "kill pid={pid}: retry after \
+                         SeDebug enabled={enabled} \
+                         ok=false error={e2} {}",
+                        process_elevation(pid)));
+                    Err(e2)
+                }
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 #[cfg(not(target_os = "windows"))]
@@ -7496,8 +8103,15 @@ fn force_update(shared: &SharedState, repo: &str,
         let elevated_pids = elevated_running_pids(&app);
         let close_reason =
             close_elevation_reason(&app, &elevated_pids);
+        if origin == ForceOrigin::Manual && blocking {
+            diag::log(format!(
+                "force update {}: manual force overrides \
+                 24h backoff (backoff_active=true \
+                 origin=manual); backoff gates the \
+                 always-force toggle only", app.name));
+        }
         diag::log(format!(
-            "force update {}: close method={} reason={}              elevated_pids={elevated_pids:?}              launcher_elevated={}",
+            "force update {}: close method={} reason={}              elevated_pids={elevated_pids:?}              launcher_elevated={} origin={origin:?}              backoff_active={blocking}",
             app.name,
             if close_reason.is_some() {
                 "elevated-helper" } else { "direct" },
@@ -8304,11 +8918,25 @@ fn remote_rollback(shared: &SharedState, app: &AppInfo)
     };
     let was_running = process_running(&app.exe_path);
     diag::log(format!(
-        "rollback {}: lifecycle start from v{} to previous \
-         v{} asset={} sha256={}… was_running={was_running}",
-        app.name, app.installed_version, previous.version,
+        "rollback audit {}: lifecycle start from v{} to \
+         previous v{} asset={} sha256={}… \
+         was_running={was_running} source={} \
+         registry_subkey={} registry_version={} exe={} \
+         exe_exists={} tracked_fp={}",
+        app.repo, app.installed_version, previous.version,
         previous.asset_name,
-        &previous.sha256[..previous.sha256.len().min(12)]));
+        &previous.sha256[..previous.sha256.len().min(12)],
+        if app.detect_source.is_empty() { "none" }
+            else { &app.detect_source },
+        app.registry_uninstall_subkey,
+        app.registry_display_version,
+        diag::sanitize_spawn_arg(&app.exe_path),
+        !app.exe_path.is_empty()
+            && PathBuf::from(&app.exe_path).exists(),
+        diag::fingerprint_short(
+            &load_tracked().get(&app.repo)
+                .map(|t| t.fingerprint.clone())
+                .unwrap_or_default())));
     if was_running {
         let svc = service_control(&app.repo, &app.name, "stop");
         if svc == "not-stoppable" || svc == "denied" {
@@ -8398,9 +9026,10 @@ fn remote_rollback(shared: &SharedState, app: &AppInfo)
                 "{} rolled back to v{}", app.name,
                 previous.version));
             diag::log(format!(
-                "rollback {}: lifecycle end landed=true \
-                 version={} relaunch={relaunch:?}",
-                app.name, previous.version));
+                "rollback audit {}: lifecycle end \
+                 landed=true version={} relaunch={relaunch:?} \
+                 source={}",
+                app.repo, previous.version, app.detect_source));
             RemoteOutcome {
                 state: "landed",
                 detail: format!(
@@ -9748,5 +10377,147 @@ mod tests {
         app.installed = false;
         fill_last_updated(&mut app, &map);
         assert_eq!(app.last_updated_epoch, 0);
+    }
+    #[test]
+    fn registry_read_mask_enumerates_and_queries_both_views() {
+        // Regression, field 2027-01-01: opening the
+        // uninstall key with KEY_QUERY_VALUE alone made
+        // RegEnumKeyExW fail access-denied, so
+        // uninstall-registry detection found nothing.
+        for view in REG_VIEWS {
+            let mask = reg_read_access(view);
+            assert!(mask & REG_KEY_QUERY_VALUE != 0,
+                    "query bit missing for {view:?}");
+            assert!(mask & REG_KEY_ENUMERATE_SUB_KEYS != 0,
+                    "enumerate bit missing for {view:?}");
+        }
+        // Explicit views, not a WOW6432Node path: 64 and
+        // 32 differ by exactly their view bit.
+        assert_eq!(reg_read_access(RegView::View64),
+                   REG_KEY_QUERY_VALUE
+                   | REG_KEY_ENUMERATE_SUB_KEYS
+                   | REG_KEY_WOW64_64KEY);
+        assert_eq!(reg_read_access(RegView::View32),
+                   REG_KEY_QUERY_VALUE
+                   | REG_KEY_ENUMERATE_SUB_KEYS
+                   | REG_KEY_WOW64_32KEY);
+        assert_ne!(RegView::View64.bits(),
+                   RegView::View32.bits());
+    }
+
+    #[test]
+    fn uninstall_entry_matches_subkey_repo_and_display() {
+        let entry = |subkey: &str, display: &str| {
+            UninstallEntry {
+                subkey: subkey.into(),
+                display_name: display.into(),
+                ..Default::default()
+            }
+        };
+        // Fleet NSIS shape: subkey is the repo, display
+        // name is the spaced name.
+        assert_eq!(uninstall_entry_match(
+            &entry("FileNamerAI", "File Namer AI"),
+            "FileNamerAI", "File Namer AI"), Some("subkey"));
+        // Subkey matches even with no DisplayName at all
+        // (the old code dropped those entries entirely).
+        assert_eq!(uninstall_entry_match(
+            &entry("PaperTrail", ""),
+            "PaperTrail", "PaperTrail"), Some("subkey"));
+        // Case-insensitive, spaceless display form too.
+        assert_eq!(uninstall_entry_match(
+            &entry("utilitycloset", "Utility Closet"),
+            "UtilityCloset", "Utility Closet"),
+            Some("subkey"));
+        // GUID subkey: DisplayName still matches, exact
+        // and prefix (version-suffixed display names).
+        assert_eq!(uninstall_entry_match(
+            &entry("{1234-ABCD}", "Mastering Reality"),
+            "MasteringReality", "Mastering Reality"),
+            Some("display-name"));
+        assert_eq!(uninstall_entry_match(
+            &entry("{1234-ABCD}", "Leveling Reality 1.0"),
+            "LevelingReality", "Leveling Reality"),
+            Some("display-name-prefix"));
+        // Another app's entry never matches.
+        assert_eq!(uninstall_entry_match(
+            &entry("Homestead", "Homestead"),
+            "Picket", "Picket"), None);
+        assert_eq!(uninstall_entry_match(
+            &entry("", ""), "Picket", "Picket"), None);
+    }
+
+    #[test]
+    fn install_tile_discrepancy_needs_landed_match() {
+        // Tile Install + landed fingerprint == latest:
+        // detection failure, named.
+        assert!(install_tile_discrepancy(
+            false, "fp-latest", true, "fp-latest"));
+        // Installed, or only a baseline (not landed), or
+        // an older fingerprint: no discrepancy.
+        assert!(!install_tile_discrepancy(
+            true, "fp-latest", true, "fp-latest"));
+        assert!(!install_tile_discrepancy(
+            false, "fp-latest", false, "fp-latest"));
+        assert!(!install_tile_discrepancy(
+            false, "fp-old", true, "fp-latest"));
+        assert!(!install_tile_discrepancy(
+            false, "", true, ""));
+    }
+
+    #[test]
+    fn exe_missing_window_only_on_present_to_missing() {
+        // Present -> missing, same path or empty path:
+        // the deleter window is last-present..now.
+        assert_eq!(exe_missing_window(
+            r"C:\Apps\Picket\Picket.exe", true, 100,
+            "", false, 250), Some((100, 250)));
+        assert_eq!(exe_missing_window(
+            r"C:\Apps\Picket\Picket.exe", true, 100,
+            r"C:\Apps\Picket\Picket.exe", false, 250),
+            Some((100, 250)));
+        // Still present, never present, or moved install:
+        // no transition.
+        assert_eq!(exe_missing_window(
+            r"C:\Apps\Picket\Picket.exe", true, 100,
+            r"C:\Apps\Picket\Picket.exe", true, 250), None);
+        assert_eq!(exe_missing_window(
+            "", false, 0, "", false, 250), None);
+        assert_eq!(exe_missing_window(
+            r"C:\Apps\Picket\Picket.exe", true, 100,
+            r"D:\Apps\Picket\Picket.exe", false, 250), None);
+    }
+
+    #[test]
+    fn owner_kind_names_system_and_service_targets() {
+        assert_eq!(owner_kind_from_sid("S-1-5-18"), "system");
+        assert_eq!(owner_kind_from_sid("S-1-5-19"),
+                   "local-service");
+        assert_eq!(owner_kind_from_sid("S-1-5-20"),
+                   "network-service");
+        assert_eq!(owner_kind_from_sid("S-1-5-80-123"),
+                   "service");
+        assert_eq!(owner_kind_from_sid("S-1-5-21-1-2-3-1001"),
+                   "user");
+        assert_eq!(owner_kind_from_sid(""), "unknown");
+    }
+
+    #[test]
+    fn manual_force_never_blocked_by_24h_backoff() {
+        // Field 2027-01-01: a failed elevated force
+        // recorded a 24h backoff; pressing Force again
+        // must retry, not wait it out. The gate already
+        // promised this — pin it beside the backoff
+        // reasons that block the toggle.
+        for reason in ["uac-declined", "elevated-failed",
+                       "access-denied", "not-stoppable"] {
+            assert!(backoff_blocks_auto(reason));
+            assert_eq!(
+                force_gate(true, ForceOrigin::Manual, true),
+                ForceGate::ElevateOnce);
+            assert_eq!(
+                force_gate(true, ForceOrigin::Auto, true),
+                ForceGate::DeferBackoff);
+        }
     }
 }

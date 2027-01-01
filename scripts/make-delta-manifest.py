@@ -85,7 +85,11 @@ def main() -> int:
                   f"than full {len(new)}, skipped")
             assets.append(entry)
             continue
-        delta_name = os.path.basename(new_path) + ".bsdiff"
+        # Fleet naming: the delta asset names the exact
+        # previous asset it applies to, by hash prefix.
+        delta_name = (os.path.basename(new_path)
+                      + ".delta-" + sha256(prev)[:12]
+                      + ".bsdiff")
         with open(os.path.join(args.out_dir, delta_name),
                   "wb") as f:
             f.write(delta)

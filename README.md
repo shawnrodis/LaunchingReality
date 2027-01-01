@@ -11,6 +11,38 @@ their own when I publish them.
 
 ![Launching Reality](assets/screenshots/launching-reality-main-v3.png)
 
+**Patched 2027-01-01 (v0.1.0):** installed apps could
+read as not installed on Windows — File Namer AI,
+Leveling Reality, Mastering Reality, and PaperTrail
+showed Install while installed. My uninstall-registry
+read opened the key without the enumerate permission
+Windows requires to list its subkeys, so that whole
+detection path silently found nothing and only known
+install folders matched. I open both registry views
+(64-bit and 32-bit) with query + enumerate permission,
+match uninstall entries by their subkey name (the repo
+name my installers write) as well as display name, and
+log the enumeration tally, each tile's detection
+source, registry traces, exe presence, and tracked vs
+latest fingerprint on every verdict change. A tile
+reading Install while my records say the latest patch
+already landed here now logs a named discrepancy, and
+an exe that disappears logs the window it vanished in
+and drops a diagnostic copy in Downloads. Force
+updates: the elevated helper now enables
+SeDebugPrivilege before killing (a SYSTEM-owned copy
+could still refuse an elevated kill with access
+denied), retries once after enabling it, and logs the
+target's session and owner; pressing Force manually
+still retries immediately instead of waiting out the
+24-hour backoff, which only gates the automatic
+toggle. Missing-exe log lines no longer claim a
+quarantine I have not proven, the installer keeps the
+previous exe as a backup until the new one launches
+healthy, and a reconstructed delta installer replaces
+the cached one in a single rename. Same v0.1.0,
+rebuilt in place.
+
 **Patched 2026-12-31 (v0.1.0):** updates can download a
 small delta instead of the whole installer when a release
 carries a `delta-manifest.json` and my installer cache

@@ -214,7 +214,9 @@ pub fn log(msg: impl AsRef<str>) {
     // failures. Deduped per reason per session, pruned to
     // the newest 10, sanitized log tail only.
     let m = msg.as_ref();
-    let reason = if m.contains("quarantine_suspected=true") {
+    let reason = if m.contains("exe_missing=true") {
+        Some("exe-missing")
+    } else if m.contains("quarantine_suspected=true") {
         Some("quarantine-suspected")
     } else if m.contains("blocked_suspected=true") {
         Some("blocked-spawn")
@@ -737,6 +739,10 @@ pub fn os_version_string() -> String {
             // Registry API, never a reg.exe child: a tray app
             // spawning reg.exe at startup is a Defender
             // false-positive shape (quarantined 2026-12-28).
+            // Mask audit: values only, no enumeration, so
+            // KEY_QUERY_VALUE alone is correct here (the
+            // uninstall enumeration in engine.rs is the
+            // one that also needs KEY_ENUMERATE_SUB_KEYS).
             let read = |name: &str| -> Option<String> {
                 use windows::core::HSTRING;
                 use windows::Win32::System::Registry::{

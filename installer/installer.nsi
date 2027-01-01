@@ -72,7 +72,12 @@ Section "Launching Reality"
       Rename "$INSTDIR\LaunchingReality.exe.old" "$INSTDIR\LaunchingReality.exe"
     Abort
   swapped:
-  Delete "$INSTDIR\LaunchingReality.exe.old"
+  ; Keep .old as the previous-exe backup until the new
+  ; exe launches healthy (the app removes it then). If
+  ; the new exe is quarantined before first launch, the
+  ; folder still holds a restorable copy instead of
+  ; nothing. The next installer deletes a stale .old
+  ; before its own swap, above.
   File /oname=LaunchingReality-icon.ico "..\assets\icon.ico"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\LaunchingReality" "InstallDir" "$INSTDIR"

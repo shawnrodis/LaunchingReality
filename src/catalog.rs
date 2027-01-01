@@ -124,6 +124,11 @@ pub struct AppInfo {
     pub registry_display_version: String,
     #[serde(skip)]
     pub registry_install_location: String,
+    // Uninstall registry subkey that matched (often the
+    // repo name itself, e.g. "LaunchingReality"), "" when
+    // detection found the app some other way.
+    #[serde(skip)]
+    pub registry_uninstall_subkey: String,
 }
 impl AppInfo {
     pub fn is_self(&self) -> bool { self.repo == "LaunchingReality" }
