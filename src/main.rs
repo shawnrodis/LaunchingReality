@@ -190,6 +190,22 @@ struct App {
     // the last frame was gated, for transition logging.
     hidden_frames_skipped: u64,
     render_gated: bool,
+    // Show/presentation instrumentation (2026-12-31 black
+    // first-show): composed frames vs skipped, repaint
+    // requests we issued on show/gate paths, when the
+    // current show began and from where, whether a frame
+    // has composed since, and the first-show repaint
+    // burst + 1px surface nudge that forces the wgpu
+    // swapchain to reconfigure after a hidden period.
+    frames_composed: u64,
+    repaint_requests: u64,
+    show_pending_since: Option<std::time::Instant>,
+    show_source: &'static str,
+    show_composed: bool,
+    show_watchdog_fired: bool,
+    repaint_burst: u32,
+    surface_nudge_restore: Option<egui::Vec2>,
+    last_vis_state: Option<(bool, bool, bool)>,
     frame_hist: [u32; 6], frame_hist_n: u32,
     last_search_len: usize,
     // Geometry audit: search text rects/baselines, magnifier
@@ -223,9 +239,36 @@ struct App {
 /// working hidden (engine catalog/auto-update, Companion
 /// commands, tray actions) runs off the UI thread or above
 /// this gate in ui(), so gating here cannot stall it.
-fn render_gate(hidden: bool, minimized: bool,
+fn render_gate(hidden: bool, minimized: bool, focused: bool,
                screenshot_active: bool) -> bool {
-    (hidden || minimized) && !screenshot_active
+    // A focused window is on screen by definition: a stale
+    // hidden/minimized snapshot on the first frame after a
+    // show must never gate painting (2026-12-31 black
+    // first-show: gate returned, no repaint was scheduled,
+    // window sat black until reopened).
+    (hidden || minimized) && !focused && !screenshot_active
+}
+
+/// OS presented the window while our flag said hidden
+/// (taskbar/Alt-Tab restore, tray show racing the queue).
+/// Only the boot race (first seconds, never shown yet) is
+/// re-hidden; after that the user presenting the window
+/// wins and we adopt it as shown instead of fighting it
+/// with Visible(false) — that rapid toggle left a stale
+/// wgpu surface: UI composed, screen black.
+fn adopt_os_presented(hidden: bool, focused: bool,
+                      uptime_s: f32, first_show_done: bool)
+    -> bool {
+    hidden && focused && (first_show_done || uptime_s > 15.0)
+}
+
+/// Visible-but-unpainted watchdog: a show that has not
+/// composed a frame within 2s is a named error.
+fn show_watchdog_due(pending_ms: Option<u128>,
+                     composed_since_show: bool,
+                     already_fired: bool) -> bool {
+    !already_fired && !composed_since_show
+        && pending_ms.map(|ms| ms >= 2000).unwrap_or(false)
 }
 
 /// Which resize edge/corner a pointer position is on, if any.
@@ -549,7 +592,7 @@ impl App {
             icon_cache_hits: 0, icon_cache_misses: 0,
             hit_rects: Vec::new(), prev_hit_rects: Vec::new(),
             last_window: None, last_refresh_click: None, resize_drag: None,
-            last_viewport: None, last_frame_at: None, prev_repaint_s: 5.0, prev_hidden: start_hidden, hidden_frames_skipped: 0, render_gated: false, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
+            last_viewport: None, last_frame_at: None, prev_repaint_s: 5.0, prev_hidden: start_hidden, hidden_frames_skipped: 0, render_gated: false, frames_composed: 0, repaint_requests: 0, show_pending_since: None, show_source: "none", show_composed: true, show_watchdog_fired: false, repaint_burst: 0, surface_nudge_restore: None, last_vis_state: None, frame_hist: [0; 6], frame_hist_n: 0, last_search_len: 0,
             geo_search: None, geo_menu_rows: Vec::new(),
             geo_deferred: None, geo_settings_was_open: false,
             screenshot_arm: false,
@@ -574,6 +617,33 @@ impl App {
                  after_start={:.1}s",
                 self.started_at.elapsed().as_secs_f32()));
         }
+    }
+
+    /// Arm first-paint tracking + presentation burst for a
+    /// show transition, whatever the source. Logs size/
+    /// scale and counters so composed-vs-presented and
+    /// first-show-vs-reopen are distinguishable in Copy-all.
+    fn begin_show(&mut self, ctx: &egui::Context,
+                  source: &'static str) {
+        let was_first = !self.first_show_logged;
+        self.note_first_show(source);
+        self.show_pending_since = Some(std::time::Instant::now());
+        self.show_source = source;
+        self.show_composed = false;
+        self.show_watchdog_fired = false;
+        self.repaint_burst = 6;
+        let rect = ctx.content_rect();
+        diag::log(format!(
+            "show: source={source} first_show={} \
+             window={:.0}x{:.0} scale={:.2} \
+             frames_composed={} frames_skipped={} \
+             repaint_requests={} burst=6",
+            was_first, rect.width(),
+            rect.height(), ctx.pixels_per_point(),
+            self.frames_composed, self.hidden_frames_skipped,
+            self.repaint_requests));
+        self.repaint_requests += 1;
+        ctx.request_repaint();
     }
 
     fn reg_hit(&mut self, label: &str, rect: egui::Rect) {
@@ -987,7 +1057,7 @@ impl eframe::App for App {
         for a in actions {
             match a {
                 TrayAction::Show(source) => {
-                    self.note_first_show(source);
+                    self.begin_show(&ctx, source);
                     self.hidden = false;
                     if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1031,7 +1101,13 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
             if let Ok(mut s) = self.shared.lock() { s.window_hidden = true; }
-            diag::log("window hidden to tray (engine keeps updating)");
+            diag::log(format!(
+                "visibility: hidden source=close-to-tray \
+                 frames_composed={} frames_skipped={} \
+                 repaint_requests={}",
+                self.frames_composed,
+                self.hidden_frames_skipped,
+                self.repaint_requests));
         }
         // Focus bookkeeping. A legitimate show (tray,
         // second launch) clears `hidden` above before this
@@ -1045,7 +1121,22 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.focused);
         // Windows only: on Mac a Dock-click reopen legitimately
         // focuses the hidden window and must not be fought.
-        if cfg!(target_os = "windows")
+        if adopt_os_presented(self.hidden, focused,
+                self.started_at.elapsed().as_secs_f32(),
+                self.first_show_logged) {
+            diag::log(format!(
+                "visibility: OS presented window while \
+                 hidden flag set; adopting as shown \
+                 source=os-presented uptime={:.1}s \
+                 frames_composed={} frames_skipped={}",
+                self.started_at.elapsed().as_secs_f32(),
+                self.frames_composed,
+                self.hidden_frames_skipped));
+            self.begin_show(&ctx, "os-presented");
+            self.hidden = false;
+            if let Ok(mut s) = self.shared.lock() {
+                s.window_hidden = false; }
+        } else if cfg!(target_os = "windows")
             && focused && !self.prev_focused && self.hidden {
             self.spurious_rehides += 1;
             diag::log(format!(
@@ -1058,7 +1149,7 @@ impl eframe::App for App {
         } else if focused && self.hidden
             && !cfg!(target_os = "windows") {
             // Mac reopen: adopt the OS-presented window.
-            self.note_first_show("os-reopen");
+            self.begin_show(&ctx, "os-reopen");
             self.hidden = false;
             if let Ok(mut s) = self.shared.lock() { s.window_hidden = false; }
         } else if focused && !self.hidden {
@@ -1079,8 +1170,55 @@ impl eframe::App for App {
         let minimized = ctx.input(|i| i.viewport()
             .minimized.unwrap_or(false));
         let gated = render_gate(self.hidden, minimized,
+            focused,
             self.screenshot_pending.is_some()
                 || self.screenshot_arm);
+        // Every visibility transition, with source context
+        // and counters (bounded: transitions only).
+        let vis_state = (self.hidden, minimized, focused);
+        if self.last_vis_state != Some(vis_state) {
+            diag::log(format!(
+                "visibility: hidden={} minimized={} \
+                 focused={} show_source={} \
+                 frames_composed={} frames_skipped={} \
+                 repaint_requests={}",
+                vis_state.0, vis_state.1, vis_state.2,
+                self.show_source, self.frames_composed,
+                self.hidden_frames_skipped,
+                self.repaint_requests));
+            self.last_vis_state = Some(vis_state);
+        }
+        // Watchdog: show pending >2s with no composed frame.
+        let pending_ms = self.show_pending_since
+            .map(|t| t.elapsed().as_millis());
+        if show_watchdog_due(pending_ms, self.show_composed,
+                self.show_watchdog_fired) {
+            self.show_watchdog_fired = true;
+            diag::log(format!(
+                "ERROR visible-no-paint: show source={} \
+                 pending_ms={} hidden={} minimized={} \
+                 focused={} gated={gated} \
+                 frames_composed={} frames_skipped={} \
+                 repaint_requests={}; self-healing \
+                 (force visible + repaint burst)",
+                self.show_source,
+                pending_ms.unwrap_or(0), self.hidden,
+                minimized, focused, self.frames_composed,
+                self.hidden_frames_skipped,
+                self.repaint_requests));
+            diag::write_downloads_diagnostic(
+                "visible-no-paint",
+                &format!("show source={} hidden={} \
+                          minimized={minimized} \
+                          focused={focused}",
+                         self.show_source, self.hidden));
+            self.hidden = false;
+            if let Ok(mut s) = self.shared.lock() {
+                s.window_hidden = false; }
+            ctx.send_viewport_cmd(
+                egui::ViewportCommand::Visible(true));
+            self.repaint_burst = 6;
+        }
         if gated {
             self.hidden_frames_skipped += 1;
             if !self.render_gated {
@@ -1094,8 +1232,24 @@ impl eframe::App for App {
             }
             diag::log_throttled("hidden-frames-skipped",
                 format!("render gate: {} frames skipped \
-                         while hidden/minimized",
-                        self.hidden_frames_skipped), 600);
+                         while hidden/minimized \
+                         (reason hidden={} minimized={} \
+                         focused={focused} \
+                         frames_composed={} \
+                         repaint_requests={})",
+                        self.hidden_frames_skipped,
+                        self.hidden, minimized,
+                        self.frames_composed,
+                        self.repaint_requests), 600);
+            // Never sit gated with nothing scheduled: the
+            // first frame after a show can carry a stale
+            // hidden/minimized snapshot, and returning
+            // without a repaint left the window black
+            // until reopened. Re-evaluate shortly; this
+            // is one cheap gated frame, not rendering.
+            self.repaint_requests += 1;
+            ctx.request_repaint_after(
+                std::time::Duration::from_millis(250));
             return;
         }
         if self.render_gated {
@@ -1104,9 +1258,29 @@ impl eframe::App for App {
                 "render gate: visible again, fresh redraw \
                  ({} frames skipped while hidden/minimized)",
                 self.hidden_frames_skipped));
-            // Fresh redraw on show: this frame already
-            // paints current state; one more repaint settles
-            // textures/geometry measured while hidden.
+            // Fresh redraw on show, plus a repaint burst
+            // and a 1px surface nudge (restored next
+            // composed frame): 2026-12-31 the UI composed
+            // on first show yet the screen stayed black —
+            // a stale wgpu surface after the hidden period.
+            // The nudge forces swapchain reconfigure, the
+            // same thing close+reopen did by accident.
+            if self.repaint_burst == 0 {
+                self.repaint_burst = 6;
+            }
+            let size = ctx.content_rect().size();
+            if size.x > 10.0 && size.y > 10.0
+                && self.surface_nudge_restore.is_none() {
+                self.surface_nudge_restore = Some(size);
+                ctx.send_viewport_cmd(
+                    egui::ViewportCommand::InnerSize(
+                        egui::vec2(size.x, size.y + 1.0)));
+                diag::log(format!(
+                    "show: surface nudge {:.0}x{:.0} -> \
+                     {:.0}x{:.0} (restore next frame)",
+                    size.x, size.y, size.x, size.y + 1.0));
+            }
+            self.repaint_requests += 1;
             ctx.request_repaint();
         }
         // Ctrl+K search. From the settings page it returns to
@@ -1803,6 +1977,41 @@ impl eframe::App for App {
         // Settings renders as a page inside the central panel
         // above; there is no overlay window to draw here.
         self.dialogs(&ctx, &apps);
+        // Composed-frame marker: distinguishes "UI composed"
+        // from "presented" in the log. First composed frame
+        // after a show logs latency + size/scale + counters.
+        self.frames_composed += 1;
+        if !self.show_composed {
+            self.show_composed = true;
+            let latency_ms = self.show_pending_since
+                .map(|t| t.elapsed().as_millis()).unwrap_or(0);
+            let rect = ctx.content_rect();
+            diag::log(format!(
+                "show: first frame composed source={} \
+                 latency_ms={latency_ms} \
+                 window={:.0}x{:.0} scale={:.2} \
+                 frames_composed={} frames_skipped={} \
+                 repaint_requests={} burst_left={} \
+                 (composed; presentation follows burst + \
+                 surface nudge)",
+                self.show_source, rect.width(), rect.height(),
+                ctx.pixels_per_point(), self.frames_composed,
+                self.hidden_frames_skipped,
+                self.repaint_requests, self.repaint_burst));
+            self.show_pending_since = None;
+        }
+        if let Some(size) = self.surface_nudge_restore.take() {
+            ctx.send_viewport_cmd(
+                egui::ViewportCommand::InnerSize(size));
+            diag::log(format!(
+                "show: surface nudge restored {:.0}x{:.0}",
+                size.x, size.y));
+        }
+        if self.repaint_burst > 0 {
+            self.repaint_burst -= 1;
+            self.repaint_requests += 1;
+            ctx.request_repaint();
+        }
         diag::log_ui_pass_duration(pass_started.elapsed());
     }
 }
@@ -3739,14 +3948,40 @@ mod click_tests {
     #[test]
     fn render_gate_only_hidden_or_minimized() {
         use super::render_gate;
-        assert!(render_gate(true, false, false));
-        assert!(render_gate(false, true, false));
-        assert!(render_gate(true, true, false));
-        assert!(!render_gate(false, false, false));
+        assert!(render_gate(true, false, false, false));
+        assert!(render_gate(false, true, false, false));
+        assert!(render_gate(true, true, false, false));
+        assert!(!render_gate(false, false, false, false));
+        // Focused = on screen: stale hidden/minimized
+        // snapshot on first show never gates painting.
+        assert!(!render_gate(true, false, true, false));
+        assert!(!render_gate(false, true, true, false));
         // A screenshot armed from the visible window keeps
         // its frames even if the window hides mid-flow.
-        assert!(!render_gate(true, false, true));
-        assert!(!render_gate(false, true, true));
+        assert!(!render_gate(true, false, false, true));
+        assert!(!render_gate(false, true, false, true));
+    }
+
+    #[test]
+    fn os_presented_adopted_except_boot_race() {
+        use super::adopt_os_presented;
+        // Boot race: never shown, first seconds -> re-hide.
+        assert!(!adopt_os_presented(true, true, 2.0, false));
+        // Later, or after a real show: user wins.
+        assert!(adopt_os_presented(true, true, 60.0, false));
+        assert!(adopt_os_presented(true, true, 2.0, true));
+        assert!(!adopt_os_presented(false, true, 60.0, true));
+        assert!(!adopt_os_presented(true, false, 60.0, true));
+    }
+
+    #[test]
+    fn show_watchdog_fires_once_after_2s_unpainted() {
+        use super::show_watchdog_due;
+        assert!(!show_watchdog_due(None, false, false));
+        assert!(!show_watchdog_due(Some(500), false, false));
+        assert!(show_watchdog_due(Some(2000), false, false));
+        assert!(!show_watchdog_due(Some(5000), true, false));
+        assert!(!show_watchdog_due(Some(5000), false, true));
     }
 
     #[test]

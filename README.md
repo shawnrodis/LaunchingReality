@@ -25,8 +25,20 @@ running in the background, and the window redraws fresh
 when it comes back. Patched 2026-12-31: my own icon is
 written into the icon cache like every other app's, so
 Companion's Launching Reality tile can show it instead
-of an initial-letter placeholder. Same v0.1.0, rebuilt
-in place.
+of an initial-letter placeholder. Patched 2026-12-31:
+the first show after a hidden period could come up black
+— the UI composed but the surface stayed stale, and a
+focus gain while hidden was fought instead of adopted.
+Now an OS-presented window is adopted as shown, a focused
+window never gates painting, gated frames always schedule
+a re-check, and every show runs a repaint burst with a
+1px surface nudge that forces the swapchain to
+reconfigure. Visibility transitions, frame-skip reasons,
+first composed frame latency, and composed/skipped/
+repaint counters are logged; a show that composes nothing
+within 2 seconds logs a named visible-no-paint error,
+drops a diagnostic copy in Downloads, and self-heals.
+Same v0.1.0, rebuilt in place.
 
 ## How it works
 
